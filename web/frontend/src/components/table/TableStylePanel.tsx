@@ -1,5 +1,5 @@
-import React, { useMemo, useState } from "react";
-import { ChevronDown, Search, Sparkles, X } from "lucide-react";
+import React, { useId, useMemo, useState } from "react";
+import { ChevronDown, PanelRightClose, Search, Sparkles } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useStudioStore } from "../../store";
 import {
@@ -40,11 +40,14 @@ const RHYTHM_MODES: RowRhythm[] = ["none", "zebra", "group_breathing"];
 export function TableStylePanel(): React.ReactElement | null {
   const { t, i18n } = useTranslation();
   const catalogPalettes = useStudioStore((s) => s.palettes);
+  const setRightIslandOpen = useStudioStore((s) => s.setRightIslandOpen);
   const docs = useTableStudioStore((s) => s.docs);
   const activeId = useTableStudioStore((s) => s.activeId);
   const styleDrawerOpen = useTableStudioStore((s) => s.styleDrawerOpen);
-  const setStyleDrawerOpen = useTableStudioStore((s) => s.setStyleDrawerOpen);
+  const styleInspectorTab = useTableStudioStore((s) => s.styleInspectorTab);
+  const setStyleInspectorTab = useTableStudioStore((s) => s.setStyleInspectorTab);
   const commit = useTableStudioStore((s) => s.commit);
+  const tabIdPrefix = useId();
 
   const doc = docs[activeId];
   const isZh = i18n.language.startsWith("zh");
@@ -52,6 +55,30 @@ export function TableStylePanel(): React.ReactElement | null {
 
   const [rampSearch, setRampSearch] = useState("");
   const [customCenterText, setCustomCenterText] = useState("0");
+  const [forensicLoading, setForensicLoading] = useState(false);
+  const [forensicResult, setForensicResult] = useState<{
+    source_free_clean: boolean;
+    total_anomalies: number;
+    grim_checked: number;
+    agrimmer_checked?: number;
+    bhatia_davis_checked?: number;
+    count_pct_checked: number;
+    statcheck_checked: number;
+    grim_inconsistencies: Array<Record<string, unknown>>;
+    agrimmer_inconsistencies?: Array<Record<string, unknown>>;
+    bhatia_davis_inconsistencies?: Array<Record<string, unknown>>;
+    count_pct_inconsistencies: Array<Record<string, unknown>>;
+    statcheck_inconsistencies: Array<Record<string, unknown>>;
+  } | null>(null);
+  const [cmCaption, setCmCaption] = useState("");
+  const [cmLoading, setCmLoading] = useState(false);
+  const [cmResult, setCmResult] = useState<{
+    cross_modal_clean: boolean;
+    n_checks_executed: number;
+    n_contradictions: number;
+    axis_calibration_r2: number | null;
+    contradictions: Array<Record<string, unknown>>;
+  } | null>(null);
 
   const continuousCatalog = useMemo(
     () => filterContinuousCatalogPalettes(catalogPalettes),
@@ -86,20 +113,71 @@ export function TableStylePanel(): React.ReactElement | null {
         styleDrawerOpen ? " dq-table-style-panel--open" : ""
       }`}
     >
-      <div className="dq-table-drawer-head">
-        <span>{t("tableStudio.topbar.styleDrawer")}</span>
+      {/* Unified Direction A 3-Tab Segmented Header: Presets / Refine / Audit */}
+      <div className="dq-inspector-shell-head">
+        <div
+          className="dq-inspector-tabs"
+          role="tablist"
+          aria-label={t("workspace.tabs.ariaLabel")}
+        >
+          <button
+            type="button"
+            role="tab"
+            id={`${tabIdPrefix}-presets`}
+            className="dq-inspector-tabs__tab"
+            aria-selected={styleInspectorTab === "presets"}
+            onClick={() => setStyleInspectorTab("presets")}
+          >
+            <span>{t("workspace.tabs.presets")}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id={`${tabIdPrefix}-refine`}
+            className="dq-inspector-tabs__tab"
+            aria-selected={styleInspectorTab === "refine"}
+            onClick={() => setStyleInspectorTab("refine")}
+          >
+            <span>{t("workspace.tabs.refine")}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id={`${tabIdPrefix}-audit`}
+            className="dq-inspector-tabs__tab"
+            aria-selected={styleInspectorTab === "audit"}
+            onClick={() => setStyleInspectorTab("audit")}
+          >
+            <span
+              className={`dq-inspector-tabs__dot${
+                (forensicResult && !forensicResult.source_free_clean) ||
+                (cmResult && !cmResult.cross_modal_clean)
+                  ? " dq-inspector-tabs__dot--warn"
+                  : ""
+              }`}
+              aria-hidden="true"
+            />
+            <span>{t("workspace.tabs.audit")}</span>
+          </button>
+        </div>
         <button
           type="button"
           className="dq-btn dq-btn--ghost dq-btn--icon"
-          aria-label={t("tableStudio.a11y.closeStyleDrawer")}
-          title={t("tableStudio.a11y.closeStyleDrawer")}
-          onClick={() => setStyleDrawerOpen(false)}
+          aria-label={t("workspace.island.collapseRight")}
+          title={t("workspace.island.collapseRight")}
+          onClick={() => setRightIslandOpen(false)}
         >
-          <X size={15} strokeWidth={1.6} aria-hidden="true" />
+          <PanelRightClose size={14} strokeWidth={1.6} aria-hidden="true" />
         </button>
       </div>
 
-      <div className="dq-table-style-accordion">
+      <div
+        className="dq-table-style-accordion"
+        role="tabpanel"
+        aria-labelledby={`${tabIdPrefix}-${styleInspectorTab}`}
+      >
+        {styleInspectorTab === "presets" ? (
+          <>
         {/* 1. Foolproof One-Click Journal Table Presets (Always Open at Top) */}
         <div className="dq-autopilot-card dq-autopilot-card--table">
           <div className="dq-autopilot-card__head">
@@ -156,7 +234,7 @@ export function TableStylePanel(): React.ReactElement | null {
         </div>
 
         {/* 2. Color Ramp */}
-        <details className="dq-style-acc">
+        <details className="dq-style-acc" open>
           <summary className="dq-style-acc__sum">
             <span className="dq-style-acc__lead">
               <ChevronDown size={14} strokeWidth={1.6} className="dq-acc-chevron" aria-hidden="true" />
@@ -297,9 +375,13 @@ export function TableStylePanel(): React.ReactElement | null {
             </div>
           </div>
         </details>
+          </>
+        ) : null}
 
+        {styleInspectorTab === "refine" ? (
+          <>
         {/* 3. Heatmap */}
-        <details className="dq-style-acc">
+        <details className="dq-style-acc" open>
           <summary className="dq-style-acc__sum">
             <span className="dq-style-acc__lead">
               <ChevronDown size={14} strokeWidth={1.6} className="dq-acc-chevron" aria-hidden="true" />
@@ -577,6 +659,177 @@ export function TableStylePanel(): React.ReactElement | null {
             </label>
           </div>
         </details>
+          </>
+        ) : null}
+
+        {styleInspectorTab === "audit" ? (
+        /* 6. Source-Free Mathematical Forensics (GRIM · Count-% · statcheck) */
+        <details className="dq-style-acc" open>
+          <summary className="dq-style-acc__sum">
+            <span className="dq-style-acc__lead">
+              <ChevronDown size={14} strokeWidth={1.6} className="dq-acc-chevron" aria-hidden="true" />
+              <span>{t("tableStudio.style.secForensics")}</span>
+            </span>
+            <span className="dq-style-acc__badge">
+              {t("tableStudio.style.forensicsBadgeReady")}
+            </span>
+          </summary>
+          <div className="dq-style-acc__body">
+            <p className="dq-style-disabled-note">{t("tableStudio.style.forensicsHint")}</p>
+            <button
+              type="button"
+              className="dq-btn dq-btn--xs"
+              disabled={forensicLoading}
+              onClick={async () => {
+                setForensicLoading(true);
+                try {
+                  const res = await fetch("/api/v2/tables/forensic-audit", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({
+                      headers: model.headers.map((h) => h.rawLabel || h.label),
+                      body: model.blocks.flatMap((blk) =>
+                        blk.rows.map((row) => row.map((c) => c.display || c.raw)),
+                      ),
+                      footnotes_text: model.footnotes.map((fn) => fn.text).join("\n"),
+                    }),
+                  });
+                  if (res.ok) {
+                    const data = await res.json();
+                    setForensicResult(data);
+                  }
+                } finally {
+                  setForensicLoading(false);
+                }
+              }}
+            >
+              {forensicLoading
+                ? t("tableStudio.style.forensicsRunning")
+                : t("tableStudio.style.forensicsRunBtn")}
+            </button>
+            {forensicResult ? (
+              <div style={{ marginTop: 8, fontSize: 11.5, color: "var(--text-2)" }}>
+                <strong>
+                  {forensicResult.source_free_clean
+                    ? t("tableStudio.style.forensicsClean", {
+                        checked:
+                          forensicResult.grim_checked +
+                          forensicResult.count_pct_checked +
+                          forensicResult.statcheck_checked,
+                      })
+                    : t("tableStudio.style.forensicsIssues", {
+                        count: forensicResult.total_anomalies,
+                        checked:
+                          forensicResult.grim_checked +
+                          forensicResult.count_pct_checked +
+                          forensicResult.statcheck_checked,
+                      })}
+                </strong>
+                {forensicResult.grim_inconsistencies
+                  .concat(forensicResult.agrimmer_inconsistencies ?? [])
+                  .concat(forensicResult.bhatia_davis_inconsistencies ?? [])
+                  .concat(forensicResult.count_pct_inconsistencies)
+                  .concat(forensicResult.statcheck_inconsistencies)
+                  .slice(0, 6)
+                  .map((item, idx) => (
+                    <div key={idx} style={{ marginTop: 4, fontSize: 11 }}>
+                      {String(item.cell ?? item.kind ?? "Check")}{" "}
+                      {item.expected_pct !== undefined
+                        ? `→ ${String(item.expected_pct)}%`
+                        : item.recomputed_p !== undefined
+                          ? `→ P=${String(item.recomputed_p)}`
+                          : item.reason === "agrimmer_parity_granularity_infeasible"
+                            ? "→ GRIMMER parity fail"
+                            : item.max_possible_sd !== undefined
+                              ? `→ max SD=${String(item.max_possible_sd)}`
+                              : item.nearest_integer_sum !== undefined
+                                ? `→ sum=${String(item.nearest_integer_sum)}`
+                                : ""}
+                    </div>
+                  ))}
+              </div>
+            ) : null}
+
+            <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--border)" }}>
+              <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-1)", marginBottom: 4 }}>
+                {t("tableStudio.style.crossModalTitle")}
+              </div>
+              <p className="dq-style-disabled-note" style={{ marginBottom: 6 }}>
+                {t("tableStudio.style.crossModalHint")}
+              </p>
+              <input
+                type="text"
+                className="dq-input"
+                style={{ width: "100%", fontSize: 11, marginBottom: 6 }}
+                placeholder={t("tableStudio.style.crossModalCaptionPlaceholder")}
+                value={cmCaption}
+                onChange={(e) => setCmCaption(e.target.value)}
+              />
+              <label className="dq-btn dq-btn--xs" style={{ display: "inline-flex", cursor: "pointer" }}>
+                <input
+                  type="file"
+                  accept=".pdf,.svg"
+                  style={{ display: "none" }}
+                  disabled={cmLoading}
+                  onChange={async (e) => {
+                    const file = e.target.files?.[0];
+                    e.target.value = "";
+                    if (!file) return;
+                    setCmLoading(true);
+                    try {
+                      const fd = new FormData();
+                      fd.append("figure_file", file);
+                      fd.append("headers_json", JSON.stringify(model.headers.map((h) => h.rawLabel || h.label)));
+                      fd.append(
+                        "body_json",
+                        JSON.stringify(
+                          model.blocks.flatMap((blk) =>
+                            blk.rows.map((row) => row.map((c) => c.display || c.raw)),
+                          ),
+                        ),
+                      );
+                      fd.append("caption_text", cmCaption);
+                      fd.append("footnotes_text", model.footnotes.map((fn) => fn.text).join("\n"));
+                      const res = await fetch("/api/v2/tables/cross-modal-audit", {
+                        method: "POST",
+                        body: fd,
+                      });
+                      if (res.ok) {
+                        const data = await res.json();
+                        setCmResult(data.cross_modal);
+                      }
+                    } finally {
+                      setCmLoading(false);
+                    }
+                  }}
+                />
+                {cmLoading ? t("tableStudio.style.forensicsRunning") : t("tableStudio.style.crossModalUploadBtn")}
+              </label>
+              {cmResult ? (
+                <div style={{ marginTop: 8, fontSize: 11.5, color: "var(--text-2)" }}>
+                  <strong>
+                    {cmResult.cross_modal_clean
+                      ? t("tableStudio.style.crossModalClean", { checked: cmResult.n_checks_executed })
+                      : t("tableStudio.style.crossModalIssues", {
+                          count: cmResult.n_contradictions,
+                          checked: cmResult.n_checks_executed,
+                        })}
+                  </strong>
+                  {cmResult.contradictions.slice(0, 4).map((c, idx) => (
+                    <div key={idx} style={{ marginTop: 4, fontSize: 11 }}>
+                      {t("tableStudio.style.crossModalItem", {
+                        rule: String(c.rule ?? "CM"),
+                        kind: String(c.kind ?? "mismatch"),
+                        group: String(c.group ?? c.matched_key ?? ""),
+                      })}
+                    </div>
+                  ))}
+                </div>
+              ) : null}
+            </div>
+          </div>
+        </details>
+        ) : null}
       </div>
     </aside>
   );

@@ -15,7 +15,15 @@ import type {
 
 export type StudioMode = "layout" | "figure" | "table";
 export type PageMode = "landing" | "processing" | "editor";
-export type ActiveDialog = "export" | "raster" | "multipage" | "shortcuts" | "error" | null;
+export type ActiveDialog =
+  | "export"
+  | "raster"
+  | "multipage"
+  | "shortcuts"
+  | "error"
+  | "manuscript"
+  | "psychophysics"
+  | null;
 
 interface ErrorModalPayload {
   code: string;
@@ -53,6 +61,12 @@ interface StudioStore {
   cvdMode: CvdMode;
   palettesDrawerOpen: boolean;
 
+  leftIslandOpen: boolean;
+  rightIslandOpen: boolean;
+  preZenIslands: { left: boolean; right: boolean } | null;
+  figureInspectorTab: "presets" | "refine" | "audit";
+  figureZoomPct: number;
+
   activeDialog: ActiveDialog;
   multipagePayload: MultipageChoicePayload | null;
   errorPayload: ErrorModalPayload | null;
@@ -86,6 +100,13 @@ interface StudioStore {
   setRule: (rule: CrossPanelRule) => Promise<void>;
   setVibrancy: (vibrancy: VibrancyMode) => Promise<void>;
   setAestheticStyle: (styleId: string | null) => Promise<void>;
+  applyReferenceArtwork: (opts: {
+    file?: File | null;
+    presetArtifact?: string;
+    paretoLambda?: number;
+  }) => Promise<unknown>;
+  setManifoldMode: (enabled: boolean) => Promise<void>;
+  setFluorescenceLut: (enabled: boolean) => Promise<void>;
   invertScale: (scaleId: string) => Promise<void>;
   setKeepConsistent: (enabled: boolean) => Promise<void>;
   undo: () => Promise<void>;
@@ -106,6 +127,11 @@ interface StudioStore {
   toggleSplitCompare: () => void;
   setCvdMode: (mode: CvdMode) => void;
   setPalettesDrawerOpen: (open: boolean) => void;
+  setLeftIslandOpen: (open: boolean) => void;
+  setRightIslandOpen: (open: boolean) => void;
+  toggleZenMode: () => void;
+  setFigureInspectorTab: (tab: "presets" | "refine" | "audit") => void;
+  setFigureZoomPct: (pct: number) => void;
   openDialog: (dialog: ActiveDialog) => void;
   closeDialog: () => void;
   dismissOnboarding: () => void;
@@ -159,6 +185,12 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   splitCompareActive: false,
   cvdMode: "normal",
   palettesDrawerOpen: false,
+
+  leftIslandOpen: true,
+  rightIslandOpen: true,
+  preZenIslands: null,
+  figureInspectorTab: "presets",
+  figureZoomPct: 100,
 
   activeDialog: null,
   multipagePayload: null,
@@ -396,6 +428,8 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
           rule: diff.rule,
           vibrancy: diff.vibrancy,
           aesthetic_style: diff.aesthetic_style ?? null,
+          manifold_5axis_mode: diff.manifold_5axis_mode ?? state.figure.manifold_5axis_mode ?? false,
+          allow_fluorescence_lut: diff.allow_fluorescence_lut ?? state.figure.allow_fluorescence_lut ?? false,
           keep_consistent: diff.keep_consistent,
           can_undo: diff.can_undo,
           can_redo: diff.can_redo,
@@ -520,6 +554,43 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   setAestheticStyle: async (styleId: string | null) => {
     await get().mutateState({ action: "set_aesthetic_style", aesthetic_style: styleId });
   },
+  applyReferenceArtwork: async ({
+    file = null,
+    presetArtifact = "",
+    paretoLambda = 0.72,
+  }) => {
+    const fig = get().figure;
+    const fd = new FormData();
+    if (file) fd.append("file", file);
+    if (presetArtifact) fd.append("preset_artifact", presetArtifact);
+    if (fig) fd.append("figure_id", fig.figure_id);
+    fd.append("pareto_lambda", String(paretoLambda));
+    fd.append("apply_now", "true");
+    const res = await fetch("/api/v2/aesthetics/extract-reference", {
+      method: "POST",
+      body: fd,
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    set((state) => {
+      const nextStyles = state.styles.some((s) => s.id === data.style_profile?.id)
+        ? state.styles
+        : data.style_profile
+          ? [...state.styles, data.style_profile]
+          : state.styles;
+      return {
+        styles: nextStyles,
+        ...(data.figure ? { figure: data.figure } : {}),
+      };
+    });
+    return data;
+  },
+  setManifoldMode: async (enabled: boolean) => {
+    await get().mutateState({ action: "set_manifold_mode", manifold_5axis_mode: enabled });
+  },
+  setFluorescenceLut: async (enabled: boolean) => {
+    await get().mutateState({ action: "set_fluorescence_lut", allow_fluorescence_lut: enabled });
+  },
   invertScale: async (scaleId: string) => {
     await get().mutateState({ action: "invert_scale", scale_id: scaleId });
   },
@@ -537,7 +608,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
 
   selectEntity: (entityId: string | null, additive = false, range = false, panelId = null) => {
     if (!entityId) {
-      set({ selectedIds: [], selectedPanelId: null });
+      set({ selectedIds: [], selectedPanelId: null, figureInspectorTab: "presets" });
       return;
     }
     const fig = get().figure;
@@ -549,19 +620,39 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
       if (a >= 0 && b >= 0) {
         const [lo, hi] = a < b ? [a, b] : [b, a];
         const slice = order.slice(lo, hi + 1);
-        set({ selectedIds: Array.from(new Set([...prev, ...slice])), selectedPanelId: null });
+        set({
+          selectedIds: Array.from(new Set([...prev, ...slice])),
+          selectedPanelId: null,
+          figureInspectorTab: "refine",
+          rightIslandOpen: true,
+        });
         return;
       }
     }
     if (additive) {
       if (prev.includes(entityId)) {
-        set({ selectedIds: prev.filter((id) => id !== entityId), selectedPanelId: null });
+        const next = prev.filter((id) => id !== entityId);
+        set({
+          selectedIds: next,
+          selectedPanelId: null,
+          figureInspectorTab: next.length > 0 ? "refine" : "presets",
+        });
       } else {
-        set({ selectedIds: [...prev, entityId], selectedPanelId: null });
+        set({
+          selectedIds: [...prev, entityId],
+          selectedPanelId: null,
+          figureInspectorTab: "refine",
+          rightIslandOpen: true,
+        });
       }
       return;
     }
-    set({ selectedIds: [entityId], selectedPanelId: panelId ?? null });
+    set({
+      selectedIds: [entityId],
+      selectedPanelId: panelId ?? null,
+      figureInspectorTab: "refine",
+      rightIslandOpen: true,
+    });
   },
 
   setHoveredEntity: (entityId: string | null, panelLabel: string | null = null) => {
@@ -589,7 +680,37 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
     set({ cvdMode: mode });
   },
   setPalettesDrawerOpen: (open: boolean) => {
-    set({ palettesDrawerOpen: open });
+    set({ palettesDrawerOpen: open, rightIslandOpen: open });
+  },
+  setLeftIslandOpen: (open: boolean) => {
+    set({ leftIslandOpen: open, preZenIslands: null });
+  },
+  setRightIslandOpen: (open: boolean) => {
+    set({ rightIslandOpen: open, palettesDrawerOpen: open, preZenIslands: null });
+  },
+  toggleZenMode: () => {
+    const s = get();
+    const isCurrentlyZen = !s.leftIslandOpen && !s.rightIslandOpen;
+    if (isCurrentlyZen) {
+      const restore = s.preZenIslands ?? { left: true, right: true };
+      set({
+        leftIslandOpen: restore.left || true,
+        rightIslandOpen: restore.right || true,
+        preZenIslands: null,
+      });
+    } else {
+      set({
+        preZenIslands: { left: s.leftIslandOpen, right: s.rightIslandOpen },
+        leftIslandOpen: false,
+        rightIslandOpen: false,
+      });
+    }
+  },
+  setFigureInspectorTab: (tab: "presets" | "refine" | "audit") => {
+    set({ figureInspectorTab: tab });
+  },
+  setFigureZoomPct: (pct: number) => {
+    set({ figureZoomPct: pct });
   },
   openDialog: (dialog: ActiveDialog) => {
     set({ activeDialog: dialog });

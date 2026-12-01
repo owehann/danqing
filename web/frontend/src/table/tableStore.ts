@@ -267,6 +267,7 @@ interface TableStudioStoreState {
   isComparingRaw: boolean;
   activeModal: "paste" | "export" | null;
   styleDrawerOpen: boolean;
+  styleInspectorTab: "presets" | "refine" | "audit";
   busy: boolean;
   errorKey: string | null;
   liveAnnouncement: string;
@@ -296,6 +297,7 @@ interface TableStudioStoreState {
   setComparingRaw: (comparing: boolean) => void;
   setActiveModal: (modal: "paste" | "export" | null) => void;
   setStyleDrawerOpen: (open: boolean) => void;
+  setStyleInspectorTab: (tab: "presets" | "refine" | "audit") => void;
   clearError: () => void;
   announce: (msg: string) => void;
 
@@ -321,6 +323,7 @@ export const useTableStudioStore = create<TableStudioStoreState>((set, get) => (
   isComparingRaw: false,
   activeModal: null,
   styleDrawerOpen: false,
+  styleInspectorTab: "presets",
   busy: false,
   errorKey: null,
   liveAnnouncement: "",
@@ -906,6 +909,7 @@ export const useTableStudioStore = create<TableStudioStoreState>((set, get) => (
   setComparingRaw: (comparing) => set({ isComparingRaw: comparing }),
   setActiveModal: (modal) => set({ activeModal: modal, errorKey: null }),
   setStyleDrawerOpen: (open) => set({ styleDrawerOpen: open }),
+  setStyleInspectorTab: (tab) => set({ styleInspectorTab: tab }),
   clearError: () => set({ errorKey: null }),
   announce: (msg) => set({ liveAnnouncement: formatLiveStatusMessage(msg) }),
 

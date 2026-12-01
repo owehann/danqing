@@ -11,6 +11,7 @@ from typing import Any
 import numpy as np
 
 from ..color_science import (
+    apca_contrast,
     ciede2000_matrix,
     hex_to_oklch,
     hex_to_srgb01,
@@ -18,6 +19,7 @@ from ..color_science import (
     oklab_to_linear_unclipped,
     oklch_to_hex,
     oklch_to_oklab,
+    simulate_cvd,
     srgb01_to_hex,
 )
 
@@ -152,7 +154,7 @@ def apply_vibrancy(hex_colors: list[str] | tuple[str, ...], vibrancy: str = "sta
 
 
 def expand_glasbey_in_hull(seed_hexes: list[str], total_k: int) -> list[str]:
-    """Greedily generate additional colors within the palette's OKLCH range maximizing min ΔE2000 (< 3 ms vectorized)."""
+    """Greedily generate additional colors within the palette's OKLCH range maximizing 5-axis margin (< 15 ms vectorized)."""
     if total_k <= len(seed_hexes):
         return list(seed_hexes[:total_k])
 
@@ -169,6 +171,9 @@ def expand_glasbey_in_hull(seed_hexes: list[str], total_k: int) -> list[str]:
             if d >= 9.0:
                 filtered_seeds.append(hx.upper())
                 filtered_rgbs.append(rgb)
+
+    if total_k <= len(filtered_seeds):
+        return list(filtered_seeds[:total_k])
 
     lch_seeds = [hex_to_oklch(c) for c in filtered_seeds if hex_to_oklch(c)[1] >= 0.018]
     if lch_seeds:
@@ -189,23 +194,65 @@ def expand_glasbey_in_hull(seed_hexes: list[str], total_k: int) -> list[str]:
     cand_arr = linear_to_srgb(np.clip(lin_rgb[in_gamut], 0.0, 1.0))
 
     white = np.array([[1.0, 1.0, 1.0]], dtype=np.float64)
+    white_1d = white[0]
     d_white = ciede2000_matrix(cand_arr, white)[:, 0]
-    keep = d_white >= 14.5
-    if int(keep.sum()) >= (total_k - len(filtered_seeds)):
-        cand_arr = cand_arr[keep]
+    need_n = total_k - len(filtered_seeds)
+
+    apca_ok = np.array([abs(apca_contrast(c, white_1d)) >= 32.0 for c in cand_arr], dtype=bool)
+    keep_strict = (d_white >= 16.0) & apca_ok
+    if int(keep_strict.sum()) >= need_n:
+        cand_arr = cand_arr[keep_strict]
+    else:
+        keep_soft = d_white >= 14.5
+        if int(keep_soft.sum()) >= need_n:
+            cand_arr = cand_arr[keep_soft]
 
     selected = list(filtered_seeds)
     sel_arr = np.stack(filtered_rgbs, axis=0)
-    min_dists = ciede2000_matrix(cand_arr, sel_arr).min(axis=1)
+
+    # 5 simultaneous perceptual views: Normal, Monochrome Print, Deuteranopia, Protanopia, Tritanopia
+    cand_gray = simulate_cvd(cand_arr, "grayscale", 1.0)
+    cand_deut = simulate_cvd(cand_arr, "deutan", 1.0)
+    cand_prot = simulate_cvd(cand_arr, "protan", 1.0)
+    cand_trit = simulate_cvd(cand_arr, "tritan", 1.0)
+
+    sel_gray = simulate_cvd(sel_arr, "grayscale", 1.0)
+    sel_deut = simulate_cvd(sel_arr, "deutan", 1.0)
+    sel_prot = simulate_cvd(sel_arr, "protan", 1.0)
+    sel_trit = simulate_cvd(sel_arr, "tritan", 1.0)
+
+    min_dn = ciede2000_matrix(cand_arr, sel_arr).min(axis=1)
+    min_dgray = ciede2000_matrix(cand_gray, sel_gray).min(axis=1)
+    min_ddeut = ciede2000_matrix(cand_deut, sel_deut).min(axis=1)
+    min_dprot = ciede2000_matrix(cand_prot, sel_prot).min(axis=1)
+    min_dtrit = ciede2000_matrix(cand_trit, sel_trit).min(axis=1)
+    used_mask = np.zeros(len(cand_arr), dtype=bool)
 
     while len(selected) < total_k and len(cand_arr) > 0:
-        best_i = int(np.argmax(min_dists))
+        min_rg = np.minimum(min_ddeut, min_dprot)
+        score = (
+            1.00 * min_dn
+            + 0.90 * min_rg
+            + 0.25 * min_dgray
+            + 0.25 * min_dtrit
+            - 2.5 * np.maximum(0.0, 12.0 - min_dn)
+            - 3.0 * np.maximum(0.0, 8.0 - min_rg)
+        )
+        score = np.where(used_mask, -1e9, score)
+        best_i = int(np.argmax(score))
+        if used_mask[best_i]:
+            break
+        used_mask[best_i] = True
+
         nxt_rgb = cand_arr[best_i]
         nxt_hex = srgb01_to_hex(nxt_rgb)
         if nxt_hex not in selected:
             selected.append(nxt_hex)
-        d_new = ciede2000_matrix(cand_arr, nxt_rgb[None, :])[:, 0]
-        min_dists = np.minimum(min_dists, d_new)
-        min_dists[best_i] = -1.0
+
+        min_dn = np.minimum(min_dn, ciede2000_matrix(cand_arr, nxt_rgb[None, :])[:, 0])
+        min_dgray = np.minimum(min_dgray, ciede2000_matrix(cand_gray, cand_gray[best_i : best_i + 1])[:, 0])
+        min_ddeut = np.minimum(min_ddeut, ciede2000_matrix(cand_deut, cand_deut[best_i : best_i + 1])[:, 0])
+        min_dprot = np.minimum(min_dprot, ciede2000_matrix(cand_prot, cand_prot[best_i : best_i + 1])[:, 0])
+        min_dtrit = np.minimum(min_dtrit, ciede2000_matrix(cand_trit, cand_trit[best_i : best_i + 1])[:, 0])
 
     return selected[:total_k]

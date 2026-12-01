@@ -272,6 +272,52 @@ export function ExportDialog(): React.ReactElement | null {
                       })}
                 </span>
               </div>
+
+              {checksData.checks.apca_min_lc !== undefined ? (
+                <div className="dq-check-row">
+                  <Check size={15} strokeWidth={1.8} aria-hidden="true" />
+                  <span>
+                    {t("export.check5Axis", {
+                      apca: Math.round(checksData.checks.apca_min_lc),
+                      gray: (checksData.checks.min_de_grayscale ?? 0).toFixed(1),
+                      cmyk: (checksData.checks.min_de_cmyk ?? 0).toFixed(1),
+                    })}
+                  </span>
+                </div>
+              ) : null}
+
+              {(checksData.checks.dual_channel_dashed_groups ?? 0) > 0 ? (
+                <div className="dq-check-row">
+                  <Check size={15} strokeWidth={1.8} aria-hidden="true" />
+                  <span>
+                    {t("export.checkDashed", {
+                      count: checksData.checks.dual_channel_dashed_groups,
+                    })}
+                  </span>
+                </div>
+              ) : null}
+
+              {(checksData.checks.dual_channel_patterned_groups ?? 0) > 0 ? (
+                <div className="dq-check-row">
+                  <Check size={15} strokeWidth={1.8} aria-hidden="true" />
+                  <span>
+                    {t("export.checkPatterned", {
+                      count: checksData.checks.dual_channel_patterned_groups,
+                    })}
+                  </span>
+                </div>
+              ) : null}
+
+              {(checksData.checks.remapped_fluorescence_xobjects?.length ?? 0) > 0 ? (
+                <div className="dq-check-row">
+                  <Check size={15} strokeWidth={1.8} aria-hidden="true" />
+                  <span>
+                    {t("export.checkFluorLut", {
+                      count: checksData.checks.remapped_fluorescence_xobjects?.length ?? 0,
+                    })}
+                  </span>
+                </div>
+              ) : null}
             </>
           )}
         </div>

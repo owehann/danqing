@@ -50,8 +50,8 @@
       <p>囊括<strong>色盲无障碍标准</strong>（Okabe–Ito、Petroff、Paul Tol）、<strong>期刊与科研可视化</strong>（NPG/NEJM/Lancet、CNS 等彩度十二色、<code>pypalettes</code>）、<strong>世界艺术馆藏</strong>（大都会 <code>MetBrewer</code>、MoMA、精选设计色卡）、<strong>CC0 东方器物与和田三造《配色总鉴》</strong>及 <strong>Crameri v8.0 / cmocean</strong> 连续色阶，每套离散色卡均自带 7 阶同源连续与发散渐变。</p>
     </td>
     <td width="50%" valign="top">
-      <h3>🤖 4. 原生 Agent 插件、MCP 与零留存隐私</h3>
-      <p>原生附带 <strong>Google Antigravity 插件清单</strong>与 <strong>MCP 服务（<code>danqing_mcp</code>）</strong>，一句话即可在 AI 助手中自动完成无损换色与 R/Python 代码生成；网页端采用 <strong>100% 纯内存零落盘 + 多访客密码学隔离</strong>。</p>
+      <h3>🤖 4. 八命令 CLI、16 工具 MCP、原生绘图钩子与全稿件门控</h3>
+      <p>内置 <strong>8 个子命令 CLI</strong>、<strong>16 工具 MCP 服务（<code>danqing_mcp</code>）</strong>、<strong><code>danqing.mpl</code></strong>（Matplotlib / R <code>ggplot2</code> 导出钩子）、<strong>GitHub CI Action（<code>action.yml</code>）</strong>与 <strong>M1–M5 全稿件质控器</strong>；Web 工作台 v4.0 新增「稿件质控台」与双盲「O6 心理物理实验台」（100% 纯内存密码学隔离）。</p>
     </td>
   </tr>
 </table>
@@ -108,27 +108,40 @@ pip install -e ".[dev]"
 
 ---
 
-## 🤖 Agent 插件与 MCP 服务
+## 🤖 Agent 插件、16 工具 MCP、原生钩子与 CI Action
 
-本仓库内置标准 **Google Antigravity 插件清单**（[`plugin.json`](./plugin.json) + [`mcp_config.json`](./mcp_config.json) + [`skills/danqing/SKILL.md`](./skills/danqing/SKILL.md)）与零额外依赖的 **MCP 标准服务端**（`danqing-mcp` / `python -m danqing.mcp_server`），提供 4 个确定性工具：
+本仓库（`v1.0.0`）内置标准 **Google Antigravity 插件清单**（[`plugin.json`](./plugin.json) + [`mcp_config.json`](./mcp_config.json) + [`skills/danqing/SKILL.md`](./skills/danqing/SKILL.md)）、**16 工具 MCP 标准服务端**（`danqing-mcp` / `python -m danqing.mcp_server`）、**8 子命令 CLI**（`danqing inspect`、`recolor`、`compile-layout`、`audit-table`、`audit-cross-modal`、`audit-manuscript`、`compile-manuscript`、`verify-cert`）与根目录 **GitHub CI Action**（[`action.yml`](./action.yml)）：
 
-- `danqing_inspect_figure` — 解析 PDF/SVG 分栏、离散组别、连续色阶、受保护实验原图与色盲安全指标；
-- `danqing_match_manuscript_palettes` — 根据论文期刊与组数一键推荐 3 套最舒适和谐的科研色板；
-- `danqing_recolor_figure` — 字节级无损换色导出，并同步写出 `.palette.R`（`ggplot2`）与 `.palette.py`（`matplotlib`）代码；
-- `danqing_list_palettes` — 按分类、颜色数或无障碍属性检索全部 3,434 套核验色库（含同源连续/发散渐变）。
+- **图表与纤维束渲染**：`danqing_open_studio`、`danqing_inspect_figure`、`danqing_match_manuscript_palettes`、`danqing_recolor_figure`（严格 `APCA >= 45`、`4 × 4 pt` 微孔径散点纤维、`/DqPT*`/`/DqDS*`、受门控 Rank-2 `O7` 荧光 LUT）、`danqing_list_styles`、`danqing_list_palettes`、`danqing_app_preview`、`danqing_app_export`
+- **多栏重排与表格法医核算**：`danqing_compile_layout`、`danqing_audit_layout`、`danqing_compile_table`、`danqing_audit_table`（`GRIM`、Theorem 4b $k$ 项子量表 `Analytic-GRIMMER`、`Bhatia–Davis`、`statcheck`）
+- **跨模态与全稿件门控（`M1–M5`）**：`danqing_audit_cross_modal`（`CM1–CM3`）、`danqing_audit_manuscript`（`M1` 跨图同色一致性、`M2` `\includegraphics` 字号坍缩、`M3` 单图 `G0–G6`/五轴检测、`M4` 表格/正文法医核算、`M5` `CM1–CM3` 校验，输出 HTML 审稿报告与相对路径通行证 `.cert.json`）、`danqing_compile_manuscript`（全稿跨图标签同色统一）、`danqing_verify_certificate`
+
+```python
+import danqing.mpl
+
+danqing.mpl.use(palette_id="okabe_ito", apca_floor=45.0)
+danqing.mpl.export_r_ggplot_hook("danqing_theme_hook.R")
+```
+
+```yaml
+- uses: owehann/danqing@v1
+  with:
+    manuscript-dir: paper/manuscript/latex
+    fail-on-anomaly: "true"
+```
 
 ---
 
 ## 📝 软件署名与引用
 
-本项目由 **Xinyin Han**（[@owehann](https://github.com/owehann)）设计开发并开源维护。若丹青为你节省了论文改图与配色的时间，欢迎在致谢或软件引用中署名（GitHub 右侧栏 **Cite this repository** 按钮可直接读取 [`CITATION.cff`](./CITATION.cff)）：
+本项目由 **Xinyin Han**（[@owehann](https://github.com/owehann)）设计开发并开源维护。若丹青为你节省了论文改图与审稿质控的时间，欢迎在致谢或软件引用中署名（GitHub 右侧栏 **Cite this repository** 按钮可直接读取 [`CITATION.cff`](./CITATION.cff)）：
 
 ```bibtex
 @software{han2026danqing,
   author       = {Han, Xinyin},
-  title        = {{Danqing: Lossless Scientific Figure \& Manuscript Recoloring Studio}},
+  title        = {{Danqing: Lossless Scientific Figure, Table \& Manuscript Gatekeeper Studio}},
   year         = {2026},
-  version      = {0.3.0},
+  version      = {1.0.0},
   url          = {https://github.com/owehann/danqing},
   license      = {Apache-2.0}
 }

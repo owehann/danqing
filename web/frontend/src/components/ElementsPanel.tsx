@@ -4,6 +4,7 @@ import {
   CircleDashed,
   Lock,
   MoreHorizontal,
+  PanelLeftClose,
   Star,
   X,
 } from "lucide-react";
@@ -265,6 +266,7 @@ export function ElementsPanel(): React.ReactElement | null {
   const setTargetPanels = useStudioStore((s) => s.setTargetPanels);
   const setElementRoles = useStudioStore((s) => s.setElementRoles);
   const invertScale = useStudioStore((s) => s.invertScale);
+  const setLeftIslandOpen = useStudioStore((s) => s.setLeftIslandOpen);
 
   if (!figure) return null;
 
@@ -318,21 +320,32 @@ export function ElementsPanel(): React.ReactElement | null {
 
       <div className="dq-section-head">
         <h2>{t("elements.heading")}</h2>
-        {isPanelFiltered ? (
+        <div className="dq-island-head-actions">
+          {isPanelFiltered ? (
+            <button
+              type="button"
+              className="dq-scope-tag"
+              title={t("elements.showAllPanels")}
+              onClick={() => setTargetPanels([])}
+            >
+              <span>{targetPanels.join(", ")}</span>
+              <X size={11} strokeWidth={1.8} aria-hidden="true" />
+            </button>
+          ) : (
+            <span style={{ fontSize: 11.5, color: "var(--text-3)", paddingRight: 4 }}>
+              {visibleElements.length}
+            </span>
+          )}
           <button
             type="button"
-            className="dq-scope-tag"
-            title={t("elements.showAllPanels")}
-            onClick={() => setTargetPanels([])}
+            className="dq-btn dq-btn--ghost dq-btn--icon"
+            aria-label={t("workspace.island.collapseLeft")}
+            title={t("workspace.island.collapseLeft")}
+            onClick={() => setLeftIslandOpen(false)}
           >
-            <span>{targetPanels.join(", ")}</span>
-            <X size={11} strokeWidth={1.8} aria-hidden="true" />
+            <PanelLeftClose size={14} strokeWidth={1.6} aria-hidden="true" />
           </button>
-        ) : (
-          <span style={{ fontSize: 11, color: "var(--text-3)" }}>
-            {visibleElements.length}
-          </span>
-        )}
+        </div>
       </div>
 
       {selectedIds.length > 1 ? (

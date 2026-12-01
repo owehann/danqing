@@ -3,6 +3,8 @@ import {
   ArrowLeft,
   Check,
   ChevronDown,
+  FileCode2,
+  PanelRightClose,
   Plus,
   RotateCcw,
   ScanSearch,
@@ -11,6 +13,7 @@ import {
   X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { useStudioStore } from "../../store";
 import {
   DEFAULT_PANEL_OVERRIDE,
   DEFAULT_ROI_CONFIG,
@@ -139,6 +142,9 @@ export function LayoutRightSidebar(): React.ReactElement {
   const resetPanelOverride = useLayoutStudioStore((s) => s.resetPanelOverride);
   const unstackPanel = useLayoutStudioStore((s) => s.unstackPanel);
   const setInspectorDrawerOpen = useLayoutStudioStore((s) => s.setInspectorDrawerOpen);
+  const setExportModalOpen = useLayoutStudioStore((s) => s.setExportModalOpen);
+  const setRightIslandOpen = useStudioStore((s) => s.setRightIslandOpen);
+  const tabIdPrefix = useId();
 
   const famSelId = useId();
   const tierSelId = useId();
@@ -250,32 +256,68 @@ export function LayoutRightSidebar(): React.ReactElement {
         </button>
       </div>
 
-      {/* Apple Keynote Top Segmented Switch: Page & Grid vs Selected Panel */}
-      <div className="dq-keynote-bar">
-        <div className="dq-keynote-seg" role="tablist" aria-label={t("layoutStudio.a11y.inspectorRegion")}>
+      {/* Unified Direction A 3-Tab Segmented Header: Presets / Refine / Audit */}
+      <div className="dq-inspector-shell-head">
+        <div
+          className="dq-inspector-tabs"
+          role="tablist"
+          aria-label={t("workspace.tabs.ariaLabel")}
+        >
           <button
             type="button"
             role="tab"
-            className="dq-keynote-seg__btn"
+            id={`${tabIdPrefix}-presets`}
+            className="dq-inspector-tabs__tab"
             aria-selected={inspectorTab === "page"}
             onClick={() => setInspectorTab("page")}
           >
-            {t("layoutStudio.right.tabPage")}
+            <span>{t("workspace.tabs.presets")}</span>
           </button>
           <button
             type="button"
             role="tab"
-            className="dq-keynote-seg__btn"
+            id={`${tabIdPrefix}-refine`}
+            className="dq-inspector-tabs__tab"
             aria-selected={inspectorTab === "panel"}
+            title={t("layoutStudio.right.tabPanel", { name: panelShortName })}
             onClick={() => setInspectorTab("panel")}
           >
-            {t("layoutStudio.right.tabPanel", { name: panelShortName })}
+            <span>{t("workspace.tabs.refine")}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id={`${tabIdPrefix}-audit`}
+            className="dq-inspector-tabs__tab"
+            aria-selected={inspectorTab === "audit"}
+            onClick={() => setInspectorTab("audit")}
+          >
+            <span
+              className={`dq-inspector-tabs__dot${
+                composed && !composed.audit.all_passed ? " dq-inspector-tabs__dot--warn" : ""
+              }`}
+              aria-hidden="true"
+            />
+            <span>{t("workspace.tabs.audit")}</span>
           </button>
         </div>
+        <button
+          type="button"
+          className="dq-btn dq-btn--ghost dq-btn--icon"
+          aria-label={t("workspace.island.collapseRight")}
+          title={t("workspace.island.collapseRight")}
+          onClick={() => setRightIslandOpen(false)}
+        >
+          <PanelRightClose size={14} strokeWidth={1.6} aria-hidden="true" />
+        </button>
       </div>
 
       {inspectorTab === "page" ? (
-        <div className="dq-layout-scroll">
+        <div
+          className="dq-layout-scroll"
+          role="tabpanel"
+          aria-labelledby={`${tabIdPrefix}-presets`}
+        >
           {/* Foolproof One-Click Journal Layout Card */}
           <div className="dq-autopilot-card dq-autopilot-card--layout">
             <div className="dq-autopilot-card__head">
@@ -576,23 +618,22 @@ export function LayoutRightSidebar(): React.ReactElement {
               </div>
             </div>
           </details>
-
-          {/* Disclosure 3: Quality Verification Summary */}
+        </div>
+      ) : inspectorTab === "audit" ? (
+        <div
+          className="dq-layout-scroll"
+          role="tabpanel"
+          aria-labelledby={`${tabIdPrefix}-audit`}
+        >
           {composed ? (
-            <details
-              className="dq-keynote-acc"
-              open={composed.audit.passed_count < composed.audit.total_count}
-            >
-              <summary className="dq-keynote-acc__sum">
-                <span className="dq-keynote-acc__lead">
-                  <ChevronDown className="dq-styles-chevron" size={14} strokeWidth={1.6} aria-hidden="true" />
-                  <span>
-                    {t("layoutStudio.right.checksSection", {
-                      passed: composed.audit.passed_count,
-                      total: composed.audit.total_count,
-                    })}
-                  </span>
-                </span>
+            <section className="dq-layout-block">
+              <div className="dq-layout-panel-head">
+                <h3 className="dq-layout-block__title">
+                  {t("layoutStudio.right.checksSection", {
+                    passed: composed.audit.passed_count,
+                    total: composed.audit.total_count,
+                  })}
+                </h3>
                 <span
                   className={`dq-style-pill${
                     composed.audit.passed_count === composed.audit.total_count
@@ -602,30 +643,43 @@ export function LayoutRightSidebar(): React.ReactElement {
                 >
                   {`${composed.audit.passed_count}/${composed.audit.total_count}`}
                 </span>
-              </summary>
-              <div className="dq-keynote-acc__body">
-                <div className="dq-layout-checks">
-                  {composed.audit.gates.map((g) => (
-                    <div key={g.id} className="dq-layout-check-row">
-                      <span className="dq-layout-check-row__name">
-                        <Check
-                          size={12}
-                          strokeWidth={2}
-                          color={g.passed ? "#111827" : "#B91C1C"}
-                          aria-hidden="true"
-                        />
-                        <span>{t(`layoutStudio.right.checks.${g.id}`)}</span>
-                      </span>
-                      <span className="dq-layout-check-row__val">{g.metric.split(" (")[0]}</span>
-                    </div>
-                  ))}
-                </div>
               </div>
-            </details>
+              <div className="dq-layout-checks">
+                {composed.audit.gates.map((g) => (
+                  <div key={g.id} className="dq-layout-check-row">
+                    <span className="dq-layout-check-row__name">
+                      <Check
+                        size={12}
+                        strokeWidth={2}
+                        color={g.passed ? "var(--status-pass)" : "var(--danger)"}
+                        aria-hidden="true"
+                      />
+                      <span>{t(`layoutStudio.right.checks.${g.id}`)}</span>
+                    </span>
+                    <span className="dq-layout-check-row__val">{g.metric.split(" (")[0]}</span>
+                  </div>
+                ))}
+              </div>
+            </section>
           ) : null}
+
+          <div className="dq-audit-quick-actions">
+            <button
+              type="button"
+              className="dq-audit-action-card"
+              onClick={() => setExportModalOpen(true)}
+            >
+              <span>{t("workspace.audit.modeBBtn")}</span>
+              <FileCode2 size={14} strokeWidth={1.6} aria-hidden="true" />
+            </button>
+          </div>
         </div>
       ) : focusedPanel ? (
-        <div className="dq-layout-scroll">
+        <div
+          className="dq-layout-scroll"
+          role="tabpanel"
+          aria-labelledby={`${tabIdPrefix}-refine`}
+        >
           {/* Per-Panel Inspector Header */}
           <section className="dq-layout-block">
             <div className="dq-layout-panel-head">

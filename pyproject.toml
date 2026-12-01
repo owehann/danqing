@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "danqing"
-version = "0.8.2"
-description = "Lossless Scientific Figure, Table & Manuscript Studio, 3,434 Verified Palettes, OKLCH Style Engine, and MCP Server"
+version = "1.0.0"
+description = "Lossless Scientific Figure, Table & Manuscript Gatekeeper Studio, 3,434 Verified Palettes, OKLCH Style Engine, and 16-Tool MCP Server"
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
@@ -30,6 +30,7 @@ dependencies = [
 ]
 
 [project.scripts]
+danqing = "danqing.cli:main"
 danqing-mcp = "danqing.mcp_server:main"
 
 [project.urls]
@@ -50,7 +51,7 @@ dev = [
 where = ["core"]
 
 [tool.setuptools.package-data]
-"danqing" = ["table_numeric_spec.json"]
+"danqing" = ["table_numeric_spec.json", "mcp_app/*.html"]
 "danqing.palettes" = ["data/*.json", "VERIFICATION.md"]
 
 [tool.pytest.ini_options]

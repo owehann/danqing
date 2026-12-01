@@ -29,6 +29,7 @@ import {
   X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { useStudioStore } from "../../store";
 import {
   type CanvasDropTarget,
   DEFAULT_PANEL_OVERRIDE,
@@ -1010,6 +1011,9 @@ export function LayoutCanvas(): React.ReactElement {
     document.addEventListener("pointercancel", onEnd);
   };
 
+  const leftIslandOpen = useStudioStore((s) => s.leftIslandOpen);
+  const rightIslandOpen = useStudioStore((s) => s.rightIslandOpen);
+
   const fitPaperToStage = (): void => {
     const el = stageScrollRef.current;
     if (!el || !composed) {
@@ -1018,15 +1022,27 @@ export function LayoutCanvas(): React.ReactElement {
     }
     const basePx = (composed.page_width_mm / 25.4) * 96;
     if (basePx <= 0) return;
-    const availW = Math.max(260, el.clientWidth - 40);
-    const idealPct = Math.max(55, Math.min(108, Math.floor((availW / basePx) * 100)));
+    const cs = window.getComputedStyle(el);
+    const padX = (parseFloat(cs.paddingLeft) || 0) + (parseFloat(cs.paddingRight) || 0);
+    const availW = Math.max(240, el.clientWidth - padX - 24);
+    const idealPct = Math.max(40, Math.min(108, Math.floor((availW / basePx) * 100)));
     setZoomPct(idealPct);
   };
 
   useEffect(() => {
-    fitPaperToStage();
+    const id = window.requestAnimationFrame(() => fitPaperToStage());
+    return () => window.cancelAnimationFrame(id);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [composed?.page_width_mm]);
+  }, [composed?.page_width_mm, leftIslandOpen, rightIslandOpen]);
+
+  useEffect(() => {
+    const onLayoutFit = (): void => {
+      fitPaperToStage();
+    };
+    window.addEventListener("danqing:layout-fit", onLayoutFit);
+    return () => window.removeEventListener("danqing:layout-fit", onLayoutFit);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [composed?.page_width_mm, leftIslandOpen, rightIslandOpen]);
 
   const paperWidthPx = composed
     ? Math.round((composed.page_width_mm / 25.4) * 96 * (zoomPct / 100))
@@ -1633,7 +1649,7 @@ export function LayoutCanvas(): React.ReactElement {
                   22,
                   Math.min(78, ((0.5 * (bx0 + bx1)) / composed.page_width_mm) * 100),
                 );
-                const placeBelow = by0 < 14.0;
+                const placeBelow = by0 < 28.0;
                 const yPct = placeBelow
                   ? ((by1 + 0.8) / composed.page_height_mm) * 100
                   : ((by0 - 0.6) / composed.page_height_mm) * 100;
@@ -1919,8 +1935,8 @@ export function LayoutCanvas(): React.ReactElement {
                 const curLine: ROILineStyle = (curRoi.line_style || activeRoiBox.line_style || "dashed") as ROILineStyle;
                 const curColor = (curRoi.color || activeRoiBox.color || "#F59E0B").toUpperCase();
                 const [rbx0, rby0, rbx1, rby1] = activeRoiBox.box_mm;
-                const cxPct = Math.max(26, Math.min(74, ((0.5 * (rbx0 + rbx1)) / composed.page_width_mm) * 100));
-                const placeBelow = rby0 < 15.0;
+                const cxPct = Math.max(46, Math.min(54, ((0.5 * (rbx0 + rbx1)) / composed.page_width_mm) * 100));
+                const placeBelow = rby0 < 38.0;
                 const yPct = placeBelow
                   ? ((rby1 + 1.0) / composed.page_height_mm) * 100
                   : ((rby0 - 0.9) / composed.page_height_mm) * 100;
@@ -2172,7 +2188,7 @@ export function LayoutCanvas(): React.ReactElement {
 
                 const [lx0, ly0, lx1, ly1] = focusedSlot.legend_box_mm;
                 const cxPct = Math.max(28, Math.min(72, ((0.5 * (lx0 + lx1)) / composed.page_width_mm) * 100));
-                const placeBelow = ly0 < 12.0;
+                const placeBelow = ly0 < 28.0;
                 const yPct = placeBelow
                   ? (ly1 / composed.page_height_mm) * 100
                   : (ly0 / composed.page_height_mm) * 100;

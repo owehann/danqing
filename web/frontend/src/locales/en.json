@@ -38,9 +38,11 @@
     "holdToCompare": "Hold to compare",
     "palettesDrawer": "Palettes",
     "shortcuts": "Shortcuts",
+    "manuscriptGate": "Manuscript Gatekeeper",
+    "psychophysicsLab": "Psychophysics Lab",
     "langEn": "EN",
     "langZh": "中",
-    "moreMenu": "Language & shortcuts",
+    "moreMenu": "Language, gatekeeper & shortcuts",
     "languageLabel": "Language",
     "export": "Export"
   },
@@ -200,13 +202,61 @@
       "muted": "Muted",
       "standard": "Standard",
       "vivid": "Vivid"
-    }
+    },
+    "manifold5AxisLabel": "5-Axis Print & Contrast Compiler",
+    "manifold5AxisToggle": "Joint color-blind, CMYK, grayscale & contrast solver",
+    "manifold5AxisHint": "Solves exact MILP over all 5 perceptual/print manifolds and injects vector dash & hatch fibers when k > 8.",
+    "pillContrast": "Contrast Lc {{val}}",
+    "pillGray": "Gray gap {{val}}",
+    "pillCmyk": "CMYK gap {{val}}",
+    "pillCsf": "Vision gap {{val}}",
+    "manifoldDashBadge": "{{count}} dashed stroke groups",
+    "manifoldPatternBadge": "{{count}} hatched area groups",
+    "fluorLutToggle": "2-Channel Fluorescence Safe LUT (R+G → Mag+Grn)",
+    "fluorLutHint": "Permits Rank-2 bijective remapping ONLY on verified 2-channel darkfield micrographs; H&E/WB stay bit-identical."
   },
   "styles": {
     "heading": "Style sculpting",
     "optionalTag": "Optional",
     "off": "Off",
     "lead": "Harmonize the active palette into a unified tonal mood while keeping group contrast clear."
+  },
+  "aestheticDna": {
+    "heading": "Digital Aesthetic DNA",
+    "lead": "Extract perceptual color harmony laws from any artwork or reference plate and transport this figure without changing shape geometry.",
+    "radarLabel": "6D Digital Aesthetic DNA comparison",
+    "salienceBias": "Salience skew",
+    "geometryDrift": "Geometry drift",
+    "zeroDrift": "0.00 px",
+    "evidenceLock": "Primary images",
+    "lockedCount": "{{count}} byte-locked",
+    "lockedReady": "Byte-locked",
+    "c2paReady": "Provenance credential ready",
+    "referenceHeading": "Art-to-Science reference DNA",
+    "uploadArtworkBtn": "Extract DNA from artwork / image",
+    "extracting": "Extracting aesthetic DNA…",
+    "paretoLabel": "Aesthetics–Accessibility Pareto",
+    "axes": {
+      "ca": "C·A^γ",
+      "iso": "Iso-C",
+      "hue": "Hue",
+      "lgt": "L-Step",
+      "spc": "Space",
+      "gam": "Restraint"
+    },
+    "presets": {
+      "ruCeladon": "Song Ru Celadon",
+      "mineralDanqing": "Mineral Danqing",
+      "mingCobalt": "Ming Cobalt",
+      "familleRose": "Famille Rose"
+    },
+    "reviewerTitle": "Reviewer integrity & Methods disclosure",
+    "auditableBadge": "Auditable vector partition",
+    "nonAuditableBadge": "Flattened input refused",
+    "editSummary": "{{groups}} groups · {{scales}} scales · {{protected}} locked images",
+    "disclosureLabel": "Ready-to-paste Methods disclosure",
+    "copyDisclosure": "Copy",
+    "copiedDisclosure": "Copied"
   },
   "export": {
     "title": "Export figure",
@@ -229,6 +279,10 @@
     "checkImages": "Raw images untouched ({{count}})",
     "checkColorblind": "Color-blind safe (Deuteranopia)",
     "checkColorblindWarn": "Some elements in {{panels}} may look close under Deuteranopia",
+    "check5Axis": "5-Axis Manifold: Contrast ≥ {{apca}} · Gray gap {{gray}} · CMYK gap {{cmyk}}",
+    "checkDashed": "Dual-channel dash coding injected on {{count}} stroke groups (k > k*)",
+    "checkPatterned": "Dual-channel vector hatch patterns injected on {{count}} area groups (k > k*)",
+    "checkFluorLut": "Rank-2 bijective R+G → Mag+Grn LUT verified on {{count}} 2-ch micrographs",
     "download": "Download",
     "downloadAnyway": "Download anyway",
     "close": "Close"
@@ -639,7 +693,21 @@
         "zebra": "Alternating zebra",
         "group_breathing": "3-row breathing tint"
       },
-      "tabularNums": "Monospaced right-aligned digits (tabular-nums)"
+      "tabularNums": "Monospaced right-aligned digits (tabular-nums)",
+      "secForensics": "Source-Free Math Forensics",
+      "forensicsHint": "Checks GRIM, Analytic-GRIMMER SD parity, Bhatia-Davis bounds, Count-%, and statcheck consistency.",
+      "forensicsRunBtn": "Run GRIM · GRIMMER · BD · statcheck audit",
+      "forensicsRunning": "Auditing…",
+      "forensicsClean": "0 inconsistencies ({{checked}} checks)",
+      "forensicsIssues": "{{count}} inconsistency found ({{checked}} checks)",
+      "forensicsBadgeReady": "GRIMMER / statcheck",
+      "crossModalTitle": "Cross-Modal Figure–Table Audit (CM1–CM3)",
+      "crossModalHint": "Upload a vector PDF/SVG bar+dot plot to verify dot N, axis-calibrated bar heights, and bracket stars vs this table.",
+      "crossModalCaptionPlaceholder": "Optional figure caption text (e.g. n = 8, Control vs Treated: P = 0.001)",
+      "crossModalUploadBtn": "Check paired PDF / SVG figure",
+      "crossModalClean": "Cross-modal consistent ({{checked}} CM1–CM3 checks)",
+      "crossModalIssues": "{{count}} cross-modal contradiction(s) ({{checked}} checks)",
+      "crossModalItem": "{{rule}} · {{kind}} · {{group}}"
     },
     "palettes": {
       "autoContrastBadge": "WCAG AA",
@@ -1082,5 +1150,87 @@
       "closeInspector": "Close layout drawer",
       "packThumbAlt": "Sample pack preview: {{title}}"
     }
+  },
+  "manuscriptGate": {
+    "title": "Whole-Manuscript Gatekeeper & Compiler",
+    "lead": "Upload a .zip or .tar.gz manuscript bundle (LaTeX, Markdown, JATS XML, PDF/SVG figures, CSV/TSV tables) or audit our bundled submission.",
+    "chooseArchive": "Choose manuscript archive (.zip / .tar.gz)",
+    "runArchive": "Audit Archive",
+    "runSelfDemo": "Audit Bundled Manuscript",
+    "running": "Auditing manuscript…",
+    "compileToggle": "Also compile joint cross-figure color & fiber fixes",
+    "paletteLabel": "Target palette",
+    "paletteOkabeIto": "Okabe-Ito",
+    "paletteNpg": "Nature Reviews (NPG)",
+    "noInputError": "Choose a .zip/.tar.gz file first or run the bundled sample.",
+    "requestError": "Manuscript gatekeeper request failed.",
+    "verdictClean": "Manuscript passes all five checks",
+    "verdictNeedsFix": "Action required before submission",
+    "dlHtml": "HTML Referee Report",
+    "dlPatch": "TeX Fix Patch",
+    "dlCert": "Manuscript Passport",
+    "m1Label": "Cross-Figure Drift",
+    "m2Label": "Print Font Failures",
+    "m3Label": "Figures Audited",
+    "m4Label": "Table Anomalies",
+    "m5Label": "Cross-Modal Flags"
+  },
+  "psychophysics": {
+    "title": "Blinded A/B Visual Psychophysics Bench",
+    "progress": "Trial {{current}} of {{total}} · Recorded: {{answered}}",
+    "cvdToggle": "Simulate Deuteranopia",
+    "cvdActive": "Deuteranopia View Active",
+    "loading": "Loading blinded figure pairs…",
+    "loadError": "Could not load blinded stimuli trials from server.",
+    "evalError": "Could not score responses.",
+    "trialMeta": "{{trialId}} · Domain: {{domain}} · Elements: {{entities}} · Protected raw images: {{regions}}",
+    "altLeft": "Blinded figure candidate Left for {{trialId}}",
+    "altRight": "Blinded figure candidate Right for {{trialId}}",
+    "preferA": "Prefer Left (A)",
+    "preferB": "Prefer Right (B)",
+    "prevBtn": "Previous",
+    "nextBtn": "Next",
+    "scoreBtn": "Score & Unblind ({{count}})",
+    "resultHeadline": "Preference for Danqing: {{wins}} / {{total}} ({{pct}}%) · two-sided binomial p = {{pval}}"
+  },
+  "workspace": {
+    "tabs": {
+      "presets": "Presets",
+      "refine": "Refine",
+      "audit": "Audit",
+      "ariaLabel": "Inspector sections"
+    },
+    "dock": {
+      "ariaLabel": "Canvas quick controls",
+      "zenMode": "Zen Canvas",
+      "exitZen": "Show Panels",
+      "zenTitle": "Hide or restore floating side panels (Z)"
+    },
+    "island": {
+      "collapseLeft": "Collapse left panel",
+      "collapseRight": "Collapse inspector",
+      "openPanels": "Panels",
+      "openElements": "Elements",
+      "openStructure": "Structure",
+      "openInspector": "Inspector"
+    },
+    "gate": {
+      "layoutPassed": "{{passed}}/{{total}}",
+      "layoutTitle": "Layout compliance gate: {{passed}}/{{total}} passed (click to audit)",
+      "figureShield": "Color Audit",
+      "figureTitle": "Open color audit, CVD preview, and manuscript gatekeeper",
+      "tableAudit": "Forensics",
+      "tableTitle": "Open GRIM / aGRIMMER statistical forensics & cross-modal audit"
+    },
+    "refineEmpty": {
+      "figure": "Click any color mark on the canvas or left panel to fine-tune its swatch, opacity, emphasis role, or split layers.",
+      "goPresets": "Back to Presets & Palettes"
+    },
+    "audit": {
+      "modeBBtn": "Open Mode B Millimeter Lockfile & Export",
+      "manuscriptBtn": "Full Manuscript Gatekeeper",
+      "psychophysicsBtn": "Blinded Psychophysics Lab"
+    },
+    "loadingStudio": "Loading studio…"
   }
 }

@@ -1,31 +1,39 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { Suspense, lazy, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ElementsPanel } from "./components/ElementsPanel";
-import { ExportDialog } from "./components/ExportDialog";
-import { FigureCanvas } from "./components/FigureCanvas";
 import { LandingView } from "./components/LandingView";
-import { LayoutCanvas } from "./components/layout/LayoutCanvas";
-import { LayoutDialogs } from "./components/layout/LayoutDialogs";
-import { LayoutElementsPanel } from "./components/layout/LayoutElementsPanel";
 import { LayoutLandingView } from "./components/layout/LayoutLandingView";
-import { LayoutRightSidebar } from "./components/layout/LayoutRightSidebar";
 import { ProcessingView } from "./components/ProcessingView";
-import { RightSidebar } from "./components/RightSidebar";
-import { TableCanvas } from "./components/table/TableCanvas";
-import { TableDialogs } from "./components/table/TableDialogs";
 import { TableLandingView } from "./components/table/TableLandingView";
-import { TableStructurePanel } from "./components/table/TableStructurePanel";
-import { TableStylePanel } from "./components/table/TableStylePanel";
 import { TopBar } from "./components/TopBar";
 import { UploadDialogs } from "./components/UploadDialogs";
 import { useLayoutStudioStore } from "./layout/layoutStore";
 import { useStudioStore } from "./store";
 import { useTableStudioStore } from "./table/tableStore";
 
+const LayoutWorkspace = lazy(() => import("./components/layout/LayoutWorkspace"));
+const LayoutDialogs = lazy(() =>
+  import("./components/layout/LayoutDialogs").then((m) => ({ default: m.LayoutDialogs })),
+);
+const FigureWorkspace = lazy(() => import("./components/FigureWorkspace"));
+const ExportDialog = lazy(() =>
+  import("./components/ExportDialog").then((m) => ({ default: m.ExportDialog })),
+);
+const TableWorkspace = lazy(() => import("./components/table/TableWorkspace"));
+const TableDialogs = lazy(() =>
+  import("./components/table/TableDialogs").then((m) => ({ default: m.TableDialogs })),
+);
+const ManuscriptGateModal = lazy(() =>
+  import("./components/ManuscriptGateModal").then((m) => ({ default: m.ManuscriptGateModal })),
+);
+const PsychophysicsModal = lazy(() =>
+  import("./components/PsychophysicsModal").then((m) => ({ default: m.PsychophysicsModal })),
+);
+
 export function App(): React.ReactElement {
   const { t } = useTranslation();
   const studioMode = useStudioStore((s) => s.studioMode);
   const pageMode = useStudioStore((s) => s.pageMode);
+  const activeDialog = useStudioStore((s) => s.activeDialog);
   const tablePageMode = useTableStudioStore((s) => s.tablePageMode);
   const layoutPageMode = useLayoutStudioStore((s) => s.layoutPageMode);
   const initCatalog = useStudioStore((s) => s.initCatalog);
@@ -35,11 +43,16 @@ export function App(): React.ReactElement {
   const [windowDragActive, setWindowDragActive] = useState(false);
   const dragDepthRef = useRef(0);
 
+  const isLanding =
+    (studioMode === "layout" && layoutPageMode === "landing") ||
+    (studioMode === "table" && tablePageMode === "landing") ||
+    (studioMode === "figure" && pageMode === "landing");
+
   useEffect(() => {
     void initCatalog();
   }, [initCatalog]);
 
-  // Global drag-and-drop, clipboard SVG paste, keyboard shortcuts, and tab-close beacon cleanup
+  // Global drag-and-drop, clipboard SVG/table paste, keyboard shortcuts, and tab-close beacon cleanup
   useEffect(() => {
     const hasFiles = (dt: DataTransfer | null): boolean =>
       Boolean(dt && Array.from(dt.types).includes("Files"));
@@ -127,6 +140,28 @@ export function App(): React.ReactElement {
         e.preventDefault();
         state.openDialog("shortcuts");
         return;
+      }
+
+      // Single-key Zen Canvas toggle (Z without modifiers, strictly outside modals/inputs)
+      if (
+        e.key.toLowerCase() === "z" &&
+        !e.metaKey &&
+        !e.ctrlKey &&
+        !e.altKey &&
+        !e.shiftKey &&
+        state.activeDialog === null
+      ) {
+        const layMode = useLayoutStudioStore.getState().layoutPageMode;
+        const tblMode = useTableStudioStore.getState().tablePageMode;
+        const inAnyEditor =
+          (state.studioMode === "layout" && layMode === "editor") ||
+          (state.studioMode === "table" && tblMode === "editor") ||
+          (state.studioMode === "figure" && state.pageMode === "editor" && Boolean(state.figure));
+        if (inAnyEditor) {
+          e.preventDefault();
+          state.toggleZenMode();
+          return;
+        }
       }
 
       if (state.studioMode === "table") {
@@ -251,6 +286,8 @@ export function App(): React.ReactElement {
     };
   }, [uploadFile, uploadSvgText]);
 
+  const fallbackEl = <div className="dq-studio-fallback">{t("workspace.loadingStudio")}</div>;
+
   return (
     <>
       <div className="dq-desktop-guard">
@@ -258,7 +295,7 @@ export function App(): React.ReactElement {
         <p>{t("app.desktopOnlyBody")}</p>
       </div>
 
-      <div className="dq-app-shell">
+      <div className={`dq-app-shell${isLanding ? " dq-app-shell--landing" : ""}`}>
         <a href="#main-canvas" className="skip-link visually-hidden">
           {t("a11y.skipToMain")}
         </a>
@@ -287,43 +324,57 @@ export function App(): React.ReactElement {
             {layoutPageMode === "landing" ? (
               <LayoutLandingView />
             ) : (
-              <div className="dq-editor">
-                <LayoutElementsPanel />
-                <LayoutCanvas />
-                <LayoutRightSidebar />
-              </div>
+              <Suspense fallback={fallbackEl}>
+                <LayoutWorkspace />
+              </Suspense>
             )}
-            <LayoutDialogs />
+            {layoutPageMode === "editor" ? (
+              <Suspense fallback={null}>
+                <LayoutDialogs />
+              </Suspense>
+            ) : null}
           </>
         ) : studioMode === "table" ? (
           <>
             {tablePageMode === "landing" ? (
               <TableLandingView />
             ) : (
-              <div className="dq-table-editor">
-                <TableStructurePanel />
-                <TableCanvas />
-                <TableStylePanel />
-              </div>
+              <Suspense fallback={fallbackEl}>
+                <TableWorkspace />
+              </Suspense>
             )}
-            <TableDialogs />
+            <Suspense fallback={null}>
+              <TableDialogs />
+            </Suspense>
           </>
         ) : (
           <>
             {pageMode === "landing" ? <LandingView /> : null}
             {pageMode === "processing" ? <ProcessingView /> : null}
             {pageMode === "editor" ? (
-              <div className="dq-editor">
-                <ElementsPanel />
-                <FigureCanvas />
-                <RightSidebar />
-              </div>
+              <Suspense fallback={fallbackEl}>
+                <FigureWorkspace />
+              </Suspense>
             ) : null}
-            <ExportDialog />
+            {pageMode === "editor" ? (
+              <Suspense fallback={null}>
+                <ExportDialog />
+              </Suspense>
+            ) : null}
           </>
         )}
 
         <UploadDialogs />
+        {activeDialog === "manuscript" ? (
+          <Suspense fallback={null}>
+            <ManuscriptGateModal />
+          </Suspense>
+        ) : null}
+        {activeDialog === "psychophysics" ? (
+          <Suspense fallback={null}>
+            <PsychophysicsModal />
+          </Suspense>
+        ) : null}
       </div>
     </>
   );

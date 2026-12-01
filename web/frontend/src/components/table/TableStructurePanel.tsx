@@ -8,12 +8,14 @@ import {
   Eye,
   EyeOff,
   GripVertical,
+  PanelLeftClose,
   Plus,
   RotateCcw,
   Sparkles,
   Trash2,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { useStudioStore } from "../../store";
 import { BUILTIN_TABLE_RAMPS } from "../../table/color";
 import type {
   ColumnRole,
@@ -45,6 +47,7 @@ export function TableStructurePanel(): React.ReactElement | null {
   const revertComputedToRaw = useTableStudioStore((s) => s.revertComputedToRaw);
   const busy = useTableStudioStore((s) => s.busy);
   const announce = useTableStudioStore((s) => s.announce);
+  const setLeftIslandOpen = useStudioStore((s) => s.setLeftIslandOpen);
 
   const doc = docs[activeId];
   const langKey: "en" | "zh" = i18n.language.startsWith("zh") ? "zh" : "en";
@@ -223,6 +226,20 @@ export function TableStructurePanel(): React.ReactElement | null {
       aria-label={t("tableStudio.a11y.structureRegion")}
       className="dq-elements-panel dq-table-structure-panel"
     >
+      <div className="dq-table-structure-head">
+        <span className="dq-table-structure-head__title">
+          {t("workspace.island.openStructure")}
+        </span>
+        <button
+          type="button"
+          className="dq-btn dq-btn--ghost dq-btn--icon"
+          aria-label={t("workspace.island.collapseLeft")}
+          title={t("workspace.island.collapseLeft")}
+          onClick={() => setLeftIslandOpen(false)}
+        >
+          <PanelLeftClose size={14} strokeWidth={1.6} aria-hidden="true" />
+        </button>
+      </div>
       <div className="dq-table-structure-scroll">
         {/* 0. Statistical Summary Compute (always reachable when dataset has raw observations) */}
         {baseSmartCompute ? (

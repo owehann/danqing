@@ -1,18 +1,19 @@
 cff-version: 1.2.0
 message: "If Danqing saves you time on scientific figures, please cite the software using these metadata."
 type: software
-title: "Danqing (丹青): Lossless Scientific Figure & Manuscript Recoloring Studio"
+title: "Danqing (丹青): Lossless Scientific Figure, Table & Manuscript Gatekeeper Studio"
 abstract: >-
-  Open-source lossless vector PDF/SVG scientific figure and manuscript recoloring studio,
-  MCP server, and AI agent plugin. Eliminates hours of tedious trial-and-error hex tweaking
-  with 3,434 primary-source-verified accessible, CNS/journal, museum, Sanzo Wada, and CC0 Eastern mineral palettes
-  while keeping every coordinate, glyph, and raw experimental image (Western blots, H&E) intact.
+  Open-source lossless vector PDF/SVG scientific figure, table forensics, and full-manuscript Gatekeeper
+  compiler, 16-tool MCP server, and Antigravity plugin. Pairs 3,434 primary-source-verified accessible,
+  CNS/journal, museum, Sanzo Wada, and CC0 Eastern mineral palettes with fiber-bundle encodings (APCA >= 45),
+  Mondrian G0-CRC physical evidence lock, Rank-2 O7 fluorescence bijection, Theorem 4b Analytic-GRIMMER table
+  forensics, and M1-M5 cross-modal manuscript verification.
 authors:
   - family-names: "Han"
     given-names: "Xinyin"
     alias: "owehann"
-version: "0.8.2"
-date-released: "2026-11-21"
+version: "1.0.0"
+date-released: "2026-11-25"
 license: "Apache-2.0"
 repository-code: "https://github.com/owehann/danqing"
 url: "https://danqing.onrender.com"
@@ -25,3 +26,6 @@ keywords:
   - svg
   - mcp-server
   - agent-skill
+  - manuscript-gatekeeper
+  - table-forensics
+  - github-action

@@ -160,6 +160,16 @@ export interface FigureDiagnostics {
   colorblind_problem_panels: string[];
   min_de2000_normal: number;
   min_de2000_deutan: number;
+  min_de2000_tritan?: number;
+  min_de2000_grayscale?: number;
+  min_de2000_cmyk_print?: number;
+  min_de2000_retinal_csf?: number;
+  g3_apca_min_lc?: number;
+  capacity_phase_exceeded?: boolean;
+  theoretical_k_star_5axis?: number;
+  dual_channel_dashed_groups?: number;
+  dual_channel_patterned_groups?: number;
+  fiber_bundle_5axis_pass?: boolean;
 }
 
 export interface PanelBox {
@@ -186,6 +196,8 @@ export interface FigureState {
   rule: CrossPanelRule;
   vibrancy: VibrancyMode;
   aesthetic_style: string | null;
+  manifold_5axis_mode?: boolean;
+  allow_fluorescence_lut?: boolean;
   keep_consistent: boolean;
   can_undo: boolean;
   can_redo: boolean;
@@ -238,6 +250,15 @@ export interface ExportChecksResult {
       min_de_deutan: number;
       problem_panels: string[];
     };
+    apca_min_lc?: number;
+    min_de_grayscale?: number;
+    min_de_cmyk?: number;
+    retinal_csf_min_de?: number;
+    capacity_phase_exceeded?: boolean;
+    dual_channel_dashed_groups?: number;
+    dual_channel_patterned_groups?: number;
+    fiber_bundle_5axis_pass?: boolean;
+    remapped_fluorescence_xobjects?: string[];
     all_passed: boolean;
     integrity_passed: boolean;
   };
@@ -248,4 +269,60 @@ export type ManuscriptPresetKey = "cns_clean" | "clinical" | "omics" | "museum";
 export interface ManuscriptRecommendation {
   palette_id: string;
   reason: LocalizedText;
+}
+
+export interface AestheticSceneSnapshot {
+  n_entities: number;
+  radar_6d: Record<string, number>;
+  phi_score: number;
+  salience_bias_ratio: number;
+  bujack_speed_cv: number;
+  ca_gamma?: number;
+  ca_envelope?: number;
+  chroma_area_points?: Array<{
+    entity_id: string;
+    label: string;
+    hex: string;
+    area_fraction: number;
+    L: number;
+    C: number;
+    h: number;
+    ca_product: number;
+  }>;
+}
+
+export interface ReviewerIntegritySummary {
+  auditable_vector_source: boolean;
+  vector_entities_total: number;
+  vector_groups_recolored: number;
+  continuous_scales_recolored: number;
+  protected_evidence_count: number;
+  geometry_drift_px: number;
+  reference_label_en: string;
+  reference_label_zh: string;
+  disclosure_en: string;
+  disclosure_zh: string;
+}
+
+export interface FigureAestheticsReport {
+  figure_id: string;
+  is_original_mode: boolean;
+  active_style_id: string | null;
+  before: AestheticSceneSnapshot;
+  after: AestheticSceneSnapshot;
+  delta_phi: number;
+  protected_evidence_count: number;
+  geometry_lock: boolean;
+  c2pa_claim_generator: string;
+  reference_dna?: {
+    style_id: string;
+    name: LocalizedText;
+    source_sha256: string;
+    preview_swatches: string[];
+    seq_stops: string[];
+    div_stops: string[];
+    radar_6d: Record<string, number>;
+    phi_score: number;
+  } | null;
+  reviewer_integrity_summary?: ReviewerIntegritySummary | null;
 }

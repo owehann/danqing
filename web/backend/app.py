@@ -35,6 +35,7 @@ import zipfile
 from dataclasses import asdict, dataclass, field
 from functools import lru_cache
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal
 
 import numpy as np
@@ -47,6 +48,7 @@ from fastapi.staticfiles import StaticFiles
 from PIL import Image
 from pydantic import BaseModel
 
+from danqing.certificate import build_fidelity_certificate
 from danqing.color_science import interpolate_oklch_lut, srgb01_to_hex
 from danqing.manuscript_matcher import match_manuscript_palettes
 from danqing.exporter import (
@@ -73,8 +75,9 @@ from danqing.solver import (
     evaluate_gates,
     normalize_role,
     solve_scene_colors,
+    solve_scene_colors_v2_manifold,
 )
-from danqing.style_engine import STYLE_PROFILES, apply_style_to_solve_result, list_styles
+from danqing.style_engine import CUSTOM_STYLE_PROFILES, STYLE_PROFILES, apply_style_to_solve_result, list_styles
 from danqing.svg_engine import (
     SvgScene,
     export_recolored_svg,
@@ -208,6 +211,8 @@ class HistorySnapshot:
     aesthetic_style: str | None
     entities: dict[str, SemanticEntity]
     continuous_scales: dict[str, ContinuousScale]
+    manifold_5axis_mode: bool = False
+    allow_fluorescence_lut: bool = False
 
 
 _VISITOR_SID_HEX_RE = re.compile(r"^[a-f0-9]{32}$")
@@ -239,11 +244,39 @@ class VisitorWorkspace:
     visitor_sid: str
     keep_consistent: bool = True
     manuscript_registry: dict[str, str] = field(default_factory=dict)
+    manuscript_registry_meta: dict[str, tuple[str, str, str]] = field(default_factory=dict)
+    manuscript_manual_pins: dict[str, str] = field(default_factory=dict)
     upload_timestamps: list[float] = field(default_factory=list)
     last_accessed: float = field(default_factory=time.time)
 
     def touch(self) -> None:
         self.last_accessed = time.time()
+
+
+def _active_pins_for_session(
+    ws: VisitorWorkspace,
+    sess: SceneSession,
+    *,
+    palette_id: str | None = None,
+) -> dict[str, str]:
+    if not ws.keep_consistent or sess.panel_palettes:
+        return {}
+    eff_pal = palette_id or sess.palette_id
+    pins: dict[str, str] = {}
+    for norm_k, hx in ws.manuscript_registry.items():
+        meta = ws.manuscript_registry_meta.get(norm_k)
+        if meta is not None and meta[0] != sess.scene_id and meta[1] == eff_pal and meta[2] == sess.vibrancy:
+            pins[norm_k] = hx
+    pins.update(ws.manuscript_manual_pins)
+    return pins
+
+
+def _clear_scene_registry_entries(ws: VisitorWorkspace, scene_id: str) -> None:
+    stale_keys = [k for k, meta in ws.manuscript_registry_meta.items() if meta[0] == scene_id]
+    for k in stale_keys:
+        ws.manuscript_registry_meta.pop(k, None)
+        if k not in ws.manuscript_manual_pins:
+            ws.manuscript_registry.pop(k, None)
 
 
 @dataclass
@@ -276,6 +309,8 @@ class SceneSession:
     rule: Literal["same_name", "unique"] = "same_name"
     vibrancy: VibrancyMode = "standard"
     aesthetic_style: str | None = None
+    manifold_5axis_mode: bool = False
+    allow_fluorescence_lut: bool = False
     last_solve: SolveResult | None = None
     undo_stack: list[HistorySnapshot] = field(default_factory=list)
     redo_stack: list[HistorySnapshot] = field(default_factory=list)
@@ -327,6 +362,8 @@ class SceneSession:
             aesthetic_style=self.aesthetic_style,
             entities=copy.deepcopy(self.parsed.entities),
             continuous_scales=copy.deepcopy(self.parsed.continuous_scales),
+            manifold_5axis_mode=self.manifold_5axis_mode,
+            allow_fluorescence_lut=self.allow_fluorescence_lut,
         )
 
     def restore(self, snap: HistorySnapshot) -> None:
@@ -337,6 +374,8 @@ class SceneSession:
         self.rule = snap.rule
         self.vibrancy = snap.vibrancy
         self.aesthetic_style = snap.aesthetic_style
+        self.manifold_5axis_mode = snap.manifold_5axis_mode
+        self.allow_fluorescence_lut = snap.allow_fluorescence_lut
         self.parsed.entities = copy.deepcopy(snap.entities)
         self.parsed.continuous_scales = copy.deepcopy(snap.continuous_scales)
 
@@ -529,6 +568,7 @@ def _solve_session_colors(
     collision_scope: CollisionScope,
     active_pins: dict[str, str],
     vibrancy: VibrancyMode,
+    manifold_5axis_mode: bool = False,
 ) -> SolveResult:
     """Solve colors across either the entire figure or independent per-panel palette assignments."""
     if not panel_palettes:
@@ -556,6 +596,8 @@ def _solve_session_colors(
                 palette_color_count=sr_ref.diagnostics["palette_color_count"],
                 required_color_count=sr_ref.diagnostics["required_color_count"],
                 generated_count=0,
+                scale_stops=sc_stops,
+                color_groups=color_groups,
             )
             return SolveResult(
                 palette_id=default_palette_id,
@@ -567,6 +609,18 @@ def _solve_session_colors(
                 entity_swatches=sr_ref.entity_swatches,
                 inspector_swatches=sr_ref.inspector_swatches,
                 diagnostics=diag,
+            )
+
+        if manifold_5axis_mode:
+            return solve_scene_colors_v2_manifold(
+                SimpleNamespace(
+                    entities=entities,
+                    color_groups=color_groups,
+                    continuous_scales=continuous_scales,
+                    evidence_regions=evidence_regions,
+                ),
+                style_id=default_palette_id,
+                collision_scope=collision_scope,
             )
 
         return solve_scene_colors(
@@ -636,6 +690,8 @@ def _solve_session_colors(
         palette_color_count=sr_fallback.diagnostics["palette_color_count"],
         required_color_count=sr_fallback.diagnostics["required_color_count"],
         generated_count=total_generated,
+        scale_stops=sc_stops,
+        color_groups=color_groups,
     )
     return SolveResult(
         palette_id=default_palette_id,
@@ -661,10 +717,10 @@ def _recompute_session(sess: SceneSession) -> None:
 
     ws = _get_visitor_workspace(sess.owner_sid)
     p = sess.parsed
-    active_pins = ws.manuscript_registry if (ws.keep_consistent and not sess.panel_palettes) else {}
+    active_pins = _active_pins_for_session(ws, sess)
     all_pids = [pb.panel_id for pb in p.panels]
 
-    sr = _solve_session_colors(
+    sr_base = _solve_session_colors(
         entities=p.entities,
         color_groups=p.color_groups,
         continuous_scales=p.continuous_scales,
@@ -676,15 +732,22 @@ def _recompute_session(sess: SceneSession) -> None:
         collision_scope=sess.collision_scope,
         active_pins=active_pins,
         vibrancy=sess.vibrancy,
+        manifold_5axis_mode=sess.manifold_5axis_mode,
     )
-    if sess.aesthetic_style and sess.aesthetic_style in STYLE_PROFILES:
-        sr = apply_style_to_solve_result(p, sr, sess.aesthetic_style)
-    for eid, hx in sr.entity_hex.items():
-        p.entities[eid].current_hex = hx
-        if ws.keep_consistent and (not sess.is_original_mode or sess.aesthetic_style) and not sess.panel_palettes:
+    if ws.keep_consistent and not sess.is_original_mode and not sess.panel_palettes:
+        for eid, hx in sr_base.entity_hex.items():
             norm_k = p.entities[eid].label.strip().lower()
             if norm_k and not ("group ·" in norm_k and norm_k.endswith(("mark", "marks"))):
-                ws.manuscript_registry[norm_k] = hx
+                if norm_k not in ws.manuscript_manual_pins:
+                    ws.manuscript_registry[norm_k] = hx
+                    ws.manuscript_registry_meta[norm_k] = (sess.scene_id, sess.palette_id, sess.vibrancy)
+
+    if sess.aesthetic_style and (sess.aesthetic_style in STYLE_PROFILES or sess.aesthetic_style in CUSTOM_STYLE_PROFILES):
+        sr = apply_style_to_solve_result(p, sr_base, sess.aesthetic_style)
+    else:
+        sr = sr_base
+    for eid, hx in sr.entity_hex.items():
+        p.entities[eid].current_hex = hx
     for gid, hx in sr.group_hex.items():
         p.color_groups[gid].current_hex = hx
     for sid, stops in sr.scale_stops.items():
@@ -834,6 +897,8 @@ def _serialize_v2_figure(sess: SceneSession) -> dict[str, Any]:
         "rule": sess.rule,
         "vibrancy": sess.vibrancy,
         "aesthetic_style": sess.aesthetic_style,
+        "manifold_5axis_mode": sess.manifold_5axis_mode,
+        "allow_fluorescence_lut": sess.allow_fluorescence_lut,
         "keep_consistent": _get_visitor_workspace(sess.owner_sid).keep_consistent,
         "can_undo": len(sess.undo_stack) > 0,
         "can_redo": len(sess.redo_stack) > 0,
@@ -1148,7 +1213,7 @@ def list_v2_palettes() -> Response:
 
 @app.get("/api/v2/styles")
 def list_v2_styles() -> dict[str, Any]:
-    return {"styles": [s.to_api_dict() for s in list_styles()]}
+    return {"styles": [s.to_api_dict() for s in list_styles(include_custom=True)]}
 
 
 @app.get("/api/v2/presets/{preset_id}/thumbnail")
@@ -1638,6 +1703,8 @@ class PatchStateRequest(BaseModel):
         "set_rule",
         "set_vibrancy",
         "set_aesthetic_style",
+        "set_manifold_mode",
+        "set_fluorescence_lut",
         "invert_scale",
         "set_keep_consistent",
         "undo",
@@ -1645,6 +1712,8 @@ class PatchStateRequest(BaseModel):
     ]
     palette_id: str | None = None
     aesthetic_style: str | None = None
+    manifold_5axis_mode: bool | None = None
+    allow_fluorescence_lut: bool | None = None
     target_panels: list[str] | None = None
     preferred_panel: str | None = None
     entity_id: str | None = None
@@ -1691,6 +1760,8 @@ def patch_v2_figure_state(figure_id: str, req: PatchStateRequest) -> dict[str, A
         ws.keep_consistent = bool(req.keep_consistent)
         if not ws.keep_consistent:
             ws.manuscript_registry.clear()
+            ws.manuscript_registry_meta.clear()
+            ws.manuscript_manual_pins.clear()
         _recompute_session(sess)
     else:
         sess.undo_stack.append(sess.snapshot())
@@ -1747,8 +1818,11 @@ def patch_v2_figure_state(figure_id: str, req: PatchStateRequest) -> dict[str, A
                 sess.is_original_mode = False
         elif req.action == "reset_to_original":
             sess.is_original_mode = True
+            sess.manifold_5axis_mode = False
+            sess.allow_fluorescence_lut = False
             sess.aesthetic_style = None
             sess.panel_palettes.clear()
+            _clear_scene_registry_entries(ws, sess.scene_id)
             if sess.initial_entities:
                 prev_ids = list(p.entities.keys())
                 p.entities = copy.deepcopy(sess.initial_entities)
@@ -1763,7 +1837,7 @@ def patch_v2_figure_state(figure_id: str, req: PatchStateRequest) -> dict[str, A
             raw_st = (req.aesthetic_style or "").strip().lower()
             if not raw_st or raw_st in ("none", "off", "__none__"):
                 sess.aesthetic_style = None
-            elif raw_st in STYLE_PROFILES:
+            elif raw_st in STYLE_PROFILES or raw_st in CUSTOM_STYLE_PROFILES:
                 sess.aesthetic_style = raw_st
             else:
                 raise HTTPException(status_code=400, detail=f"Unknown aesthetic style: {req.aesthetic_style}")
@@ -1801,7 +1875,9 @@ def patch_v2_figure_state(figure_id: str, req: PatchStateRequest) -> dict[str, A
                 # while keeping `is_original_mode` intact so all other unlocked elements stay at their original colors!
                 ent.locked = True
                 if ws.keep_consistent and not ent.unlinked:
-                    ws.manuscript_registry[ent.label.strip().lower()] = hx
+                    norm_k = ent.label.strip().lower()
+                    ws.manuscript_manual_pins[norm_k] = hx
+                    ws.manuscript_registry[norm_k] = hx
         elif req.action == "set_opacity" and req.opacity is not None:
             raw_targets = req.entity_ids or ([req.entity_id] if req.entity_id else [])
             clamped_op = max(0.05, min(1.0, round(float(req.opacity), 2)))
@@ -1995,12 +2071,25 @@ def patch_v2_figure_state(figure_id: str, req: PatchStateRequest) -> dict[str, A
                 ent.alpha = None
                 ent.tier = "normal"
                 ent.locked = True
+                norm_k = ent.label.strip().lower()
+                if norm_k:
+                    ws.manuscript_manual_pins.pop(norm_k, None)
+                    meta = ws.manuscript_registry_meta.get(norm_k)
+                    if meta is not None and meta[0] == sess.scene_id:
+                        ws.manuscript_registry_meta.pop(norm_k, None)
+                        ws.manuscript_registry.pop(norm_k, None)
         elif req.action == "set_rule" and req.rule:
             sess.rule = req.rule
             sess.is_original_mode = False
         elif req.action == "set_vibrancy" and req.vibrancy:
             sess.vibrancy = req.vibrancy
             sess.is_original_mode = False
+        elif req.action == "set_manifold_mode" and req.manifold_5axis_mode is not None:
+            sess.manifold_5axis_mode = bool(req.manifold_5axis_mode)
+            if sess.manifold_5axis_mode:
+                sess.is_original_mode = False
+        elif req.action == "set_fluorescence_lut" and req.allow_fluorescence_lut is not None:
+            sess.allow_fluorescence_lut = bool(req.allow_fluorescence_lut)
         elif req.action == "invert_scale" and req.scale_id:
             if req.scale_id in p.continuous_scales:
                 cs = p.continuous_scales[req.scale_id]
@@ -2021,6 +2110,8 @@ def patch_v2_figure_state(figure_id: str, req: PatchStateRequest) -> dict[str, A
         "rule": sess.rule,
         "vibrancy": sess.vibrancy,
         "aesthetic_style": sess.aesthetic_style,
+        "manifold_5axis_mode": sess.manifold_5axis_mode,
+        "allow_fluorescence_lut": sess.allow_fluorescence_lut,
         "keep_consistent": _get_visitor_workspace(sess.owner_sid).keep_consistent,
         "can_undo": len(sess.undo_stack) > 0,
         "can_redo": len(sess.redo_stack) > 0,
@@ -2076,7 +2167,7 @@ def _render_figure_with_cache(
         eff_style = sess.aesthetic_style
     elif st_raw in ("__none__", "none", "off"):
         eff_style = None
-    elif st_raw in STYLE_PROFILES:
+    elif st_raw in STYLE_PROFILES or st_raw in CUSTOM_STYLE_PROFILES:
         eff_style = st_raw
     else:
         eff_style = sess.aesthetic_style
@@ -2095,6 +2186,8 @@ def _render_figure_with_cache(
     )
     if (
         sess.is_original_mode
+        and not sess.manifold_5axis_mode
+        and not sess.allow_fluorescence_lut
         and not has_manual_diff
         and not sess.panel_palettes
         and not pal_norm
@@ -2123,6 +2216,8 @@ def _render_figure_with_cache(
         sess.is_original_mode if is_temp_solve else False,
         sess.rule if is_temp_solve else "",
         sess.vibrancy if is_temp_solve else "",
+        sess.manifold_5axis_mode,
+        sess.allow_fluorescence_lut,
         preview_entity,
         ph_norm,
         pa_norm if pa_norm is not None else -1.0,
@@ -2162,10 +2257,17 @@ def _render_figure_with_cache(
                     collision_scope=sess.collision_scope,
                     active_pins={},
                     vibrancy=sess.vibrancy,
+                    manifold_5axis_mode=sess.manifold_5axis_mode,
+                )
+            elif sess.manifold_5axis_mode:
+                sr_tmp = solve_scene_colors_v2_manifold(
+                    p,
+                    style_id=pal_norm,
+                    collision_scope=sess.collision_scope,
                 )
             else:
                 ws = _get_visitor_workspace(sess.owner_sid)
-                active_pins = ws.manuscript_registry if ws.keep_consistent else {}
+                active_pins = _active_pins_for_session(ws, sess, palette_id=pal_norm)
                 sr_tmp = solve_scene_colors(
                     p.entities,
                     p.continuous_scales,
@@ -2177,7 +2279,7 @@ def _render_figure_with_cache(
                 )
         else:
             ws = _get_visitor_workspace(sess.owner_sid)
-            active_pins = ws.manuscript_registry if (ws.keep_consistent and not sess.panel_palettes) else {}
+            active_pins = _active_pins_for_session(ws, sess)
             sr_tmp = _solve_session_colors(
                 entities=p.entities,
                 color_groups=p.color_groups,
@@ -2190,14 +2292,19 @@ def _render_figure_with_cache(
                 collision_scope=sess.collision_scope,
                 active_pins=active_pins,
                 vibrancy=sess.vibrancy,
+                manifold_5axis_mode=sess.manifold_5axis_mode,
             )
         if eff_style:
             sr_tmp = apply_style_to_solve_result(p, sr_tmp, eff_style)
         group_hex = dict(sr_tmp.group_hex)
         scale_stops = dict(sr_tmp.scale_stops)
+        group_dash = dict(sr_tmp.group_dash_map)
+        group_pattern = dict(sr_tmp.group_pattern_map)
     else:
         group_hex = dict(sess.last_solve.group_hex)
         scale_stops = dict(sess.last_solve.scale_stops)
+        group_dash = dict(sess.last_solve.group_dash_map)
+        group_pattern = dict(sess.last_solve.group_pattern_map)
 
     group_alpha = _build_group_alpha_map(p)
     if preview_entity and preview_entity in p.entities:
@@ -2219,10 +2326,26 @@ def _render_figure_with_cache(
         with PDFIUM_LOCK:
             if is_hover and my_hover_seq != sess.hover_seq:
                 raise _StaleHoverAbort()
-            data = render_preview_png(p, group_hex, scale_stops, scale=eff_scale, group_alpha_map=group_alpha)
+            data = render_preview_png(
+                p,
+                group_hex,
+                scale_stops,
+                scale=eff_scale,
+                group_alpha_map=group_alpha,
+                group_dash_map=(group_dash or None),
+                group_pattern_map=(group_pattern or None),
+                allow_fluorescence_safe_lut=sess.allow_fluorescence_lut,
+            )
         media = "image/png"
     else:
-        svg_b, _ = export_recolored_svg(p, group_hex, scale_stops, group_alpha_map=group_alpha)
+        svg_b, _ = export_recolored_svg(
+            p,
+            group_hex,
+            scale_stops,
+            group_alpha_map=group_alpha,
+            group_dash_map=(group_dash or None),
+            group_pattern_map=(group_pattern or None),
+        )
         if force_png:
             data = render_svg_bytes_to_png(svg_b, zoom=eff_scale, background="#ffffff")
             media = "image/png"
@@ -2336,13 +2459,27 @@ def _ensure_verified_vector_export(sess: SceneSession) -> tuple[bytes, dict[str,
         return vec_bytes, meta_bundle["checks"], meta_bundle["audit"]
 
     group_alpha = _build_group_alpha_map(p)
+    group_dash = sr.group_dash_map or None
+    group_pattern = sr.group_pattern_map or None
     if isinstance(p, ParsedPdfScene):
         vec_bytes, audit = export_recolored_pdf(
-            p, sr.group_hex, sr.scale_stops, verify=True, group_alpha_map=group_alpha
+            p,
+            sr.group_hex,
+            sr.scale_stops,
+            verify=True,
+            group_alpha_map=group_alpha,
+            group_dash_map=group_dash,
+            group_pattern_map=group_pattern,
+            allow_fluorescence_safe_lut=sess.allow_fluorescence_lut,
         )
     else:
         vec_bytes, audit = export_recolored_svg(
-            p, sr.group_hex, sr.scale_stops, group_alpha_map=group_alpha
+            p,
+            sr.group_hex,
+            sr.scale_stops,
+            group_alpha_map=group_alpha,
+            group_dash_map=group_dash,
+            group_pattern_map=group_pattern,
         )
 
     raw_img_count = sum(
@@ -2363,6 +2500,15 @@ def _ensure_verified_vector_export(sess: SceneSession) -> tuple[bytes, dict[str,
             "min_de_deutan": sr.diagnostics.get("min_de2000_deutan", 26.0),
             "problem_panels": sr.diagnostics.get("colorblind_problem_panels", []),
         },
+        "apca_min_lc": sr.diagnostics.get("g3_apca_min_lc", 60.0),
+        "min_de_grayscale": sr.diagnostics.get("min_de2000_grayscale", 10.0),
+        "min_de_cmyk": sr.diagnostics.get("min_de2000_cmyk_print", 10.0),
+        "retinal_csf_min_de": sr.diagnostics.get("min_de2000_retinal_csf", sr.diagnostics.get("min_de2000_normal", 20.0)),
+        "capacity_phase_exceeded": bool(sr.diagnostics.get("capacity_phase_exceeded", False)),
+        "dual_channel_dashed_groups": int(sr.diagnostics.get("dual_channel_dashed_groups", len(sr.group_dash_map))),
+        "dual_channel_patterned_groups": int(sr.diagnostics.get("dual_channel_patterned_groups", len(sr.group_pattern_map))),
+        "fiber_bundle_5axis_pass": bool(sr.diagnostics.get("fiber_bundle_5axis_pass", True)),
+        "remapped_fluorescence_xobjects": list(audit.get("remapped_fluorescence_xobjects", [])),
         "all_passed": bool(shapes_ok and images_ok and cb_deutan_ok),
         "integrity_passed": bool(shapes_ok and images_ok),
     }
@@ -2526,6 +2672,36 @@ def export_v2_figure(figure_id: str, req: ExportRequest) -> Response:
                 audit,
             )
             zf.writestr(f"{stem}_palette.json", json.dumps(cert, indent=2, ensure_ascii=False))
+            fid_cert = build_fidelity_certificate(
+                "figure",
+                inputs=[
+                    {
+                        "role": "input",
+                        "path": p.filename,
+                        "sha256": str(getattr(p, "source_sha256", "") or ""),
+                        "bytes": 0,
+                    }
+                ],
+                outputs=[
+                    {
+                        "role": "output",
+                        "path": fig_name,
+                        "sha256": hashlib.sha256(fig_bytes).hexdigest(),
+                        "bytes": len(fig_bytes),
+                    }
+                ],
+                gates={
+                    "g0_evidence_bit_identical": bool(checks["raw_images_untouched"]["passed"]),
+                    "g6_geometry_identical": bool(checks["shapes_and_text_unchanged"]),
+                    "colorblind_deutan_safe": bool(checks["colorblind_safe"]["passed"]),
+                },
+                diagnostics=sr.diagnostics,
+                metadata={
+                    "palette_id": sess.palette_id,
+                    "manifold_5axis_mode": sess.manifold_5axis_mode,
+                },
+            )
+            zf.writestr(f"{stem}_fidelity.cert.json", json.dumps(fid_cert, indent=2, ensure_ascii=False))
         if req.include_change_report:
             zf.writestr(f"{stem}_changes.csv", generate_change_report_csv(p.entities, sr.entity_hex))
 
@@ -2728,11 +2904,15 @@ def legacy_download(scene_id: str) -> Response:
     return Response(content=sess.cached_export_bytes, media_type=media)
 
 
+from web.backend.aesthetic_routes import aesthetic_router
 from web.backend.layout_routes import layout_router
+from web.backend.manuscript_routes import manuscript_router
 from web.backend.table_routes import table_router
 
+app.include_router(aesthetic_router)
 app.include_router(layout_router)
 app.include_router(table_router)
+app.include_router(manuscript_router)
 
 if FRONTEND_DIST_DIR.exists():
     app.mount("/", StaticFiles(directory=str(FRONTEND_DIST_DIR), html=True), name="frontend")

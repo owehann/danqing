@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Danqing Studio · 丹青</title>
+  </head>
+  <body>
+    <div id="app" class="dq-shell">
+      <header class="dq-header">
+        <div class="dq-brand">
+          <svg class="dq-seal" viewBox="0 0 32 32" width="22" height="22" aria-hidden="true">
+            <rect x="2" y="2" width="28" height="28" rx="6" fill="#C84B31" />
+            <rect x="7" y="7" width="18" height="18" rx="3" fill="#F4EFE6" />
+            <rect x="11" y="11" width="10" height="10" rx="2" fill="#0F766E" />
+          </svg>
+          <div class="dq-brand-text">
+            <span class="dq-title">Danqing Studio</span>
+            <span class="dq-subtitle">丹青 · Lossless Scientific Recoloring</span>
+          </div>
+        </div>
+        <div class="dq-header-actions">
+          <span id="status-pill" class="dq-pill dq-pill-neutral">Ready</span>
+          <button id="btn-web-studio" class="dq-btn dq-btn-ghost dq-hidden" type="button" title="Open full Web Studio">
+            Web ↗
+          </button>
+        </div>
+      </header>
+
+      <section class="dq-figure-bar">
+        <div class="dq-input-row">
+          <input
+            id="input-file-path"
+            class="dq-input"
+            type="text"
+            placeholder="Path to .pdf or .svg figure (e.g. /path/to/Figure1.pdf)"
+            spellcheck="false"
+          />
+          <button id="btn-load-figure" class="dq-btn dq-btn-primary" type="button">Inspect</button>
+        </div>
+        <div id="figure-meta-bar" class="dq-meta-bar dq-hidden"></div>
+      </section>
+
+      <section id="preview-section" class="dq-preview-card">
+        <div class="dq-preview-toolbar">
+          <div class="dq-segmented" role="tablist" aria-label="Preview mode">
+            <button class="dq-seg-btn is-active" data-preview-mode="split" type="button">Split</button>
+            <button class="dq-seg-btn" data-preview-mode="after" type="button">After</button>
+            <button class="dq-seg-btn" data-preview-mode="before" type="button">Before</button>
+          </div>
+          <div id="active-palette-label" class="dq-active-label">cns_harmony_lineage</div>
+        </div>
+
+        <div id="preview-stage" class="dq-preview-stage is-empty">
+          <div class="dq-empty-state">
+            <div class="dq-empty-title">No figure loaded yet</div>
+            <div class="dq-empty-desc">
+              Enter a local <code>.pdf</code> or <code>.svg</code> path above, or ask the agent to inspect or match a figure.
+              You can also browse 3,434 verified palettes and run Gemini Manuscript Match below.
+            </div>
+          </div>
+        </div>
+
+        <div id="swatch-strip" class="dq-swatch-strip dq-hidden"></div>
+      </section>
+
+      <nav class="dq-tabs" role="tablist">
+        <button class="dq-tab is-active" data-tab="match" type="button">Manuscript Match</button>
+        <button class="dq-tab" data-tab="palettes" type="button">Palettes (3,434)</button>
+        <button class="dq-tab" data-tab="export" type="button">Style &amp; Export</button>
+      </nav>
+
+      <main class="dq-tab-panels">
+        <!-- Tab 1: Manuscript Match -->
+        <section id="panel-match" class="dq-panel is-active">
+          <div class="dq-preset-row">
+            <button class="dq-chip" data-preset="cns_clean" type="button">CNS Clean</button>
+            <button class="dq-chip" data-preset="clinical" type="button">Clinical (NEJM/Lancet)</button>
+            <button class="dq-chip" data-preset="omics" type="button">Omics Atlas</button>
+            <button class="dq-chip" data-preset="museum" type="button">Museum Mineral</button>
+          </div>
+          <div class="dq-input-row">
+            <input
+              id="input-brief"
+              class="dq-input"
+              type="text"
+              placeholder="Target journal or field (e.g. Nature Immunology spatial atlas)"
+            />
+            <button id="btn-run-match" class="dq-btn dq-btn-accent" type="button">Match</button>
+          </div>
+          <div id="match-engine-note" class="dq-hint dq-hidden"></div>
+          <div id="match-results" class="dq-card-list"></div>
+        </section>
+
+        <!-- Tab 2: Palettes -->
+        <section id="panel-palettes" class="dq-panel">
+          <div class="dq-filter-row">
+            <input id="input-palette-query" class="dq-input" type="text" placeholder="Search palettes (npg, okabe, celadon...)" />
+            <select id="select-collection" class="dq-select" aria-label="Collection">
+              <option value="">All Collections</option>
+              <option value="journal">Journal (CNS/Clinical)</option>
+              <option value="accessible">Accessible (CB-Safe)</option>
+              <option value="eastern">Eastern Mineral</option>
+              <option value="museum">Museum &amp; Art</option>
+              <option value="continuous">Continuous Ramps</option>
+              <option value="many">Many-Class (10+)</option>
+            </select>
+            <label class="dq-check">
+              <input id="check-cb-only" type="checkbox" />
+              <span>CB-Safe</span>
+            </label>
+          </div>
+          <div id="palette-list" class="dq-card-list"></div>
+        </section>
+
+        <!-- Tab 3: Style & Export -->
+        <section id="panel-export" class="dq-panel">
+          <div class="dq-form-grid">
+            <label class="dq-field">
+              <span class="dq-label">OKLCH Aesthetic Style</span>
+              <select id="select-style" class="dq-select">
+                <option value="">None (Palette Native)</option>
+              </select>
+            </label>
+            <label class="dq-field">
+              <span class="dq-label">Vibrancy</span>
+              <select id="select-vibrancy" class="dq-select">
+                <option value="muted">Muted</option>
+                <option value="standard" selected>Standard</option>
+                <option value="vivid">Vivid</option>
+              </select>
+            </label>
+            <label class="dq-field">
+              <span class="dq-label">Cross-Panel Rule</span>
+              <select id="select-rule" class="dq-select">
+                <option value="same_name" selected>Same Label → Same Color</option>
+                <option value="unique">Unique Per Element</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="dq-field" style="margin-top: 8px;">
+            <span class="dq-label">Output File Path</span>
+            <div class="dq-input-row">
+              <input
+                id="input-output-path"
+                class="dq-input"
+                type="text"
+                placeholder="/path/to/Figure1_recolored.pdf"
+                spellcheck="false"
+              />
+              <button id="btn-export" class="dq-btn dq-btn-primary" type="button">Export</button>
+            </div>
+          </div>
+
+          <div id="export-status" class="dq-export-banner dq-hidden"></div>
+
+          <div id="snippet-box" class="dq-snippet-box dq-hidden">
+            <div class="dq-snippet-header">
+              <div class="dq-segmented">
+                <button class="dq-seg-btn is-active" data-snippet-lang="r" type="button">R (ggplot2)</button>
+                <button class="dq-seg-btn" data-snippet-lang="py" type="button">Python (matplotlib)</button>
+              </div>
+              <button id="btn-copy-snippet" class="dq-btn dq-btn-ghost" type="button">Copy Code</button>
+            </div>
+            <pre id="snippet-code" class="dq-code"></pre>
+          </div>
+        </section>
+      </main>
+    </div>
+
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>

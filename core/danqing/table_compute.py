@@ -13,6 +13,9 @@ Implements:
      indented `n (%)` [Fisher's exact / Pearson's chi-square], missing denominator audit, exact footnotes).
    - Mode `replicate_collapse`: Wide biological/experimental replicate columns -> Group `Mean ± SD` / `Median [IQR]`,
      `log2FC` / `Fold Change` / `Δ` with bidirectional inline micro-bar, `P value`, and Benjamini–Hochberg `FDR`.
+   - Mode `benchmark_ablation`: Long multi-run / multi-seed / multi-fold model benchmark logs -> Method rows
+     with `Mean ± SD` / `Median [Q1–Q3]` across metrics, best (bold) and second-best (underline) markers,
+     delta, P value, and BH-FDR vs baseline, gated by deterministic T0-T5 checks.
 """
 
 from __future__ import annotations
@@ -25,6 +28,8 @@ from typing import Any, Literal
 
 import numpy as np
 from scipy import stats
+
+from .table_gates import run_table_gates
 
 _MISSING_SET = {
     "",
@@ -235,6 +240,72 @@ _ID_COL_HINTS = {
     "样本编号",
     "序号",
 }
+_BENCHMARK_METHOD_HINTS = {
+    "method",
+    "model",
+    "algorithm",
+    "algo",
+    "variant",
+    "ablation",
+    "architecture",
+    "arch",
+    "backbone",
+    "solver",
+    "pipeline",
+    "approach",
+    "config",
+    "configuration",
+    "system",
+    "baseline",
+    "baseline_method",
+    "方法",
+    "模型",
+    "算法",
+}
+_BENCHMARK_RUN_HINTS = {
+    "seed",
+    "fold",
+    "split",
+    "run",
+    "trial",
+    "epoch",
+    "repeat",
+    "rep",
+    "replicate",
+    "iter",
+    "iteration",
+    "轮次",
+    "种子",
+}
+_LOWER_IS_BETTER_TOKENS = (
+    "loss",
+    "mae",
+    "rmse",
+    "mse",
+    "error",
+    "err",
+    "fpr",
+    "fnr",
+    "latency",
+    "runtime",
+    "time",
+    "ms",
+    "sec",
+    "memory",
+    "mem",
+    "cost",
+    "collision",
+    "collisions",
+    "perplexity",
+    "ppl",
+    "ece",
+    "brier",
+    "residual",
+    "drift",
+    "gap",
+    "violation",
+    "failure",
+)
 
 _PRETTY_LEAF_MAP = {
     "mean": "Mean",
@@ -817,6 +888,42 @@ def detect_smart_compute(
                 "default_effect": "log2fc" if (len(valid_groups) == 2 and all_pos) else "diff",
             }
 
+    # 1b. Check Mode C: Multi-Run Benchmark / Ablation Log (`Method`, `Seed/Fold`, `Metric_1..M`)
+    method_col: int | None = None
+    run_col: int | None = None
+    for c in range(n_cols):
+        h_low = headers[c].strip().lower()
+        if method_col is None and h_low in _BENCHMARK_METHOD_HINTS and col_stats[c]["numeric_ratio"] < 0.25:
+            vals = [r[c].strip() for r in body_rows if r[c].strip() not in _MISSING_SET]
+            uniq_vals = set(vals)
+            if 2 <= len(uniq_vals) <= 20 and len(vals) >= 2 * len(uniq_vals):
+                method_col = c
+        elif run_col is None and h_low in _BENCHMARK_RUN_HINTS:
+            run_col = c
+
+    if method_col is not None:
+        metric_cols = [
+            c
+            for c in range(n_cols)
+            if c not in (method_col, run_col)
+            and col_stats[c]["numeric_ratio"] >= 0.85
+            and headers[c].strip().lower() not in _ID_COL_HINTS
+        ]
+        m_counts: dict[str, int] = {}
+        for r in body_rows:
+            mv = r[method_col].strip()
+            if mv not in _MISSING_SET:
+                m_counts[mv] = m_counts.get(mv, 0) + 1
+        if len(metric_cols) >= 1 and len(m_counts) >= 2 and min(m_counts.values()) >= 2:
+            return {
+                "kind": "benchmark_ablation",
+                "n_runs": n_rows,
+                "method_col": method_col,
+                "run_col": run_col,
+                "metric_cols": metric_cols,
+                "methods": m_counts,
+            }
+
     # 2. Check Mode A: Individual Subject / Patient Raw Records -> Auto Table 1
     if n_rows < 12:
         return None
@@ -981,11 +1088,11 @@ def compute_statistical_table(
     body_range: tuple[int, int],
     decimal_comma: bool,
     source_meta: dict[str, Any],
-    mode: Literal["subject_table1", "replicate_collapse"],
+    mode: Literal["subject_table1", "replicate_collapse", "benchmark_ablation"],
     options: dict[str, Any] | None = None,
     lang: Literal["en", "zh"] = "zh",
 ) -> dict[str, Any]:
-    """Deterministically compute a publication-ready statistical table + StructureLayer + StyleLayer."""
+    """Deterministically compute a publication-ready statistical table + StructureLayer + StyleLayer + T0-T5 Gates."""
     opts = options or {}
     h_idx = header_rows[1]
     headers = [c.strip() or f"Col {i + 1}" for i, c in enumerate(raw_grid[h_idx])]
@@ -996,23 +1103,41 @@ def compute_statistical_table(
     ]
     n_cols = len(headers)
     is_zh = lang == "zh"
+    eff_source_meta = dict(source_meta)
+    raw_sha = str(eff_source_meta.get("sha256") or "").strip().lower()
+    if len(raw_sha) != 64:
+        raw_sha = hashlib.sha256(json.dumps(raw_grid, ensure_ascii=False).encode("utf-8")).hexdigest()
+        eff_source_meta["sha256"] = raw_sha
 
     if mode == "subject_table1":
         return _compute_subject_table1(
             headers=headers,
             body_rows=body_rows,
+            raw_grid=raw_grid,
             n_cols=n_cols,
             decimal_comma=decimal_comma,
-            source_meta=source_meta,
+            source_meta=eff_source_meta,
+            opts=opts,
+            is_zh=is_zh,
+        )
+    if mode == "benchmark_ablation":
+        return _compute_benchmark_ablation(
+            headers=headers,
+            body_rows=body_rows,
+            raw_grid=raw_grid,
+            n_cols=n_cols,
+            decimal_comma=decimal_comma,
+            source_meta=eff_source_meta,
             opts=opts,
             is_zh=is_zh,
         )
     return _compute_replicate_collapse(
         headers=headers,
         body_rows=body_rows,
+        raw_grid=raw_grid,
         n_cols=n_cols,
         decimal_comma=decimal_comma,
-        source_meta=source_meta,
+        source_meta=eff_source_meta,
         opts=opts,
         is_zh=is_zh,
     )
@@ -1022,6 +1147,7 @@ def _compute_subject_table1(
     *,
     headers: list[str],
     body_rows: list[list[str]],
+    raw_grid: list[list[str]],
     n_cols: int,
     decimal_comma: bool,
     source_meta: dict[str, Any],
@@ -1152,6 +1278,17 @@ def _compute_subject_table1(
     out_body: list[list[str]] = []
     row_indents: dict[int, int] = {}
     p_row_records: list[tuple[int, float]] = []  # (body_row_idx, raw_p)
+    value_checks: list[dict[str, Any]] = []
+    denom_checks: list[dict[str, Any]] = [
+        {
+            "n_total": len(body_rows),
+            "n_obs": n_total,
+            "n_missing": len(body_rows) - n_total,
+            "group_ns": [len(rows_by_group[g]) for g in group_order] if has_groups else [n_total],
+        }
+    ]
+    stat_checks: list[dict[str, Any]] = []
+    fdr_checks: list[dict[str, Any]] = []
 
     for c in range(n_cols):
         if c == group_col or c in excluded_ids:
@@ -1212,7 +1349,15 @@ def _compute_subject_table1(
 
             sup_sym = _mark_test("nonparametric" if use_nonparam else "parametric")
             row_cells = [f"{pretty_name}{miss_note}^{sup_sym}"]
-            for _, arm_rows in arm_defs:
+            r_idx = len(out_body)
+            denom_checks.append(
+                {
+                    "n_total": n_total,
+                    "n_obs": n_valid_var,
+                    "n_missing": n_total - n_valid_var,
+                }
+            )
+            for arm_i, (_, arm_rows) in enumerate(arm_defs):
                 a_nums = np.array(
                     [
                         x
@@ -1221,22 +1366,42 @@ def _compute_subject_table1(
                     ],
                     dtype=float,
                 )
+                c_lead = 1 + 2 * arm_i
                 if a_nums.size == 0:
                     row_cells.extend(["", ""])
                 elif use_nonparam:
                     q25, med, q75 = [float(x) for x in np.percentile(a_nums, [25, 50, 75])]
                     row_cells.extend([f"{med:.{dec}f}", f"[{q25:.{dec}f}–{q75:.{dec}f}]"])
+                    value_checks.append({"row": r_idx, "col": c_lead, "expected": med, "decimals": dec})
+                    value_checks.append({"row": r_idx, "col": c_lead + 1, "multi_expected": [q25, q75], "decimals": dec})
                 else:
                     mean_v = float(np.mean(a_nums))
                     sd_v = float(np.std(a_nums, ddof=1)) if a_nums.size >= 2 else 0.0
                     row_cells.extend([f"{mean_v:.{dec}f}", f"{sd_v:.{dec}f}"])
+                    value_checks.append({"row": r_idx, "col": c_lead, "expected": mean_v, "decimals": dec})
+                    value_checks.append({"row": r_idx, "col": c_lead + 1, "expected": sd_v, "decimals": dec})
 
             if p_col_idx is not None:
                 row_cells.append(f"{p_val:.6e}" if p_val is not None else "")
+                if p_val is not None and grp_arrays:
+                    t_label = (
+                        ("mannwhitney" if len(grp_arrays) == 2 else "kruskal")
+                        if use_nonparam
+                        else ("welch" if len(grp_arrays) == 2 else "anova")
+                    )
+                    stat_checks.append(
+                        {
+                            "row": r_idx,
+                            "col": p_col_idx,
+                            "raw_groups": [arr.tolist() for arr in grp_arrays],
+                            "test_name": t_label,
+                            "expected_p": p_val,
+                            "tol": max(1e-5, 1e-3 * p_val),
+                        }
+                    )
             if fdr_col_idx is not None:
                 row_cells.append("")
 
-            r_idx = len(out_body)
             out_body.append(row_cells)
             if p_val is not None:
                 p_row_records.append((r_idx, p_val))
@@ -1290,6 +1455,17 @@ def _compute_subject_table1(
                 parent_row.append("")
 
             p_row_idx = len(out_body)
+            if p_col_idx is not None and p_val is not None and has_groups:
+                stat_checks.append(
+                    {
+                        "row": p_row_idx,
+                        "col": p_col_idx,
+                        "contingency": ct.astype(int).tolist(),
+                        "test_name": test_kind,
+                        "expected_p": p_val,
+                        "tol": max(1e-5, 1e-3 * p_val),
+                    }
+                )
             out_body.append(parent_row)
             if p_val is not None:
                 p_row_records.append((p_row_idx, p_val))
@@ -1313,8 +1489,9 @@ def _compute_subject_table1(
     if fdr_col_idx is not None and p_row_records:
         raw_ps = np.array([pv for _, pv in p_row_records], dtype=float)
         fdrs = stats.false_discovery_control(raw_ps, method="bh")
-        for (r_idx, _), qv in zip(p_row_records, fdrs):
+        for (r_idx, pv), qv in zip(p_row_records, fdrs):
             out_body[r_idx][fdr_col_idx] = f"{float(qv):.6e}"
+            fdr_checks.append({"row": r_idx, "p_val": pv, "q_val": float(qv)})
 
     # Build bilingual methodological footnotes
     k_arms = len(group_order)
@@ -1421,6 +1598,13 @@ def _compute_subject_table1(
             "includeOverall": include_overall,
             "adjustP": adjust_p,
         },
+        raw_grid=raw_grid,
+        recompute_checks={
+            "value_checks": value_checks,
+            "denominator_checks": denom_checks,
+            "stat_test_checks": stat_checks,
+            "fdr_checks": fdr_checks,
+        },
     )
 
 
@@ -1428,6 +1612,7 @@ def _compute_replicate_collapse(
     *,
     headers: list[str],
     body_rows: list[list[str]],
+    raw_grid: list[list[str]],
     n_cols: int,
     decimal_comma: bool,
     source_meta: dict[str, Any],
@@ -1527,6 +1712,9 @@ def _compute_replicate_collapse(
 
     out_body: list[list[str]] = []
     p_records: list[tuple[int, float]] = []
+    value_checks: list[dict[str, Any]] = []
+    stat_checks: list[dict[str, Any]] = []
+    fdr_checks: list[dict[str, Any]] = []
 
     for r in body_rows:
         feat_name = r[0].strip()
@@ -1545,8 +1733,10 @@ def _compute_replicate_collapse(
         dec = _choose_auto_decimals(np.array(all_row_nums, dtype=float))
         row_cells: list[str] = [feat_name]
         centers: list[float | None] = []
+        r_idx = len(out_body)
 
-        for arr in grp_arrays:
+        for g_i, arr in enumerate(grp_arrays):
+            c_lead = 1 + 2 * g_i
             if arr.size == 0:
                 row_cells.extend(["", ""])
                 centers.append(None)
@@ -1554,11 +1744,15 @@ def _compute_replicate_collapse(
                 q25, med, q75 = [float(x) for x in np.percentile(arr, [25, 50, 75])]
                 row_cells.extend([f"{med:.{dec}f}", f"[{q25:.{dec}f}–{q75:.{dec}f}]"])
                 centers.append(med)
+                value_checks.append({"row": r_idx, "col": c_lead, "expected": med, "decimals": dec})
+                value_checks.append({"row": r_idx, "col": c_lead + 1, "multi_expected": [q25, q75], "decimals": dec})
             else:
                 mean_v = float(np.mean(arr))
                 sd_v = float(np.std(arr, ddof=1)) if arr.size >= 2 else 0.0
                 row_cells.extend([f"{mean_v:.{dec}f}", f"{sd_v:.{dec}f}"])
                 centers.append(mean_v)
+                value_checks.append({"row": r_idx, "col": c_lead, "expected": mean_v, "decimals": dec})
+                value_checks.append({"row": r_idx, "col": c_lead + 1, "expected": sd_v, "decimals": dec})
 
         # Effect value
         eff_val: float | None = None
@@ -1607,6 +1801,26 @@ def _compute_replicate_collapse(
             except Exception:
                 p_val = None
 
+        if eff_val is not None:
+            eff_dec = 3 if resolved_effect in ("log2fc", "fc") else dec
+            value_checks.append({"row": r_idx, "col": eff_col_idx, "expected": eff_val, "decimals": eff_dec})
+        if p_val is not None and grp_arrays:
+            t_lbl = (
+                ("wilcoxon" if use_nonparam else "paired_t")
+                if use_paired
+                else (("mannwhitney" if len(grp_arrays) == 2 else "kruskal") if use_nonparam else ("welch" if len(grp_arrays) == 2 else "anova"))
+            )
+            stat_checks.append(
+                {
+                    "row": r_idx,
+                    "col": p_col_idx,
+                    "raw_groups": [arr.tolist() for arr in grp_arrays],
+                    "test_name": t_lbl,
+                    "paired": use_paired,
+                    "expected_p": p_val,
+                    "tol": max(1e-5, 1e-3 * p_val),
+                }
+            )
         row_cells.extend(
             [
                 eff_str,
@@ -1614,7 +1828,6 @@ def _compute_replicate_collapse(
                 "",
             ]
         )
-        r_idx = len(out_body)
         out_body.append(row_cells)
         if p_val is not None:
             p_records.append((r_idx, p_val))
@@ -1622,8 +1835,9 @@ def _compute_replicate_collapse(
     if p_records:
         raw_ps = np.array([pv for _, pv in p_records], dtype=float)
         fdrs = stats.false_discovery_control(raw_ps, method="bh")
-        for (r_idx, _), qv in zip(p_records, fdrs):
+        for (r_idx, pv), qv in zip(p_records, fdrs):
             out_body[r_idx][fdr_col_idx] = f"{float(qv):.6e}"
+            fdr_checks.append({"row": r_idx, "p_val": pv, "q_val": float(qv)})
 
     # Footnotes
     if is_zh:
@@ -1696,6 +1910,399 @@ def _compute_replicate_collapse(
             "effectMetric": resolved_effect,
             "paired": use_paired,
         },
+        raw_grid=raw_grid,
+        recompute_checks={
+            "value_checks": value_checks,
+            "stat_test_checks": stat_checks,
+            "fdr_checks": fdr_checks,
+        },
+    )
+
+
+def _infer_higher_is_better(header: str, overrides: dict[str, Any] | None = None) -> bool:
+    if isinstance(overrides, dict):
+        if header in overrides:
+            return bool(overrides[header])
+        h_low = header.strip().lower()
+        for k, v in overrides.items():
+            if str(k).strip().lower() == h_low:
+                return bool(v)
+    tokens = re.findall(r"[a-z0-9]+", header.strip().lower())
+    return not any(tok in _LOWER_IS_BETTER_TOKENS for tok in tokens)
+
+
+def _compute_benchmark_ablation(
+    *,
+    headers: list[str],
+    body_rows: list[list[str]],
+    raw_grid: list[list[str]],
+    n_cols: int,
+    decimal_comma: bool,
+    source_meta: dict[str, Any],
+    opts: dict[str, Any],
+    is_zh: bool,
+) -> dict[str, Any]:
+    summary_mode: str = str(opts.get("summary_mode") or "parametric")
+    use_nonparam = summary_mode == "nonparametric"
+    paired_opt = bool(opts.get("paired", True))
+    include_delta = bool(opts.get("include_delta", True))
+    hib_overrides = opts.get("higher_is_better")
+
+    # 1. Identify method_col, run_col, metric_cols
+    if opts.get("method_col") is not None:
+        method_col = int(opts["method_col"])
+    else:
+        method_col = 0
+        for c in range(n_cols):
+            if headers[c].strip().lower() in _BENCHMARK_METHOD_HINTS:
+                method_col = c
+                break
+
+    if opts.get("run_col") is not None:
+        run_col: int | None = int(opts["run_col"])
+    else:
+        run_col = None
+        for c in range(n_cols):
+            if c != method_col and headers[c].strip().lower() in _BENCHMARK_RUN_HINTS:
+                run_col = c
+                break
+
+    if isinstance(opts.get("metric_cols"), list) and opts["metric_cols"]:
+        metric_cols = [int(c) for c in opts["metric_cols"] if 0 <= int(c) < n_cols and int(c) != method_col]
+    else:
+        metric_cols = []
+        for c in range(n_cols):
+            if c in (method_col, run_col) or headers[c].strip().lower() in _ID_COL_HINTS:
+                continue
+            vals = [_safe_float(r[c], decimal_comma) for r in body_rows if r[c].strip() not in _MISSING_SET]
+            if vals and sum(1 for v in vals if v is not None) / len(vals) >= 0.8:
+                metric_cols.append(c)
+
+    if not metric_cols:
+        raise ValueError("benchmark_ablation requires at least 1 numeric metric column")
+
+    method_order: list[str] = []
+    rows_by_method: dict[str, list[list[str]]] = {}
+    for r in body_rows:
+        mv = r[method_col].strip()
+        if mv in _MISSING_SET:
+            continue
+        if mv not in rows_by_method:
+            rows_by_method[mv] = []
+            method_order.append(mv)
+        rows_by_method[mv].append(r)
+
+    if not method_order:
+        raise ValueError("benchmark_ablation found no valid method rows")
+
+    baseline_opt = str(opts.get("baseline_method") or "").strip()
+    baseline_method = baseline_opt if baseline_opt in rows_by_method else ""
+    if not baseline_method:
+        for m in method_order:
+            ml = m.lower()
+            if any(tok in ml for tok in ("baseline", "vanilla", "base", "original", "reference")):
+                baseline_method = m
+                break
+        if not baseline_method:
+            baseline_method = method_order[0]
+
+    primary_col = int(opts.get("primary_metric_col", metric_cols[0]))
+    if primary_col not in metric_cols:
+        primary_col = metric_cols[0]
+
+    method_header = prettify_variable_label(headers[method_col]) or ("Method" if not is_zh else "方法")
+    out_headers: list[str] = [method_header, "n"]
+    merges_spec: list[dict[str, Any]] = []
+    spanners_spec: list[dict[str, Any]] = []
+    metric_directions: dict[int, bool] = {}
+    metric_col_positions: dict[int, tuple[int, int]] = {}
+    metric_decimals: dict[int, int] = {}
+
+    for m_idx, mc in enumerate(metric_cols):
+        hib = _infer_higher_is_better(headers[mc], hib_overrides)
+        metric_directions[mc] = hib
+        pretty_m = prettify_variable_label(headers[mc]) or headers[mc].strip()
+        dir_lbl = f"{pretty_m} ({'↑' if hib else '↓'})"
+        c_lead = len(out_headers)
+        spread_tag = "IQR" if use_nonparam else "SD"
+        out_headers.extend([dir_lbl, f"{dir_lbl} · {spread_tag}"])
+        metric_col_positions[mc] = (c_lead, c_lead + 1)
+        merges_spec.append(
+            {
+                "id": f"mg_ab_{m_idx}",
+                "columnIds": [f"c{c_lead}", f"c{c_lead + 1}"],
+                "pattern": "plusminus",
+                "mergedLabel": dir_lbl,
+            }
+        )
+        all_mc_vals = [
+            x
+            for x in (_safe_float(r[mc], decimal_comma) for r in body_rows)
+            if x is not None
+        ]
+        metric_decimals[mc] = max(1, _choose_auto_decimals(np.array(all_mc_vals, dtype=float)))
+
+    can_compare = len(method_order) >= 2 and all(len(rows_by_method[m]) >= 2 for m in method_order)
+    delta_col_idx: int | None = None
+    p_col_idx: int | None = None
+    fdr_col_idx: int | None = None
+    if can_compare:
+        prim_lbl = prettify_variable_label(headers[primary_col]) or headers[primary_col].strip()
+        if include_delta:
+            delta_col_idx = len(out_headers)
+            out_headers.append(f"Δ vs {baseline_method}")
+        p_col_idx = len(out_headers)
+        fdr_col_idx = len(out_headers) + 1
+        out_headers.extend(["P value", "FDR"])
+        span_cids = [
+            f"c{c_i}" for c_i in (delta_col_idx, p_col_idx, fdr_col_idx) if c_i is not None
+        ]
+        spanners_spec.append(
+            {
+                "id": "sp_ab_vs_base",
+                "label": f"{prim_lbl} vs {baseline_method}",
+                "columnIds": span_cids,
+            }
+        )
+
+    def _collect_metric_vals(method_name: str, col_idx: int) -> tuple[list[float], dict[str, float]]:
+        vals: list[float] = []
+        by_run: dict[str, float] = {}
+        for r in rows_by_method[method_name]:
+            v = _safe_float(r[col_idx], decimal_comma)
+            if v is None:
+                continue
+            vals.append(v)
+            if run_col is not None and run_col < len(r):
+                rk = r[run_col].strip()
+                if rk not in _MISSING_SET:
+                    by_run[rk] = v
+        return vals, by_run
+
+    base_prim_vals, base_prim_by_run = _collect_metric_vals(baseline_method, primary_col)
+    base_prim_center = (
+        float(np.median(base_prim_vals))
+        if (use_nonparam and base_prim_vals)
+        else (float(np.mean(base_prim_vals)) if base_prim_vals else None)
+    )
+
+    out_body: list[list[str]] = []
+    value_checks: list[dict[str, Any]] = []
+    stat_checks: list[dict[str, Any]] = []
+    fdr_checks: list[dict[str, Any]] = []
+    p_records: list[tuple[int, float]] = []
+    centers_by_metric: dict[int, list[tuple[int, float]]] = {mc: [] for mc in metric_cols}
+    used_paired = False
+    denom_checks: list[dict[str, Any]] = [
+        {
+            "n_total": len(body_rows),
+            "n_obs": sum(len(rows_by_method[m]) for m in method_order),
+            "n_missing": len(body_rows) - sum(len(rows_by_method[m]) for m in method_order),
+            "group_ns": [len(rows_by_method[m]) for m in method_order],
+        }
+    ]
+
+    for m_name in method_order:
+        r_idx = len(out_body)
+        n_m = len(rows_by_method[m_name])
+        row_cells: list[str] = [m_name, str(n_m)]
+        value_checks.append({"row": r_idx, "col": 1, "expected": float(n_m), "decimals": 0})
+
+        for mc in metric_cols:
+            dec = metric_decimals[mc]
+            vals, _ = _collect_metric_vals(m_name, mc)
+            c_lead = metric_col_positions[mc][0]
+            if not vals:
+                row_cells.extend(["", ""])
+                continue
+            arr = np.asarray(vals, dtype=float)
+            if use_nonparam:
+                q25, med, q75 = [float(x) for x in np.percentile(arr, [25, 50, 75])]
+                row_cells.extend([f"{med:.{dec}f}", f"[{q25:.{dec}f}–{q75:.{dec}f}]"])
+                centers_by_metric[mc].append((r_idx, med))
+                value_checks.append({"row": r_idx, "col": c_lead, "expected": med, "decimals": dec})
+                value_checks.append({"row": r_idx, "col": c_lead + 1, "multi_expected": [q25, q75], "decimals": dec})
+            else:
+                mean_v = float(np.mean(arr))
+                sd_v = float(np.std(arr, ddof=1)) if arr.size >= 2 else 0.0
+                row_cells.extend([f"{mean_v:.{dec}f}", f"{sd_v:.{dec}f}"])
+                centers_by_metric[mc].append((r_idx, mean_v))
+                value_checks.append({"row": r_idx, "col": c_lead, "expected": mean_v, "decimals": dec})
+                value_checks.append({"row": r_idx, "col": c_lead + 1, "expected": sd_v, "decimals": dec})
+
+        if can_compare:
+            if m_name == baseline_method:
+                if delta_col_idx is not None:
+                    row_cells.append("—")
+                row_cells.extend(["—", ""])
+            else:
+                cur_vals, cur_by_run = _collect_metric_vals(m_name, primary_col)
+                cur_center = (
+                    float(np.median(cur_vals))
+                    if (use_nonparam and cur_vals)
+                    else (float(np.mean(cur_vals)) if cur_vals else None)
+                )
+                if delta_col_idx is not None:
+                    if cur_center is not None and base_prim_center is not None:
+                        dv = cur_center - base_prim_center
+                        d_dec = metric_decimals[primary_col]
+                        row_cells.append(f"{dv:+.{d_dec}f}")
+                        value_checks.append({"row": r_idx, "col": delta_col_idx, "expected": dv, "decimals": d_dec})
+                    else:
+                        row_cells.append("")
+
+                p_val: float | None = None
+                common_runs = sorted(set(base_prim_by_run.keys()) & set(cur_by_run.keys()))
+                is_paired_row = paired_opt and len(common_runs) >= 2 and len(common_runs) == len(cur_vals) == len(base_prim_vals)
+                if is_paired_row:
+                    a0 = np.asarray([base_prim_by_run[rk] for rk in common_runs], dtype=float)
+                    a1 = np.asarray([cur_by_run[rk] for rk in common_runs], dtype=float)
+                    used_paired = True
+                    try:
+                        if np.allclose(a0, a1):
+                            p_val = 1.0
+                        elif use_nonparam:
+                            _, pv = stats.wilcoxon(a1, a0)
+                            p_val = float(pv)
+                        else:
+                            _, pv = stats.ttest_rel(a1, a0)
+                            p_val = float(pv)
+                    except Exception:
+                        p_val = None
+                    raw_g = [a0.tolist(), a1.tolist()]
+                    t_lbl = "wilcoxon" if use_nonparam else "paired_t"
+                elif len(base_prim_vals) >= 2 and len(cur_vals) >= 2:
+                    a0 = np.asarray(base_prim_vals, dtype=float)
+                    a1 = np.asarray(cur_vals, dtype=float)
+                    try:
+                        if use_nonparam:
+                            _, pv = stats.mannwhitneyu(a1, a0, alternative="two-sided")
+                        else:
+                            _, pv = stats.ttest_ind(a1, a0, equal_var=False)
+                        p_val = float(pv) if not math.isnan(float(pv)) else None
+                    except Exception:
+                        p_val = None
+                    raw_g = [a0.tolist(), a1.tolist()]
+                    t_lbl = "mannwhitney" if use_nonparam else "welch"
+                else:
+                    raw_g = []
+                    t_lbl = "welch"
+
+                if p_val is not None and p_col_idx is not None:
+                    stat_checks.append(
+                        {
+                            "row": r_idx,
+                            "col": p_col_idx,
+                            "raw_groups": raw_g,
+                            "test_name": t_lbl,
+                            "paired": is_paired_row,
+                            "expected_p": p_val,
+                            "tol": max(1e-5, 1e-3 * p_val),
+                        }
+                    )
+                row_cells.extend([f"{p_val:.6e}" if p_val is not None else "", ""])
+                if p_val is not None:
+                    p_records.append((r_idx, p_val))
+
+        out_body.append(row_cells)
+
+    if fdr_col_idx is not None and p_records:
+        raw_ps = np.array([pv for _, pv in p_records], dtype=float)
+        fdrs = stats.false_discovery_control(raw_ps, method="bh")
+        for (r_idx, pv), qv in zip(p_records, fdrs):
+            out_body[r_idx][fdr_col_idx] = f"{float(qv):.6e}"
+            fdr_checks.append({"row": r_idx, "p_val": pv, "q_val": float(qv)})
+
+    best_cells: list[dict[str, Any]] = []
+    second_best_cells: list[dict[str, Any]] = []
+    for mc in metric_cols:
+        entries = centers_by_metric[mc]
+        if len(entries) < 2:
+            continue
+        hib = metric_directions[mc]
+        ranked = sorted(entries, key=lambda x: x[1], reverse=hib)
+        c_lead = metric_col_positions[mc][0]
+        best_r = ranked[0][0]
+        second_r = ranked[1][0]
+        best_cells.append({"row": best_r, "col": c_lead, "metric": headers[mc], "value": ranked[0][1]})
+        second_best_cells.append({"row": second_r, "col": c_lead, "metric": headers[mc], "value": ranked[1][1]})
+
+    if is_zh:
+        sum_desc = "中位数 [Q1–Q3]" if use_nonparam else "均值 ± 标准差"
+        test_desc = (
+            ("配对 Wilcoxon 符号秩检验" if use_nonparam else "双侧配对 t 检验")
+            if used_paired
+            else ("双侧 Mann–Whitney U 检验" if use_nonparam else "双侧 Welch t 检验")
+        )
+        fn_text = f"各模型跨多次运行汇总为{sum_desc}；加粗表示最优、下划线表示次优；与基线 {baseline_method} 相比采用{test_desc}，并经 BH-FDR 校正。"
+        title_str = f"模型基准与消融实验汇总表（基线：{baseline_method}）"
+    else:
+        sum_desc = "median [Q1–Q3]" if use_nonparam else "mean ± SD"
+        test_desc = (
+            ("paired Wilcoxon signed-rank test" if use_nonparam else "two-sided paired t-test")
+            if used_paired
+            else ("two-sided Mann–Whitney U test" if use_nonparam else "two-sided Welch's t-test")
+        )
+        fn_text = f"Values reported as {sum_desc} across runs; best in bold, second-best underlined; compared vs {baseline_method} via {test_desc} with Benjamini–Hochberg FDR."
+        title_str = f"Benchmark & ablation summary across runs (baseline: {baseline_method})"
+
+    sig_src_id = f"c{fdr_col_idx}" if fdr_col_idx is not None else None
+    bar_cols = {f"c{delta_col_idx}"} if delta_col_idx is not None else set()
+    sig_cols = {c for c in (p_col_idx, fdr_col_idx) if c is not None}
+
+    return _package_computed_table(
+        out_headers=out_headers,
+        out_body=out_body,
+        source_meta=source_meta,
+        table_number="Table 1",
+        title=title_str,
+        spanners_spec=spanners_spec,
+        merges_spec=merges_spec,
+        row_indents={},
+        footnotes_spec=[
+            {
+                "id": "fn_ablation_0",
+                "symbol": "a",
+                "text": fn_text,
+                "anchorColumnIds": [sig_src_id] if sig_src_id else [],
+            }
+        ],
+        sig_source_id=sig_src_id,
+        sig_target_ids=[f"c{delta_col_idx}"] if delta_col_idx is not None else ([sig_src_id] if sig_src_id else []),
+        sig_bindings_spec=(
+            [
+                {
+                    "id": "sb_ab_0",
+                    "sourceId": sig_src_id,
+                    "targetIds": [f"c{delta_col_idx}"] if delta_col_idx is not None else [sig_src_id],
+                    "label": f"vs {baseline_method}",
+                }
+            ]
+            if sig_src_id
+            else []
+        ),
+        bar_col_ids=bar_cols,
+        sig_col_indices=sig_cols,
+        active_compute={
+            "mode": "benchmark_ablation",
+            "summaryMode": summary_mode,
+            "baselineMethod": baseline_method,
+            "paired": used_paired,
+            "primaryMetricCol": primary_col,
+        },
+        raw_grid=raw_grid,
+        recompute_checks={
+            "value_checks": value_checks,
+            "denominator_checks": denom_checks,
+            "stat_test_checks": stat_checks,
+            "fdr_checks": fdr_checks,
+        },
+        extra_structure={
+            "highlightCells": {
+                "best": best_cells,
+                "secondBest": second_best_cells,
+            }
+        },
     )
 
 
@@ -1716,6 +2323,9 @@ def _package_computed_table(
     bar_col_ids: set[str],
     sig_col_indices: set[int],
     active_compute: dict[str, Any],
+    raw_grid: list[list[str]] | None = None,
+    recompute_checks: dict[str, Any] | None = None,
+    extra_structure: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     grid = [out_headers, *out_body]
     sha_hex = hashlib.sha256(json.dumps(grid, ensure_ascii=False).encode("utf-8")).hexdigest()
@@ -1837,6 +2447,8 @@ def _package_computed_table(
         "excludeSummaryRows": True,
         "activeCompute": active_compute,
     }
+    if extra_structure:
+        structure.update(extra_structure)
 
     style = {
         "preset": "cns_three_line",
@@ -1850,8 +2462,20 @@ def _package_computed_table(
         "tabularNums": True,
     }
 
+    raw_src_sha = str(source_meta.get("sha256") or "").strip().lower()
+    gates_report = run_table_gates(
+        raw_grid or [],
+        out_headers,
+        out_body,
+        raw_source_sha256=raw_src_sha,
+        spanners=spanners_spec,
+        recompute_checks=recompute_checks,
+        mode=str(active_compute.get("mode") or "computed"),
+    )
+
     return {
         "snapshot": snapshot,
         "structure": structure,
         "style": style,
+        "table_gates": gates_report,
     }

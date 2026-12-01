@@ -12,7 +12,9 @@ from fastapi import APIRouter, File, Form, Response, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from danqing.cross_modal_forensics import audit_cross_modal_bundle
 from danqing.table_compute import compute_statistical_table
+from danqing.table_gates import audit_source_free_published_table, run_table_gates
 from danqing.table_studio import (
     TableParseError,
     export_rule_bundle_zip,
@@ -62,7 +64,7 @@ class TableComputePayload(BaseModel):
     body_range: tuple[int, int] = (1, 1)
     decimal_comma: bool = False
     source: dict[str, Any] = Field(default_factory=dict)
-    mode: Literal["subject_table1", "replicate_collapse"] = "subject_table1"
+    mode: Literal["subject_table1", "replicate_collapse", "benchmark_ablation"] = "subject_table1"
     options: dict[str, Any] = Field(default_factory=dict)
     lang: Literal["en", "zh"] = "zh"
 
@@ -191,6 +193,80 @@ def compute_v2_statistical_table(payload: TableComputePayload) -> Response:
             status_code=422,
             content={"error_key": "tableStudio.errors.decodeFailed", "detail": str(exc)},
         )
+
+
+class TableAuditPayload(BaseModel):
+    raw_grid: list[list[str]] = Field(default_factory=list)
+    compiled_headers: list[str] = Field(default_factory=list)
+    compiled_body: list[list[str]] = Field(default_factory=list)
+    raw_source_sha256: str = ""
+    spanners: list[dict[str, Any]] = Field(default_factory=list)
+    recompute_checks: dict[str, Any] = Field(default_factory=dict)
+    mode: str = "passthrough"
+
+
+@table_router.post("/audit")
+def audit_v2_table_gates(payload: TableAuditPayload) -> Response:
+    report = run_table_gates(
+        payload.raw_grid,
+        payload.compiled_headers,
+        payload.compiled_body,
+        raw_source_sha256=payload.raw_source_sha256,
+        spanners=payload.spanners,
+        recompute_checks=payload.recompute_checks,
+        mode=payload.mode,
+    )
+    report["source_free_forensics"] = audit_source_free_published_table(
+        payload.compiled_headers,
+        payload.compiled_body,
+    )
+    return JSONResponse(content=report)
+
+
+class TableForensicPayload(BaseModel):
+    headers: list[str] = Field(default_factory=list)
+    body: list[list[str]] = Field(default_factory=list)
+    footnotes_text: str = ""
+
+
+@table_router.post("/forensic-audit")
+def forensic_audit_v2_published_table(payload: TableForensicPayload) -> Response:
+    report = audit_source_free_published_table(
+        payload.headers,
+        payload.body,
+        payload.footnotes_text,
+    )
+    return JSONResponse(content=report)
+
+
+@table_router.post("/cross-modal-audit")
+async def cross_modal_audit_v2_bundle(
+    figure_file: UploadFile = File(...),
+    headers_json: str = Form("[]"),
+    body_json: str = Form("[]"),
+    caption_text: str = Form(""),
+    footnotes_text: str = Form(""),
+) -> Response:
+    raw = await figure_file.read()
+    if len(raw) > MAX_TABLE_UPLOAD_BYTES:
+        return JSONResponse(
+            status_code=413,
+            content={"error_key": "tableStudio.errors.fileTooLarge"},
+        )
+    try:
+        headers = json.loads(headers_json or "[]")
+        body = json.loads(body_json or "[]")
+    except Exception:
+        return JSONResponse(status_code=400, content={"error": "invalid_table_json"})
+    cm = audit_cross_modal_bundle(
+        raw,
+        figure_file.filename or "figure.pdf",
+        headers,
+        body,
+        caption_or_text=caption_text,
+    )
+    sf = audit_source_free_published_table(headers, body, footnotes_text)
+    return JSONResponse(content={"cross_modal": cm, "source_free_forensics": sf})
 
 
 @table_router.post("/export/xlsx")

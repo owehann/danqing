@@ -1,0 +1,1077 @@
+/* ==========================================================================
+   Danqing Studio (丹青) — Direction A Layout & Aesthetic Shell
+   1. Three Detached Floating Top Pills (No Full-Width Bar)
+   2. Wide Gallery Opening Landing (Exact Bilingual Poetic Copy, 36–40px Serif)
+   3. Full-Bleed Architectural Dot-Grid Infinite Canvas + Floating Glass Islands
+   4. Bottom-Center Floating Canvas Dock + Zen Full-Screen Mode
+   5. Unified Accessible 3-Tab Right Inspector (Presets / Refine / Audit)
+   ========================================================================== */
+
+/* 1. App Shell & Detached 3-Pill Floating TopBar */
+.dq-app-shell {
+  background: var(--bg-app);
+}
+
+.dq-app-shell--landing {
+  background: var(--bg-landing);
+}
+
+.dq-app-shell--landing::before {
+  content: "";
+  position: fixed;
+  top: 0;
+  left: 0;
+  right: 0;
+  height: 68px;
+  background: linear-gradient(
+    to bottom,
+    rgba(250, 250, 251, 0.96) 56%,
+    rgba(250, 250, 251, 0) 100%
+  );
+  pointer-events: none;
+  z-index: 35;
+}
+
+.dq-topbar {
+  position: absolute;
+  top: 12px;
+  left: 14px;
+  right: 14px;
+  height: auto;
+  min-height: 40px;
+  padding: 0;
+  background: transparent;
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  border-bottom: none;
+  pointer-events: none;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  align-items: center;
+  gap: 10px;
+  z-index: 40;
+  container-type: inline-size;
+  container-name: topbar;
+}
+
+.dq-topbar__left {
+  justify-self: start;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  pointer-events: none;
+}
+
+.dq-topbar__center {
+  justify-self: center;
+  display: inline-flex;
+  align-items: center;
+  pointer-events: none;
+}
+
+.dq-topbar__right {
+  justify-self: end;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  max-width: 100%;
+  pointer-events: none;
+}
+
+.dq-top-pill {
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 40px;
+  padding: 4px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-glass);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-island);
+  min-width: 0;
+}
+
+.dq-top-pill--compact {
+  padding: 4px;
+}
+
+.dq-top-pill--mode {
+  padding: 4px;
+  gap: 2px;
+}
+
+.dq-top-pill__sep {
+  display: inline-block;
+  width: 1px;
+  height: 16px;
+  background: var(--border);
+  margin: 0 2px;
+  flex-shrink: 0;
+}
+
+.dq-topbar .dq-brand-btn {
+  padding: 3px 8px 3px 5px;
+  border-radius: var(--radius-pill);
+  font-size: 13.5px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  min-block-size: 30px;
+}
+
+.dq-topbar .dq-brand-btn--icon-only {
+  padding: 4px;
+  width: 32px;
+  height: 32px;
+  justify-content: center;
+}
+
+.dq-topbar .dq-fig-trigger {
+  border: none;
+  background: transparent;
+  border-radius: var(--radius-pill);
+  padding: 4px 10px;
+  min-block-size: 30px;
+  max-width: 240px;
+  font-size: 13px;
+  font-weight: 500;
+}
+
+.dq-topbar .dq-fig-trigger__name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dq-topbar .dq-mode-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: transparent;
+  padding: 0;
+  border: none;
+  border-radius: var(--radius-pill);
+}
+
+.dq-topbar .dq-mode-switch__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 13px;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.dq-topbar .dq-mode-switch__btn[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--accent-fg);
+  box-shadow: 0 1px 3px rgba(17, 17, 19, 0.14);
+}
+
+@media (hover: hover) {
+  .dq-topbar .dq-mode-switch__btn:not([aria-pressed="true"]):hover {
+    background: var(--bg-hover);
+    color: var(--text-1);
+  }
+}
+
+.dq-topbar .dq-btn {
+  border-radius: var(--radius-pill);
+  min-block-size: 30px;
+  padding: 4px 12px;
+  font-size: 12.5px;
+}
+
+.dq-topbar .dq-btn--icon {
+  width: 30px;
+  height: 30px;
+  padding: 0;
+}
+
+.dq-topbar .dq-btn--primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+  padding: 4px 14px;
+}
+
+@media (hover: hover) {
+  .dq-topbar .dq-btn--primary:not(:disabled):hover {
+    background: var(--accent-hover);
+    opacity: 1;
+  }
+}
+
+/* Monochrome Gate Indicator Pill (Quiet, Never Loud Green Blob) */
+.dq-gate-indicator {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 10px;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-2);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+@media (hover: hover) {
+  .dq-gate-indicator:hover {
+    background: var(--bg-hover);
+    color: var(--text-1);
+  }
+}
+
+.dq-gate-indicator__dot {
+  width: 7px;
+  height: 7px;
+  border-radius: var(--radius-pill);
+  background: var(--status-pass);
+  flex-shrink: 0;
+}
+
+.dq-gate-indicator--warn .dq-gate-indicator__dot {
+  background: var(--status-warn);
+}
+
+/* Monochrome Cross-Stage Handoff Button (Replaces Colored Blue/Teal Button) */
+.dq-topbar .dq-layout-handoff-topbtn {
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  color: var(--text-1);
+  font-weight: 500;
+}
+
+@media (hover: hover) {
+  .dq-topbar .dq-layout-handoff-topbtn:not(:disabled):hover {
+    background: var(--bg-hover);
+    border-color: var(--text-1);
+  }
+}
+
+/* Compact Inline Bilingual Toggle on Landing Right Pill */
+.dq-lang-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 0 4px;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.dq-lang-inline button {
+  border: none;
+  background: transparent;
+  padding: 3px 6px;
+  border-radius: var(--radius-pill);
+  color: var(--text-3);
+  font-size: 12px;
+  font-weight: 500;
+  min-block-size: 26px;
+  transition: color 140ms ease, background-color 140ms ease;
+}
+
+.dq-lang-inline button[aria-pressed="true"] {
+  color: var(--text-1);
+  font-weight: 600;
+  background: var(--bg-well);
+}
+
+.dq-lang-inline__slash {
+  color: var(--border-strong);
+  font-size: 11.5px;
+  user-select: none;
+}
+
+@container topbar (max-width: 940px) {
+  .dq-topbar-btn-label {
+    display: none;
+  }
+  .dq-topbar .dq-fig-trigger {
+    max-width: 150px;
+  }
+  .dq-topbar .dq-mode-switch__btn {
+    padding: 0 10px;
+    font-size: 12px;
+  }
+}
+
+/* 2. Wide Museum-Gallery Opening Landing Pages */
+.dq-landing {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  background: var(--bg-landing);
+  padding: 84px 32px 64px;
+}
+
+.dq-landing__inner {
+  width: 100%;
+  max-width: 1120px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 28px;
+}
+
+.dq-landing__hero {
+  text-align: center;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  max-width: 820px;
+  padding-top: 8px;
+}
+
+.dq-landing__seal-wrap {
+  margin-bottom: 4px;
+}
+
+.dq-landing__seal {
+  width: 48px;
+  height: 48px;
+  filter: drop-shadow(0 3px 8px rgba(192, 57, 43, 0.16));
+}
+
+.dq-landing__hero h1 {
+  margin: 0;
+  font-family: var(--font-display);
+  font-size: clamp(26px, 2.9vw, 40px);
+  font-weight: 600;
+  line-height: 1.24;
+  letter-spacing: 0.015em;
+  text-wrap: balance;
+  color: var(--text-1);
+}
+
+.dq-landing__hero p {
+  margin: 0;
+  font-size: 15px;
+  line-height: 1.6;
+  color: var(--text-2);
+  max-width: 64ch;
+  text-wrap: pretty;
+}
+
+/* Airy Pure-White Elevated Drop Card (No Harsh Heavy Dashed Border at Rest) */
+.dq-dropzone {
+  width: 100%;
+  max-width: 720px;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  padding: 36px 32px 30px;
+  box-shadow: 0 8px 30px rgba(17, 17, 19, 0.045), 0 1px 3px rgba(17, 17, 19, 0.03);
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 14px;
+  text-align: center;
+  cursor: pointer;
+  transition: border-color 180ms ease, box-shadow 180ms ease, background-color 180ms ease;
+}
+
+@media (hover: hover) {
+  .dq-dropzone:hover {
+    border-color: var(--border-strong);
+    box-shadow: 0 12px 36px rgba(17, 17, 19, 0.07), 0 2px 6px rgba(17, 17, 19, 0.04);
+  }
+}
+
+.dq-dropzone--active {
+  border: 1.5px solid var(--accent);
+  background: var(--bg-subtle);
+  box-shadow: 0 14px 40px rgba(17, 17, 19, 0.09);
+}
+
+.dq-dropzone__title {
+  font-size: 16px;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+  color: var(--text-1);
+}
+
+.dq-dropzone__meta {
+  font-size: 12.5px;
+  color: var(--text-3);
+  line-height: 1.5;
+}
+
+.dq-dropzone .dq-btn {
+  min-block-size: 38px;
+  padding: 0 22px;
+  border-radius: var(--radius-pill);
+  font-size: 13.5px;
+  font-weight: 500;
+}
+
+.dq-dropzone .dq-btn--primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--accent-fg);
+}
+
+@media (hover: hover) {
+  .dq-dropzone .dq-btn--primary:not(:disabled):hover {
+    background: var(--accent-hover);
+    opacity: 1;
+  }
+}
+
+.dq-table-landing-actions {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.dq-layout-ready-banner {
+  width: 100%;
+  max-width: 720px;
+  border-radius: var(--radius-md);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--shadow-island);
+}
+
+.dq-privacy-note {
+  margin: -10px 0 4px;
+  text-align: center;
+  font-size: 12.5px;
+  color: var(--text-3);
+}
+
+/* Wide Gallery Sample Showcase */
+.dq-samples {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 16px;
+  margin-top: 4px;
+}
+
+.dq-samples h2 {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 500;
+  color: var(--text-3);
+  letter-spacing: 0.02em;
+}
+
+.dq-samples__grid {
+  width: 100%;
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 18px;
+}
+
+.dq-samples__grid--three {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+@media (max-width: 1020px) {
+  .dq-samples__grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .dq-samples__grid--three {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 680px) {
+  .dq-samples__grid,
+  .dq-samples__grid--three {
+    grid-template-columns: 1fr;
+  }
+}
+
+.dq-sample-card {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  text-align: left;
+  padding: 0;
+  background: var(--bg-panel);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  box-shadow: 0 2px 12px rgba(17, 17, 19, 0.035);
+  overflow: hidden;
+  transition: border-color 160ms ease, box-shadow 160ms ease;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .dq-sample-card {
+    transition: border-color 160ms ease, box-shadow 160ms ease, transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1);
+  }
+}
+
+@media (hover: hover) {
+  .dq-sample-card:hover {
+    border-color: var(--border-strong);
+    box-shadow: 0 10px 28px rgba(17, 17, 19, 0.07);
+  }
+  @media (prefers-reduced-motion: no-preference) {
+    .dq-sample-card:hover {
+      transform: translateY(-2px);
+    }
+  }
+}
+
+.dq-sample-card__thumb {
+  width: 100%;
+  height: 158px;
+  background: var(--bg-panel);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 14px;
+  border-bottom: 1px solid var(--border);
+}
+
+.dq-layout-sample-thumb {
+  height: 184px;
+  padding: 14px;
+  background: var(--bg-panel);
+}
+
+.dq-table-sample-thumb {
+  height: 154px;
+  padding: 12px;
+  background: var(--bg-panel);
+}
+
+.dq-sample-card__meta {
+  padding: 12px 14px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.dq-sample-card__title {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.dq-sample-card__sub {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-2);
+}
+
+.dq-sample-card__cite {
+  margin-top: auto;
+  padding: 7px 14px 9px;
+  border-top: 1px solid var(--border);
+  background: var(--bg-landing);
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.dq-sample-workflow-badge {
+  background: var(--bg-well);
+  color: var(--text-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-pill);
+  font-size: 11.5px;
+  padding: 1px 8px;
+  font-weight: 500;
+}
+
+/* 3. Full-Bleed Architectural Dot-Grid Infinite Canvas + Floating Glass Islands */
+.dq-editor,
+.dq-table-editor {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: block;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  background-color: var(--bg-app);
+  background-image: radial-gradient(rgba(17, 17, 19, 0.085) 1px, transparent 1px);
+  background-size: 20px 20px;
+}
+
+/* Canvas spans 100% edge-to-edge under detached floating islands */
+.dq-editor .dq-canvas-area,
+.dq-table-editor .dq-canvas-area,
+.dq-editor .dq-layout-stage {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  background: transparent;
+  padding-top: 66px;
+  padding-bottom: 68px;
+  padding-inline-start: 16px;
+  padding-inline-end: 16px;
+}
+
+.dq-editor .dq-layout-stage__scroll {
+  padding: 16px 20px 32px;
+}
+
+.dq-canvas-paper,
+.dq-layout-paper,
+.dq-table-sheet {
+  box-shadow: var(--shadow-paper);
+}
+
+/* Detached Left Floating Glass Island */
+.dq-editor > .dq-elements-panel,
+.dq-table-editor > .dq-table-structure-panel {
+  position: absolute;
+  top: 64px;
+  left: 14px;
+  bottom: 16px;
+  width: 226px;
+  height: auto;
+  max-height: calc(100% - 80px);
+  z-index: 25;
+  border-radius: var(--radius-md);
+  background: var(--bg-glass);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-island);
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+.dq-table-editor > .dq-table-structure-panel {
+  width: 254px;
+}
+
+/* Detached Right Floating Glass Inspector Island */
+.dq-editor > .dq-right-sidebar,
+.dq-table-editor > .dq-right-sidebar {
+  position: absolute;
+  top: 64px;
+  right: 14px;
+  bottom: 16px;
+  width: 306px;
+  height: auto;
+  max-height: calc(100% - 80px);
+  z-index: 25;
+  border-radius: var(--radius-md);
+  background: var(--bg-glass);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-island);
+  transform: none;
+  overflow-y: auto;
+  overflow-x: hidden;
+}
+
+/* Safe-zone canvas insets at medium desktop (860px–1279px) with compact islands */
+@media (min-width: 860px) and (max-width: 1279px) {
+  .dq-editor > .dq-elements-panel {
+    width: 204px;
+  }
+  .dq-table-editor > .dq-table-structure-panel {
+    width: 220px;
+  }
+  .dq-editor > .dq-right-sidebar,
+  .dq-table-editor > .dq-right-sidebar {
+    width: 274px;
+  }
+  .dq-editor--left-open .dq-canvas-area,
+  .dq-editor--left-open .dq-layout-stage {
+    padding-inline-start: 228px;
+  }
+  .dq-table-editor.dq-editor--left-open .dq-canvas-area {
+    padding-inline-start: 244px;
+  }
+  .dq-editor--right-open .dq-canvas-area,
+  .dq-editor--right-open .dq-layout-stage {
+    padding-inline-end: 298px;
+  }
+}
+
+/* Full airy floating islands & matching canvas safe-zone insets (>= 1280px) */
+@media (min-width: 1280px) {
+  .dq-editor--left-open .dq-canvas-area,
+  .dq-editor--left-open .dq-layout-stage {
+    padding-inline-start: 252px;
+  }
+  .dq-table-editor.dq-editor--left-open .dq-canvas-area {
+    padding-inline-start: 280px;
+  }
+  .dq-editor--right-open .dq-canvas-area,
+  .dq-editor--right-open .dq-layout-stage {
+    padding-inline-end: 332px;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .dq-editor > .dq-elements-panel,
+  .dq-table-editor > .dq-table-structure-panel,
+  .dq-editor > .dq-right-sidebar,
+  .dq-table-editor > .dq-right-sidebar {
+    transition: transform 200ms cubic-bezier(0.2, 0.8, 0.2, 1), opacity 180ms ease;
+  }
+}
+
+.dq-editor:not(.dq-editor--left-open) > .dq-elements-panel,
+.dq-table-editor:not(.dq-editor--left-open) > .dq-table-structure-panel {
+  transform: translateX(calc(-100% - 28px));
+  opacity: 0;
+  pointer-events: none;
+}
+
+.dq-editor:not(.dq-editor--right-open) > .dq-right-sidebar,
+.dq-table-editor:not(.dq-editor--right-open) > .dq-right-sidebar {
+  transform: translateX(calc(100% + 28px));
+  opacity: 0;
+  pointer-events: none;
+}
+
+/* Reopen Floating Micro-Triggers anchored cleanly along bottom edge (zero toolbar collision) */
+.dq-island-reopen {
+  position: absolute;
+  bottom: 14px;
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 40px;
+  padding: 0 14px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-glass);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-island);
+  color: var(--text-1);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.dq-island-reopen--left {
+  left: 14px;
+}
+
+.dq-island-reopen--right {
+  right: 14px;
+}
+
+@media (hover: hover) {
+  .dq-island-reopen:hover {
+    background: var(--bg-panel);
+    border-color: var(--border-strong);
+  }
+}
+
+/* Island Section Head Collapse Button */
+.dq-island-head-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+}
+
+.dq-table-structure-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 12px 6px;
+  border-bottom: 1px solid var(--border);
+  position: sticky;
+  top: 0;
+  background: var(--bg-glass);
+  backdrop-filter: blur(14px);
+  z-index: 4;
+}
+
+.dq-table-structure-head__title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+/* Hide legacy mobile drawer triggers (unified via island reopen pills + Zen mode) */
+.dq-drawer-trigger,
+.dq-table-drawer-btn,
+.dq-table-drawer-head,
+.dq-layout-drawer-head {
+  display: none !important;
+}
+
+/* 4. Bottom-Center Floating Canvas Dock */
+.dq-canvas-dock {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 30;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  height: 40px;
+  padding: 4px 8px;
+  border-radius: var(--radius-pill);
+  background: var(--bg-glass);
+  backdrop-filter: blur(18px);
+  -webkit-backdrop-filter: blur(18px);
+  border: 1px solid var(--border);
+  box-shadow: var(--shadow-island);
+  max-width: calc(100vw - 32px);
+}
+
+.dq-canvas-dock__btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  height: 30px;
+  padding: 0 9px;
+  border: none;
+  border-radius: var(--radius-pill);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.dq-canvas-dock__btn--icon {
+  width: 30px;
+  padding: 0;
+}
+
+.dq-canvas-dock__btn[aria-pressed="true"] {
+  background: var(--accent);
+  color: var(--accent-fg);
+}
+
+.dq-canvas-dock__btn:disabled,
+.dq-canvas-dock__btn[aria-disabled="true"] {
+  opacity: 0.36;
+  cursor: default;
+}
+
+@media (hover: hover) {
+  .dq-canvas-dock__btn:not(:disabled):not([aria-disabled="true"]):not([aria-pressed="true"]):hover {
+    background: var(--bg-hover);
+    color: var(--text-1);
+  }
+}
+
+.dq-canvas-dock__sep {
+  width: 1px;
+  height: 16px;
+  background: var(--border);
+  margin: 0 3px;
+  flex-shrink: 0;
+}
+
+.dq-canvas-dock__val {
+  min-width: 40px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-1);
+  user-select: none;
+}
+
+@media (max-width: 820px) {
+  .dq-canvas-dock__label {
+    display: none;
+  }
+}
+
+/* Hide legacy duplicate corner zoom pills (now unified into bottom-center dock) */
+.dq-zoom-bar,
+.dq-layout-zoom {
+  display: none !important;
+}
+
+/* 5. Unified Accessible 3-Tab Right Inspector Header (Presets / Refine / Audit) */
+.dq-inspector-shell-head {
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 10px 10px 8px;
+  background: var(--bg-glass);
+  backdrop-filter: blur(14px);
+  border-bottom: 1px solid var(--border);
+}
+
+.dq-inspector-tabs {
+  flex: 1;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 2px;
+  padding: 3px;
+  background: var(--bg-well);
+  border-radius: var(--radius-sm);
+}
+
+.dq-inspector-tabs__tab {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 6px;
+  border: none;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12px;
+  font-weight: 500;
+  white-space: nowrap;
+  transition: background-color 140ms ease, color 140ms ease;
+}
+
+.dq-inspector-tabs__tab[aria-selected="true"] {
+  background: var(--bg-panel);
+  color: var(--text-1);
+  box-shadow: 0 1px 2px rgba(17, 17, 19, 0.08);
+}
+
+/* Forced-colors safe non-color underline indicator (WCAG 1.4.1 / tabs guide) */
+.dq-inspector-tabs__tab[aria-selected="true"]::after {
+  content: "";
+  position: absolute;
+  inset: auto 10px 1px;
+  border-block-end: 2px solid var(--accent);
+}
+
+@media (hover: hover) {
+  .dq-inspector-tabs__tab:not([aria-selected="true"]):hover {
+    color: var(--text-1);
+  }
+}
+
+.dq-inspector-tabs__dot {
+  width: 6px;
+  height: 6px;
+  border-radius: var(--radius-pill);
+  background: var(--status-pass);
+  flex-shrink: 0;
+}
+
+.dq-inspector-tabs__dot--warn {
+  background: var(--status-warn);
+}
+
+.dq-inspector-tabpanel {
+  display: flex;
+  flex-direction: column;
+}
+
+.dq-inspector-empty-state {
+  margin: 12px;
+  padding: 18px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px dashed var(--border-strong);
+  text-align: center;
+  color: var(--text-2);
+  font-size: 12.5px;
+  line-height: 1.5;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+}
+
+.dq-audit-quick-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px 14px;
+  border-top: 1px solid var(--border);
+}
+
+.dq-audit-action-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  width: 100%;
+  padding: 9px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border);
+  background: var(--bg-panel);
+  color: var(--text-1);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-align: left;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+@media (hover: hover) {
+  .dq-audit-action-card:hover {
+    border-color: var(--border-strong);
+    background: var(--bg-subtle);
+  }
+}
+
+/* Monochrome Cleanliness Overrides for Autopilot Cards & Selected Tiles */
+.dq-autopilot-card {
+  margin: 10px 10px 8px;
+  padding: 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+}
+
+.dq-table-preset-card[aria-pressed="true"],
+.dq-layout-mode-btn[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--bg-panel);
+  box-shadow: 0 0 0 1px var(--accent);
+}
+
+/* Lazy Suspense Fallback Shell */
+.dq-studio-fallback {
+  flex: 1;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-3);
+  font-size: 13px;
+}
+
+/* Keep contextual ROI/Legend/Text toolbars bounded inside the visible paper area */
+.dq-leg-toolbar {
+  max-width: calc(100% - 12px);
+  flex-wrap: wrap;
+  justify-content: center;
+}
+

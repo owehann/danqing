@@ -506,11 +506,14 @@ def canonical_svg_geometry_hash(svg_bytes: bytes) -> str:
             "data-danqing-interp",
             "fill-opacity",
             "stroke-opacity",
+            "stroke-dasharray",
             "opacity",
         }
     )
     for el in list(root.iter()):
         if not isinstance(el.tag, str):
+            continue
+        if el.get("data-danqing-pattern") == "1":
             continue
         local = etree.QName(el).localname
         if local == "stop":
@@ -1573,6 +1576,7 @@ def _apply_inline_paint(
     stroke_alpha_val: float | None = None,
     orig_fill_local_alpha: float | None = None,
     orig_stroke_local_alpha: float | None = None,
+    stroke_dasharray_val: str | None = None,
 ) -> None:
     style_map = _parse_style_attr(el.get("style"))
     if fill_val is not None:
@@ -1583,6 +1587,10 @@ def _apply_inline_paint(
         el.set("stroke", stroke_val)
         if "stroke" in style_map or el.get("class"):
             style_map["stroke"] = stroke_val
+    if stroke_dasharray_val is not None:
+        el.set("stroke-dasharray", stroke_dasharray_val)
+        if "stroke-dasharray" in style_map or el.get("class"):
+            style_map["stroke-dasharray"] = stroke_dasharray_val
     if fill_alpha_val is not None or stroke_alpha_val is not None:
         # Unpack element-level `opacity` (e.g. Matplotlib boxplot `style="opacity: 0.35"`) into independent fill/stroke-opacity
         had_elem_opacity = ("opacity" in style_map) or ("opacity" in el.attrib)
@@ -1770,14 +1778,137 @@ def render_svg_bytes_to_png(
     )
 
 
+_SVG_DASH_MAP: dict[str, str] = {
+    "dashed": "4.2,2.2",
+    "dotted": "1.4,1.6",
+    "dashdot": "5.2,2,1.4,2",
+    "longdash": "7,2.5",
+    "shortdash": "2.4,1.8",
+    "densely_dashed": "6,1.2",
+}
+
+_SVG_MICRO_POINT_STYLES = frozenset(
+    {"micro_ring", "micro_split_v", "micro_split_h", "micro_check", "micro_plus"}
+)
+_SVG_HATCH_STYLES = frozenset(
+    {"diag_pos", "diag_neg", "cross", "horiz", "vert", "grid_dots", *_SVG_MICRO_POINT_STYLES}
+)
+
+
+def _ensure_svg_hatch_defs(root: etree._Element, svg_ns: str, pat_specs: dict[str, tuple[str, str]]) -> dict[str, str]:
+    """Inject vector `<pattern>` hatch definitions into `<defs data-danqing-pattern='1'>` and return fill `url(#id)` map."""
+    if not pat_specs:
+        return {}
+    defs_tag = f"{{{svg_ns}}}defs" if svg_ns else "defs"
+    pat_tag = f"{{{svg_ns}}}pattern" if svg_ns else "pattern"
+    rect_tag = f"{{{svg_ns}}}rect" if svg_ns else "rect"
+    path_tag = f"{{{svg_ns}}}path" if svg_ns else "path"
+
+    defs_el = root.find(defs_tag)
+    if defs_el is None:
+        defs_el = etree.Element(defs_tag)
+        defs_el.set("data-danqing-pattern", "1")
+        root.insert(0, defs_el)
+
+    url_map: dict[str, str] = {}
+    for gid, (pt_style, fill_hex) in pat_specs.items():
+        if pt_style not in _SVG_HATCH_STYLES:
+            continue
+        is_micro = pt_style in _SVG_MICRO_POINT_STYLES
+        tile_s = "4" if is_micro else "8"
+        pid = f"dq-pt-{re.sub(r'[^A-Za-z0-9_-]+', '_', gid)}"
+        pat_el = etree.SubElement(defs_el, pat_tag)
+        pat_el.set("id", pid)
+        pat_el.set("width", tile_s)
+        pat_el.set("height", tile_s)
+        pat_el.set("patternUnits", "userSpaceOnUse")
+        pat_el.set("data-danqing-pattern", "1")
+
+        bg_el = etree.SubElement(pat_el, rect_tag)
+        bg_el.set("width", tile_s)
+        bg_el.set("height", tile_s)
+        bg_el.set("fill", fill_hex)
+        bg_el.set("data-danqing-pattern", "1")
+
+        r, g, b = hex_to_srgb01(fill_hex)
+        rl, gl, bl = (
+            c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+            for c in (r, g, b)
+        )
+        rel_y = 0.2126 * rl + 0.7152 * gl + 0.0722 * bl
+        hatch_stroke = "#1F2126" if rel_y > 0.25 else "#F7F7F7"
+
+        if is_micro:
+            micro_rects: dict[str, list[tuple[str, str, str, str]]] = {
+                "micro_ring": [("1.05", "1.05", "1.90", "1.90")],
+                "micro_split_v": [("2.0", "0.0", "2.0", "4.0")],
+                "micro_split_h": [("0.0", "2.0", "4.0", "2.0")],
+                "micro_check": [("0.0", "0.0", "2.0", "2.0"), ("2.0", "2.0", "2.0", "2.0")],
+                "micro_plus": [("0.0", "1.45", "4.0", "1.10"), ("1.45", "0.0", "1.10", "4.0")],
+            }
+            for rx, ry, rw, rh in micro_rects[pt_style]:
+                mr_el = etree.SubElement(pat_el, rect_tag)
+                mr_el.set("x", rx)
+                mr_el.set("y", ry)
+                mr_el.set("width", rw)
+                mr_el.set("height", rh)
+                mr_el.set("fill", hatch_stroke)
+                mr_el.set("data-danqing-pattern", "1")
+            url_map[gid] = f"url(#{pid})"
+            continue
+
+        if pt_style == "diag_pos":
+            d_str = "M-2,6 L6,-2 M0,8 L8,0 M2,10 L10,2"
+        elif pt_style == "diag_neg":
+            d_str = "M-2,2 L6,10 M0,0 L8,8 M2,-2 L10,6"
+        elif pt_style == "cross":
+            d_str = "M0,4 L8,4 M4,0 L4,8"
+        elif pt_style == "vert":
+            d_str = "M2,0 L2,8 M6,0 L6,8"
+        elif pt_style == "grid_dots":
+            for rx, ry in (("1.2", "1.2"), ("5.2", "5.2")):
+                gd_el = etree.SubElement(pat_el, rect_tag)
+                gd_el.set("x", rx)
+                gd_el.set("y", ry)
+                gd_el.set("width", "1.8")
+                gd_el.set("height", "1.8")
+                gd_el.set("fill", hatch_stroke)
+                gd_el.set("data-danqing-pattern", "1")
+            url_map[gid] = f"url(#{pid})"
+            continue
+        else:
+            d_str = "M-1,2.5 L9,2.5 M-1,6.5 L9,6.5"
+
+        ln_el = etree.SubElement(pat_el, path_tag)
+        ln_el.set("d", d_str)
+        ln_el.set("stroke", hatch_stroke)
+        ln_el.set("stroke-width", "1.25")
+        ln_el.set("stroke-opacity", "1.0")
+        ln_el.set("stroke-linecap", "round")
+        ln_el.set("fill", "none")
+        ln_el.set("data-danqing-pattern", "1")
+
+        url_map[gid] = f"url(#{pid})"
+    return url_map
+
+
 def render_svg_preview_png(
     scene: SvgScene,
     group_hex_map: dict[str, str],
     scale_stops_map: dict[str, list[str]],
     scale: float | None = None,
     group_alpha_map: dict[str, float] | None = None,
+    group_dash_map: dict[str, str] | None = None,
+    group_pattern_map: dict[str, str] | None = None,
 ) -> bytes:
-    svg_out, _ = export_recolored_svg(scene, group_hex_map, scale_stops_map, group_alpha_map=group_alpha_map)
+    svg_out, _ = export_recolored_svg(
+        scene,
+        group_hex_map,
+        scale_stops_map,
+        group_alpha_map=group_alpha_map,
+        group_dash_map=group_dash_map,
+        group_pattern_map=group_pattern_map,
+    )
     z = float(scale) if scale is not None else scene.preview_scale
     return render_svg_bytes_to_png(svg_out, zoom=z, background="#ffffff")
 
@@ -1787,6 +1918,8 @@ def export_recolored_svg(
     group_hex_map: dict[str, str],
     scale_stops_map: dict[str, list[str]],
     group_alpha_map: dict[str, float] | None = None,
+    group_dash_map: dict[str, str] | None = None,
+    group_pattern_map: dict[str, str] | None = None,
 ) -> tuple[bytes, dict[str, Any]]:
     resolved_group_hex = dict(group_hex_map)
     alpha_changed_groups: dict[str, float] = {}
@@ -1796,6 +1929,24 @@ def export_recolored_svg(
                 clamped_a = max(0.0, min(1.0, float(raw_a)))
                 if abs(clamped_a - scene.color_groups[gid_a].alpha) >= 0.005:
                     alpha_changed_groups[gid_a] = clamped_a
+
+    dash_changed_groups: dict[str, str] = {}
+    if group_dash_map:
+        for gid_d, d_style in group_dash_map.items():
+            st_key = str(d_style or "").strip().lower()
+            if st_key in _SVG_DASH_MAP and gid_d in scene.color_groups:
+                cg_d = scene.color_groups[gid_d]
+                if cg_d.role == "stroke":
+                    dash_changed_groups[gid_d] = _SVG_DASH_MAP[st_key]
+
+    pattern_changed_groups: dict[str, str] = {}
+    if group_pattern_map:
+        for gid_p, p_style in group_pattern_map.items():
+            pt_key = str(p_style or "").strip().lower()
+            if pt_key in _SVG_HATCH_STYLES and gid_p in scene.color_groups:
+                cg_p = scene.color_groups[gid_p]
+                if cg_p.role == "fill":
+                    pattern_changed_groups[gid_p] = pt_key
 
     scale_modified: dict[str, bool] = {}
     scale_luts: dict[str, np.ndarray] = {}
@@ -1825,6 +1976,8 @@ def export_recolored_svg(
             for gid, cg in scene.color_groups.items()
         )
         or bool(alpha_changed_groups)
+        or bool(dash_changed_groups)
+        or bool(pattern_changed_groups)
         or any(scale_modified.values())
     )
     if not any_changed:
@@ -1848,6 +2001,11 @@ def export_recolored_svg(
     mod_ops = 0
     mod_grads = 0
     svg_ns = root.nsmap.get(None, "http://www.w3.org/2000/svg")
+    pat_specs = {
+        gid_p: (pt_style, resolved_group_hex.get(gid_p, scene.color_groups[gid_p].original_hex))
+        for gid_p, pt_style in pattern_changed_groups.items()
+    }
+    pat_url_map = _ensure_svg_hatch_defs(root, svg_ns, pat_specs)
 
     for idx, el in enumerate(all_elems):
         if not isinstance(el.tag, str):
@@ -1887,7 +2045,9 @@ def export_recolored_svg(
         new_sa: float | None = None
         anc_a = max(0.05, inst.anc_alpha)
 
-        if inst.fill_gid and inst.fill_gid in resolved_group_hex:
+        if inst.fill_gid and inst.fill_gid in pat_url_map:
+            new_f = pat_url_map[inst.fill_gid]
+        elif inst.fill_gid and inst.fill_gid in resolved_group_hex:
             cand_f = resolved_group_hex[inst.fill_gid]
             if cand_f.upper() != (inst.fill_hex or "").upper() or (
                 inst.use_ref_id and inst.use_ref_id in scene.defs_ids_to_strip_color
@@ -1909,7 +2069,9 @@ def export_recolored_svg(
         elif inst.use_ref_id and inst.use_ref_id in scene.defs_ids_to_strip_color and inst.stroke_hex:
             new_s = inst.stroke_hex
 
-        if new_f is not None or new_s is not None or new_fa is not None or new_sa is not None:
+        new_sd: str | None = dash_changed_groups.get(inst.stroke_gid) if inst.stroke_gid else None
+
+        if new_f is not None or new_s is not None or new_fa is not None or new_sa is not None or new_sd is not None:
             _apply_inline_paint(
                 el,
                 new_f,
@@ -1918,10 +2080,11 @@ def export_recolored_svg(
                 stroke_alpha_val=new_sa,
                 orig_fill_local_alpha=inst.fill_alpha / anc_a,
                 orig_stroke_local_alpha=inst.stroke_alpha / anc_a,
+                stroke_dasharray_val=new_sd,
             )
             mod_ops += (
                 (1 if (new_f is not None or new_fa is not None) else 0)
-                + (1 if (new_s is not None or new_sa is not None) else 0)
+                + (1 if (new_s is not None or new_sa is not None or new_sd is not None) else 0)
             )
 
     out_bytes = etree.tostring(root, xml_declaration=True, encoding="utf-8")

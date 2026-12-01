@@ -21,6 +21,10 @@ PRESET_BRIEFS: dict[str, str] = {
     "clinical": "NEJM / Lancet / JAMA clinical cohort & translational medicine manuscript, calm authoritative contrast, grayscale & colorblind safe",
     "omics": "Single-cell / spatial transcriptomics / multi-omics atlas with clear cluster separation and harmonious continuous partner ramps",
     "museum": "Warm museum & Song-porcelain mineral aesthetic, gentle eye-soothing scholarly palette with high perceptual distinction",
+    "physics_materials": "Physics, optics, condensed matter & materials science manuscript, crisp high-contrast spectra/phase curves and perceptually uniform sequential/diverging ramps",
+    "chemistry": "Chemistry & catalysis (ACS / RSC) manuscript, clean white-paper spectra & reaction coordinate series with balanced chromatic clarity",
+    "earth_climate": "Earth, atmospheric, climate & planetary science (AGU / EGU) manuscript, zero-anchored diverging anomaly maps and Crameri scientific colormaps",
+    "cs_engineering": "Computer science, ML ablations & engineering (IEEE / ACM) manuscript, grayscale-print-safe and CVD-safe multi-model benchmark palettes",
 }
 
 CURATED_ANCHORS: dict[str, tuple[str, ...]] = {
@@ -86,6 +90,44 @@ CURATED_ANCHORS: dict[str, tuple[str, ...]] = {
         "sanzo_wada_121",
         "pnw_bay",
     ),
+    "physics_materials": (
+        "petroff8",
+        "petroff10",
+        "okabe_ito",
+        "tol_vibrant",
+        "tol_bright",
+        "cns_science_translational_6",
+        "batlow",
+        "vik",
+        "lipari",
+    ),
+    "chemistry": (
+        "okabe_ito",
+        "petroff6",
+        "tol_muted",
+        "cns_nature_biotech_6",
+        "cns_cell_metabolism_6",
+        "cns_ramp_teal_navy_7",
+    ),
+    "earth_climate": (
+        "tol_muted",
+        "okabe_ito",
+        "petroff8",
+        "vik",
+        "roma",
+        "bam",
+        "batlow",
+        "navia",
+        "cns_div_slate_terracotta_7",
+    ),
+    "cs_engineering": (
+        "petroff10",
+        "okabe_ito",
+        "ibm_cbs",
+        "observable10",
+        "tol_bright",
+        "cns_nature_genetics_6",
+    ),
 }
 
 KEYWORD_BOOSTS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
@@ -111,6 +153,10 @@ KEYWORD_BOOSTS: tuple[tuple[re.Pattern[str], tuple[str, ...]], ...] = (
     (re.compile(r"柔和|护眼|舒适|清淡|低饱和|nordic|slate|muted|soft|calm|gentle|pastel", re.I), ("cns_nordic_slate_5", "tol_muted", "east_ru_celadon", "cns_harmony_lineage", "seaborn_muted")),
     (re.compile(r"色盲|无障碍|accessible|colorblind|cvd|deutan", re.I), ("okabe_ito", "petroff8", "cns_science_translational_6", "tol_bright", "ibm_cbs", "carto_safe")),
     (re.compile(r"热图|连续|发散|heatmap|continuous|gradient|diverging", re.I), ("cns_ramp_teal_navy_7", "cns_ramp_terracotta_7", "cns_div_slate_terracotta_7", "cns_div_teal_amber_7", "cns_div_indigo_ochre_7", "cns_ramp_plum_gold_7", "batlow", "vik")),
+    (re.compile(r"sem|tem|afm|xrd|raman|optics|quantum|materials|physics|condensed|物理|材料|光谱|衍射", re.I), ("petroff8", "petroff10", "okabe_ito", "tol_vibrant", "batlow", "vik", "lipari")),
+    (re.compile(r"nmr|catalys|chemistry|jacs|molecule|synthesis|acs|rsc|化学|催化", re.I), ("okabe_ito", "petroff6", "tol_muted", "cns_nature_biotech_6", "cns_ramp_teal_navy_7")),
+    (re.compile(r"climate|earth|atmos|ocean|geophys|satellite|astro|exoplanet|agu|egu|气候|地球|大气|遥感|天文", re.I), ("tol_muted", "okabe_ito", "petroff8", "vik", "roma", "bam", "batlow", "navia", "cns_div_slate_terracotta_7")),
+    (re.compile(r"benchmark|ablation|transformer|neural|ieee|acm|cvpr|neurips|robotics|circuit|机器学习|消融|工程", re.I), ("petroff10", "okabe_ito", "ibm_cbs", "observable10", "tol_bright", "cns_nature_genetics_6")),
 )
 
 

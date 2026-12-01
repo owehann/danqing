@@ -313,19 +313,33 @@ STYLE_PROFILES: dict[str, StyleProfile] = {
 }
 
 
-def list_styles() -> list[StyleProfile]:
-    """Return all built-in aesthetic `StyleProfile` definitions in canonical UI order."""
-    return list(STYLE_PROFILES.values())
+CUSTOM_STYLE_PROFILES: dict[str, StyleProfile] = {}
+
+
+def register_custom_style(profile: StyleProfile) -> StyleProfile:
+    """Register or update a runtime custom `StyleProfile` extracted from a reference artwork."""
+    CUSTOM_STYLE_PROFILES[profile.id.strip().lower()] = profile
+    return profile
+
+
+def list_styles(*, include_custom: bool = False) -> list[StyleProfile]:
+    """Return built-in aesthetic `StyleProfile` definitions (and optionally runtime custom styles)."""
+    items = list(STYLE_PROFILES.values())
+    if include_custom:
+        items.extend(CUSTOM_STYLE_PROFILES.values())
+    return items
 
 
 def get_style(style: str | StyleProfile) -> StyleProfile:
-    """Resolve a built-in style ID or pass through a custom/extracted `StyleProfile`."""
+    """Resolve a built-in or registered custom style ID, or pass through a `StyleProfile`."""
     if isinstance(style, StyleProfile):
         return style
     key = style.strip().lower()
-    if key not in STYLE_PROFILES:
-        raise KeyError(f"Unknown style {style!r}; expected one of {sorted(STYLE_PROFILES)}")
-    return STYLE_PROFILES[key]
+    if key in STYLE_PROFILES:
+        return STYLE_PROFILES[key]
+    if key in CUSTOM_STYLE_PROFILES:
+        return CUSTOM_STYLE_PROFILES[key]
+    raise KeyError(f"Unknown style {style!r}; expected one of {sorted(STYLE_PROFILES)}")
 
 
 def _smallest_enclosing_hue_arc(hues_deg: Sequence[float]) -> tuple[float, float, float]:
@@ -1170,6 +1184,8 @@ def apply_style_to_solve_result(
         entity_swatches=entity_swatches,
         inspector_swatches=inspector_swatches,
         diagnostics=merged_diag,
+        group_dash_map=dict(solved.group_dash_map),
+        group_pattern_map=dict(solved.group_pattern_map),
     )
 
 

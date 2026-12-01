@@ -3,6 +3,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from typing import Any
 
 MM_TO_PT: float = 72.0 / 25.4
 PT_TO_MM: float = 25.4 / 72.0
@@ -253,7 +256,85 @@ _ALL_SPECS_LIST: list[JournalSpec] = [
         data_sw=0.65,
         font="Helvetica",
     ),
-    # 9. Custom Physical Canvas
+    # 9. IEEE / ACM Engineering & Computing (88.9 / 181.6 mm)
+    *_mk_family_tiers(
+        "ieee",
+        "IEEE / ACM",
+        "IEEE · ACM 工程与计算",
+        [
+            ("ieee_1col", "1col", "1-Col", 88.9, 215.0),
+            ("ieee_2col", "full", "2-Col Full", 181.6, 225.0),
+        ],
+        tag_case="upper",
+        tag_pt=8.5,
+        title_pt=7.0,
+        axis_pt=6.5,
+        tick_pt=6.0,
+        ann_pt=5.6,
+        axis_sw=0.50,
+        data_sw=0.65,
+        font="Helvetica",
+    ),
+    # 10. ACS / RSC Chemistry (82.5 / 120 / 177.8 mm)
+    *_mk_family_tiers(
+        "acs",
+        "ACS / RSC Chemistry",
+        "ACS · RSC 化学",
+        [
+            ("acs_1col", "1col", "1-Col", 82.5, 200.0),
+            ("acs_mid", "mid", "1.5-Col", 120.0, 215.0),
+            ("acs_2col", "full", "2-Col Full", 177.8, 225.0),
+        ],
+        tag_case="upper",
+        tag_pt=8.0,
+        title_pt=6.8,
+        axis_pt=6.5,
+        tick_pt=6.0,
+        ann_pt=5.6,
+        axis_sw=0.50,
+        data_sw=0.65,
+        font="Arial",
+    ),
+    # 11. APS / Phys. Rev. Lett. (86 / 178 mm)
+    *_mk_family_tiers(
+        "aps",
+        "APS / Phys. Rev. Lett.",
+        "APS · PRL 物理",
+        [
+            ("aps_1col", "1col", "1-Col", 86.0, 205.0),
+            ("aps_2col", "full", "2-Col Full", 178.0, 225.0),
+        ],
+        tag_case="lower",
+        tag_pt=8.0,
+        title_pt=6.8,
+        axis_pt=6.5,
+        tick_pt=6.0,
+        ann_pt=5.6,
+        axis_sw=0.50,
+        data_sw=0.65,
+        font="Helvetica",
+    ),
+    # 12. AGU / EGU Earth & Space (95 / 140 / 190 mm)
+    *_mk_family_tiers(
+        "agu",
+        "AGU / EGU Earth & Space",
+        "AGU · EGU 地学与空间",
+        [
+            ("agu_1col", "1col", "1-Col", 95.0, 210.0),
+            ("agu_mid", "mid", "1.5-Col", 140.0, 220.0),
+            ("agu_full", "full", "2-Col Full", 190.0, 230.0),
+        ],
+        tag_case="lower",
+        tag_pt=8.0,
+        title_pt=6.8,
+        axis_pt=6.5,
+        tick_pt=6.0,
+        ann_pt=5.6,
+        axis_sw=0.50,
+        data_sw=0.65,
+        font="Arial",
+    ),
+    # 13. Custom Physical Canvas
     JournalSpec(
         id="custom_canvas",
         family_id="custom",
@@ -286,7 +367,21 @@ JOURNAL_FAMILIES: list[dict[str, object]] = [
         "family_id": fid,
         "specs": [s.id for s in _ALL_SPECS_LIST if s.family_id == fid],
     }
-    for fid in ("nature", "science", "cell", "nejm", "lancet", "hepatology", "oncology", "pnas", "custom")
+    for fid in (
+        "nature",
+        "science",
+        "cell",
+        "nejm",
+        "lancet",
+        "hepatology",
+        "oncology",
+        "pnas",
+        "ieee",
+        "acs",
+        "aps",
+        "agu",
+        "custom",
+    )
 ]
 
 FONT_FAMILIES: dict[str, str] = {
@@ -326,8 +421,110 @@ _CHAR_EM_WIDTH: dict[str, float] = {
 }
 
 
+@lru_cache(maxsize=32)
+def _resolve_ttf_path(font_family: str, bold: bool) -> str | None:
+    """Resolve a real local TrueType/OpenType font file path across macOS, Linux, and matplotlib."""
+    fam = (font_family or "Arial").strip().lower()
+    candidates: list[str] = []
+    if "times" in fam:
+        candidates.extend(
+            [
+                "/System/Library/Fonts/Supplemental/Times New Roman Bold.ttf"
+                if bold
+                else "/System/Library/Fonts/Supplemental/Times New Roman.ttf",
+                "/Library/Fonts/Times New Roman Bold.ttf" if bold else "/Library/Fonts/Times New Roman.ttf",
+                "/usr/share/fonts/truetype/liberation/LiberationSerif-Bold.ttf"
+                if bold
+                else "/usr/share/fonts/truetype/liberation/LiberationSerif-Regular.ttf",
+            ]
+        )
+    elif "calibri" in fam:
+        candidates.extend(
+            [
+                "/usr/share/fonts/truetype/crosextra/Carlito-Bold.ttf"
+                if bold
+                else "/usr/share/fonts/truetype/crosextra/Carlito-Regular.ttf",
+                "/System/Library/Fonts/Supplemental/Arial Bold.ttf"
+                if bold
+                else "/System/Library/Fonts/Supplemental/Arial.ttf",
+            ]
+        )
+    else:
+        candidates.extend(
+            [
+                "/System/Library/Fonts/Supplemental/Arial Bold.ttf"
+                if bold
+                else "/System/Library/Fonts/Supplemental/Arial.ttf",
+                "/Library/Fonts/Arial Bold.ttf" if bold else "/Library/Fonts/Arial.ttf",
+                "/System/Library/Fonts/Helvetica.ttc",
+                "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf"
+                if bold
+                else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+                "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+                if bold
+                else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            ]
+        )
+
+    for c in candidates:
+        if Path(c).is_file():
+            return c
+
+    try:
+        import matplotlib  # optional dependency fallback
+
+        ttf_dir = Path(matplotlib.get_data_path()) / "fonts" / "ttf"
+        if "times" in fam:
+            fb = ttf_dir / ("DejaVuSerif-Bold.ttf" if bold else "DejaVuSerif.ttf")
+        else:
+            fb = ttf_dir / ("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf")
+        if fb.is_file():
+            return str(fb)
+    except Exception:
+        pass
+    return None
+
+
+@lru_cache(maxsize=32)
+def _load_truetypes(font_family: str, bold: bool) -> Any | None:
+    """Load cached PIL.ImageFont.FreeTypeFont at 100-unit reference scale."""
+    path = _resolve_ttf_path(font_family, bold)
+    if not path:
+        return None
+    try:
+        from PIL import ImageFont
+
+        # For .ttc collections like Helvetica.ttc on macOS, index 1 is Bold when available
+        idx = 1 if (path.endswith(".ttc") and bold) else 0
+        try:
+            return ImageFont.truetype(path, size=100, index=idx)
+        except Exception:
+            return ImageFont.truetype(path, size=100)
+    except Exception:
+        return None
+
+
+def get_font_metrics_backend(font_family: str = "Arial", bold: bool = False) -> str:
+    """Report active physical glyph metric backend (`truetype_freetype` vs `heuristic_fallback`)."""
+    return "truetype_freetype" if _load_truetypes(font_family, bold) is not None else "heuristic_fallback"
+
+
 def measure_text_mm(text: str, font_pt: float, bold: bool = False, font_family: str = "Arial") -> tuple[float, float]:
-    """Return physical (width_mm, cap_height_mm) of a string at exact `font_pt`."""
+    """Return physical (width_mm, cap_height_mm) of a string at exact `font_pt` using real TrueType metrics."""
+    tt = _load_truetypes(font_family, bold)
+    if tt is not None:
+        try:
+            bb_h = tt.getbbox("H")
+            cap_px = max(55.0, float(bb_h[3] - bb_h[1])) if bb_h else 73.0
+            cap_height_pt = (cap_px / 100.0) * font_pt
+            if not text:
+                return (0.0, pt_to_mm(cap_height_pt))
+            px_w = float(tt.getlength(text))
+            width_pt = (px_w / 100.0) * font_pt
+            return (pt_to_mm(width_pt), pt_to_mm(cap_height_pt))
+        except Exception:
+            pass
+
     if not text:
         return (0.0, pt_to_mm(font_pt * 0.72))
     em_sum = 0.0

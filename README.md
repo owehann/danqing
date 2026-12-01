@@ -50,8 +50,8 @@ Scientists and students shouldn't lose hours tweaking hex codes, re-running plot
       <p>Spans <strong>Accessible</strong> (Okabe–Ito, Petroff IEEE VIS, Paul Tol), <strong>Journal &amp; Scientific</strong> (NPG/NEJM/Lancet, CNS Iso-Chroma, <code>pypalettes</code>), <strong>World Museums</strong> (<code>MetBrewer</code>, <code>MoMAColors</code>, <code>nice-color-palettes</code>), <strong>CC0 Eastern Artifacts &amp; Sanzo Wada</strong>, and <strong>Crameri v8.0 / cmocean</strong> continuous maps — every palette paired with homologous 7-stop sequential &amp; diverging ramps.</p>
     </td>
     <td width="50%" valign="top">
-      <h3>🤖 4. Antigravity Plugin, MCP &amp; Zero-Retention Privacy</h3>
-      <p>Ships with a native <strong>MCP server (<code>danqing_mcp</code>)</strong> and <code>plugin.json</code> for Google Antigravity, Claude Code, and Cursor, plus <strong>100% RAM-only multi-visitor isolation</strong> and ready-to-paste <code>ggplot2</code> &amp; <code>matplotlib</code> export snippets.</p>
+      <h3>🤖 4. 8-Command CLI, 16-Tool MCP, Native Hooks &amp; Manuscript Gatekeeper</h3>
+      <p>Ships with a deterministic <strong>8-subcommand CLI</strong>, <strong>16-tool MCP server (<code>danqing_mcp</code>)</strong>, <strong><code>danqing.mpl</code></strong> Matplotlib &amp; R <code>ggplot2</code> compile hooks, a root <strong>GitHub Action (<code>action.yml</code>)</strong>, and the <strong>M1–M5 Manuscript Gatekeeper</strong> alongside Web Studio v4.0 (<em>Manuscript Gatekeeper</em> + double-blind <em>O6 Psychophysics</em>, 100% RAM-only multi-visitor isolation).</p>
     </td>
   </tr>
 </table>
@@ -108,27 +108,44 @@ Click **Manuscript Match (`论文配色定调`)** in the studio sidebar to selec
 
 ---
 
-## 🤖 Agent Plugin & MCP Server
+## 🤖 Agent Plugin, CLI, Native Plot Hooks & CI Action
 
-Danqing is packaged as a ready-to-use **Google Antigravity Plugin** ([`plugin.json`](./plugin.json) + [`mcp_config.json`](./mcp_config.json) + [`skills/danqing/SKILL.md`](./skills/danqing/SKILL.md)) and standard **MCP stdio server** (`danqing-mcp` / `python -m danqing.mcp_server`) exposing four tools:
+Danqing (`v1.0.0`) ships as a **Google Antigravity Plugin** ([`plugin.json`](./plugin.json) + [`mcp_config.json`](./mcp_config.json) + [`skills/danqing/SKILL.md`](./skills/danqing/SKILL.md)), a **16-tool MCP server** (`danqing-mcp` / `python -m danqing.mcp_server`), an **8-subcommand CLI** (`danqing inspect`, `recolor`, `compile-layout`, `audit-table`, `audit-cross-modal`, `audit-manuscript`, `compile-manuscript`, `verify-cert`), Matplotlib/`ggplot2` hooks, and a reusable GitHub CI Action ([`action.yml`](./action.yml)):
 
-- `danqing_inspect_figure` — Inspect discrete groups, panels, continuous scales, protected raw images, and deuteranopia diagnostics.
-- `danqing_match_manuscript_palettes` — Recommend the 3 most comfortable palettes for a figure or manuscript brief.
-- `danqing_recolor_figure` — Losslessly recolor a `.pdf` or `.svg` with byte-level geometry/image verification plus `.palette.R` & `.palette.py` code output.
-- `danqing_list_palettes` — Search and filter the 3,434 verified palettes (including homologous paired gradient stops).
+### 16 Deterministic MCP Tools (`danqing_mcp`)
+- **Figure & Style Engine**: `danqing_open_studio`, `danqing_inspect_figure`, `danqing_match_manuscript_palettes`, `danqing_recolor_figure` (`APCA >= 45`, `4 × 4 pt` micro-apertures, `/DqPT*` & `/DqDS*`, gated Rank-2 `O7` fluorescence LUT), `danqing_list_styles`, `danqing_list_palettes`, `danqing_app_preview`, `danqing_app_export`
+- **Layout & Table Forensics**: `danqing_compile_layout`, `danqing_audit_layout`, `danqing_compile_table`, `danqing_audit_table` (`GRIM`, Theorem 4b $k$-item subscale `Analytic-GRIMMER`, `Bhatia–Davis`, `statcheck`)
+- **Cross-Modal & Manuscript Gatekeeper (`M1–M5`)**: `danqing_audit_cross_modal` (`CM1–CM3`), `danqing_audit_manuscript` (`M1` cross-figure homology, `M2` typography shrinkage, `M3` per-figure `G0–G6`/5-axis, `M4` table/prose forensics, `M5` `CM1–CM3` + HTML referee report + portable Passport `.cert.json`), `danqing_compile_manuscript` (whole-paper semantic harmonization), `danqing_verify_certificate`
+
+### Native Matplotlib / R Hooks & GitHub Submission CI
+
+```python
+import danqing.mpl
+
+danqing.mpl.use(palette_id="okabe_ito", apca_floor=45.0)
+# Optional R ggplot2 compile-time hook:
+danqing.mpl.export_r_ggplot_hook("danqing_theme_hook.R")
+```
+
+```yaml
+- uses: owehann/danqing@v1
+  with:
+    manuscript-dir: paper/manuscript/latex
+    fail-on-anomaly: "true"
+```
 
 ---
 
 ## 📝 Citation & Attribution
 
-Created and maintained by **Xinyin Han** ([@owehann](https://github.com/owehann)). If Danqing saves you time preparing figures or manuscripts, please cite the software (GitHub's **Cite this repository** button reads [`CITATION.cff`](./CITATION.cff) automatically):
+Created and maintained by **Xinyin Han** ([@owehann](https://github.com/owehann)). If Danqing saves you time preparing figures or auditing manuscripts, please cite the software (GitHub's **Cite this repository** button reads [`CITATION.cff`](./CITATION.cff) automatically):
 
 ```bibtex
 @software{han2026danqing,
   author       = {Han, Xinyin},
-  title        = {{Danqing: Lossless Scientific Figure \& Manuscript Recoloring Studio}},
+  title        = {{Danqing: Lossless Scientific Figure, Table \& Manuscript Gatekeeper Studio}},
   year         = {2026},
-  version      = {0.3.0},
+  version      = {1.0.0},
   url          = {https://github.com/owehann/danqing},
   license      = {Apache-2.0}
 }

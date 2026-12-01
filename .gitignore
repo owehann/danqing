@@ -40,3 +40,12 @@ tmp/
 scratch/
 palette_expansion_pack/
 promo_videos/
+
+# Research paper raw downloaded PDFs & heavy rendered intermediates (keep governance, scripts, ethics & summary CSV/JSON)
+paper/archive_v1/
+paper/corpus/raw/
+paper/corpus/groundzero_figures/
+paper/corpus/wild_crossmodal_bundles/
+paper/results/rendered/
+paper/results/recolored_samples/
+paper/results/human_study_stimuli/

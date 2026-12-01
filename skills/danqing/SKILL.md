@@ -19,52 +19,34 @@ Use this skill whenever a researcher wants to stop wasting time tweaking hex cod
 2. **Recolor finished PDF or SVG figures losslessly**: Replace colors across multi-panel vector figures without re-running upstream R/Python code while keeping raw experimental images (Western blots, H&E, immunofluorescence) bit-identical.
 3. **Unify multi-figure manuscripts**: Enforce `same_name` color consistency across Panels A–F or across Figure 1–Figure 6, and export ready-to-paste `ggplot2` (`.R`) and `matplotlib` (`.py`) code snippets.
 
-## 1. MCP Tools (`danqing_mcp`)
+## 1. MCP Tools (`danqing_mcp`, 16 Tools)
 
 When the `danqing_mcp` MCP server is enabled (`danqing-mcp` or `python -m danqing.mcp_server`), prefer calling its deterministic tools directly:
-- `danqing_inspect_figure`: Inspect discrete groups, panels, continuous scales, protected raw images, and deuteranopia diagnostics on any `.pdf` or `.svg`.
-- `danqing_match_manuscript_palettes`: Get the top 3 comfortable palette matches for a figure + journal/topic brief (`preset`: `"cns_clean"`, `"clinical"`, `"omics"`, `"museum"`).
-- `danqing_recolor_figure`: Write a byte-verified recolored `.pdf`/`.svg` alongside `.palette.R`, `.palette.py`, and `.changes.csv` (supports optional post-palette `aesthetic_style` sculpting).
-- `danqing_list_palettes`: Search the 3,434 verified palettes by collection, group count, or color-blind safety.
-- `danqing_list_styles`: List the 8 palette-independent OKLCH aesthetic style sculpting profiles (`aegean_blue_white`, `qingbai_porcelain`, `warm_terracotta`, `bauhaus_airy`, `ink_vermilion`, `vermeer_jewel`, `twilight_indigo`, `kyoto_moss`).
+- **Figure & Style Engine**: `danqing_open_studio`, `danqing_inspect_figure`, `danqing_match_manuscript_palettes`, `danqing_recolor_figure` (`APCA >= 45`, `/DqPT*`/`/DqDS*`/`4 × 4 pt` scatter micro-apertures, gated Rank-2 `O7` fluorescence LUT, `aesthetic_style`), `danqing_list_palettes`, `danqing_list_styles`, `danqing_app_preview`, `danqing_app_export`.
+- **Layout & Table Forensics**: `danqing_compile_layout`, `danqing_audit_layout`, `danqing_compile_table`, `danqing_audit_table` (`GRIM`, Theorem 4b $k$-item subscale `Analytic-GRIMMER`, `Bhatia–Davis`, `statcheck`).
+- **Cross-Modal & Manuscript Gatekeeper**: `danqing_audit_cross_modal`, `danqing_audit_manuscript` (`M1` cross-figure homology, `M2` typography shrinkage, `M3` per-figure `G0–G6`/5-axis, `M4` table/prose forensics, `M5` `CM1–CM3`; HTML referee report + portable Passport `.cert.json`), `danqing_compile_manuscript` (harmonize palettes across a manuscript), `danqing_verify_certificate`.
 
-## 2. Interactive Web Studio
+## 2. Interactive Web Studio v4.0 & CLI (`8` Subcommands)
 
 - **24/7 Cloud Studio**: `https://danqing.onrender.com`
-- **Local Studio**:
-  ```bash
-  ./scripts/start_studio.sh
-  ```
-  Then open `http://127.0.0.1:8765` (use **Manuscript Match / 论文配色定调** in the right sidebar to pick a comfortable tone in one click).
+- **Local Studio**: `./scripts/start_studio.sh` (includes **Manuscript Gatekeeper** modal and **O6 Psychophysics** double-blind test bench)
+- **CLI Subcommands**: `danqing {inspect, recolor, compile-layout, audit-table, audit-cross-modal, audit-manuscript, compile-manuscript, verify-cert}`
+- **GitHub Submission Gate Action**: Reference `uses: owehann/danqing@v1` (`action.yml`) in repository CI.
 
-## 3. Programmatic Python API
+## 3. Programmatic Python & Native Plotting Hooks (`v1.0.0`)
 
 ```python
 from pathlib import Path
+import danqing.mpl
+from danqing.manuscript_gatekeeper import audit_manuscript_bundle
 from danqing.manuscript_matcher import match_manuscript_palettes
 from danqing.pdf_engine import parse_pdf_scene, export_recolored_pdf
 from danqing.solver import solve_scene_colors
 
-scene = parse_pdf_scene(Path("figure.pdf").read_bytes(), "figure.pdf", "fig1", page_index=0)
+# Native Matplotlib / ggplot2 hook (prior to plotting)
+danqing.mpl.use(palette_id="okabe_ito", apca_floor=45.0)
+danqing.mpl.export_r_ggplot_hook("danqing_theme_hook.R")
 
-# 1. Recommend 3 comfortable palettes for the manuscript
-recs = match_manuscript_palettes(
-    required_k=len(scene.entities),
-    has_continuous=bool(scene.continuous_scales),
-    preset="cns_clean",
-    brief="Nature Medicine tumor immunology",
-)
-best_palette_id = recs["recommendations"][0]["palette_id"]
-
-# 2. Recolor losslessly with geometry & raw-image verification
-solved = solve_scene_colors(
-    scene.entities,
-    scene.continuous_scales,
-    scene.evidence_regions,
-    style_id=best_palette_id,
-    collision_scope="panel_scoped",
-)
-out_pdf, audit = export_recolored_pdf(scene, solved.group_hex, solved.scale_stops, verify=True)
-assert audit["g6_geometry_identical"] and audit["g0_evidence_bit_identical"]
-Path("figure_danqing.pdf").write_bytes(out_pdf)
+# Or whole-manuscript submission Gatekeeper (Passes M1-M5)
+report = audit_manuscript_bundle(Path("paper/manuscript/latex"), Path("paper/manuscript/latex/self_audit"))
 ```

@@ -334,7 +334,7 @@ interface LayoutStudioState {
   focusedPanelId: string;
   focusedRoiOwnerId: string | null;
   focusedTextKey: string | null;
-  inspectorTab: "page" | "panel";
+  inspectorTab: "page" | "panel" | "audit";
   liveAnnouncement: string;
 
   journalId: string;
@@ -382,7 +382,7 @@ interface LayoutStudioState {
   setFocusedPanelId: (panelId: string, switchToPanelTab?: boolean) => void;
   setFocusedRoiOwnerId: (ownerId: string | null, switchToPanelTab?: boolean) => void;
   setFocusedText: (panelId: string, itemKey: string | null, switchToPanelTab?: boolean) => void;
-  setInspectorTab: (tab: "page" | "panel") => void;
+  setInspectorTab: (tab: "page" | "panel" | "audit") => void;
   setLiveAnnouncement: (msg: string) => void;
 
   applyJournalPreset: (journalId: string) => void;
@@ -780,7 +780,7 @@ export const useLayoutStudioStore = create<LayoutStudioState>((set, get) => ({
     });
   },
 
-  setInspectorTab: (tab: "page" | "panel") => {
+  setInspectorTab: (tab: "page" | "panel" | "audit") => {
     set({ inspectorTab: tab });
   },
 

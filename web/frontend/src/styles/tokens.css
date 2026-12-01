@@ -1,0 +1,350 @@
+/* ==========================================================================
+   Danqing Studio (丹青) — Direction A Design System Tokens & Base
+   Gallery Platinum-White × Full-Bleed Infinite Canvas × Floating Glass Islands
+   ========================================================================== */
+
+@import "@fontsource/ibm-plex-sans/400.css";
+@import "@fontsource/ibm-plex-sans/500.css";
+@import "@fontsource/ibm-plex-sans/600.css";
+@import "@fontsource/source-serif-4/400.css";
+@import "@fontsource/source-serif-4/600.css";
+@import "@fontsource/jetbrains-mono/400.css";
+@import "@fontsource/jetbrains-mono/500.css";
+
+:root {
+  color-scheme: light;
+
+  /* Monochrome Gallery Surfaces */
+  --bg-app: #F2F3F5;
+  --bg-landing: #FAFAFB;
+  --bg-panel: #FFFFFF;
+  --bg-glass: rgba(255, 255, 255, 0.92);
+  --bg-subtle: #F4F4F6;
+  --bg-well: #F4F4F6;
+  --bg-hover: #ECEEF1;
+  --bg-selected: #E6E8EC;
+
+  /* Legacy alias tokens (prevents unstyled fallbacks) */
+  --surface-1: #ECEEF1;
+  --surface-2: #F4F4F6;
+  --line-1: rgba(17, 17, 19, 0.08);
+
+  /* Crisp Ink Scale (WCAG AA >= 4.6:1 on #FFFFFF) */
+  --text-1: #111113;
+  --text-2: #52525B;
+  --text-3: #71717A;
+
+  /* Hairline Borders */
+  --border: rgba(17, 17, 19, 0.08);
+  --border-strong: rgba(17, 17, 19, 0.16);
+
+  /* Monochrome Primary Action & Single Vermilion Seal */
+  --accent: #111113;
+  --accent-hover: #27272A;
+  --accent-fg: #FFFFFF;
+  --seal: #C0392B;
+  --seal-tint: #FDF2F1;
+  --focus-ring: #111113;
+
+  /* Semantic Status (subtle, paired with icons) */
+  --status-pass: #15803D;
+  --status-pass-bg: #F0FDF4;
+  --status-warn: #A16207;
+  --status-warn-bg: #FEFCE8;
+  --danger: #B91C1C;
+  --danger-bg: #FEF2F2;
+
+  /* Accessible Scrollbar Tokens (thumb contrast >= 4.5:1 on white) */
+  --scrollbar-thumb: #71717A;
+  --scrollbar-track: transparent;
+
+  /* Deterministic Radius Scale */
+  --radius-xs: 6px;
+  --radius-sm: 8px;
+  --radius-md: 14px;
+  --radius-lg: 18px;
+  --radius-pill: 999px;
+
+  /* Elevation Shadows */
+  --shadow-island: 0 4px 20px rgba(17, 17, 19, 0.06), 0 1px 3px rgba(17, 17, 19, 0.04);
+  --shadow-paper: 0 1px 3px rgba(17, 17, 19, 0.05), 0 14px 38px rgba(17, 17, 19, 0.08);
+  --shadow-float: 0 12px 36px rgba(17, 17, 19, 0.12), 0 2px 8px rgba(17, 17, 19, 0.06);
+
+  /* Three-Layer Bilingual Typography */
+  --font-display: "Source Serif 4", "Songti SC", "Noto Serif SC", "STSong", Georgia, serif;
+  --font-sans: "IBM Plex Sans", -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Hiragino Sans GB", "Microsoft YaHei", system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "SF Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100%;
+  height: 100%;
+  background: var(--bg-app);
+  color: var(--text-1);
+  font-family: var(--font-sans);
+  font-size: 13px;
+  line-height: 1.48;
+  accent-color: var(--accent);
+  caret-color: var(--accent);
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+}
+
+::selection {
+  background: rgba(17, 17, 19, 0.14);
+  color: var(--text-1);
+}
+
+/* Accessible scrollbar styling (preserves scrollbar-width: auto target size) */
+.dq-elements-panel,
+.dq-right-sidebar,
+.dq-table-structure-panel,
+.dq-landing,
+.dq-dialog__body {
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+  scrollbar-width: auto;
+}
+
+@supports not (scrollbar-color: auto) {
+  .dq-elements-panel::-webkit-scrollbar,
+  .dq-right-sidebar::-webkit-scrollbar,
+  .dq-table-structure-panel::-webkit-scrollbar,
+  .dq-landing::-webkit-scrollbar,
+  .dq-dialog__body::-webkit-scrollbar {
+    width: 10px;
+    height: 10px;
+  }
+
+  .dq-elements-panel::-webkit-scrollbar-thumb,
+  .dq-right-sidebar::-webkit-scrollbar-thumb,
+  .dq-table-structure-panel::-webkit-scrollbar-thumb,
+  .dq-landing::-webkit-scrollbar-thumb,
+  .dq-dialog__body::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+    border-radius: var(--radius-pill);
+    border: 2px solid transparent;
+    background-clip: content-box;
+  }
+
+  .dq-elements-panel::-webkit-scrollbar-track,
+  .dq-right-sidebar::-webkit-scrollbar-track,
+  .dq-table-structure-panel::-webkit-scrollbar-track,
+  .dq-landing::-webkit-scrollbar-track,
+  .dq-dialog__body::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
+
+button,
+input,
+select,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+button {
+  cursor: pointer;
+}
+
+:where(a:any-link, button, input, select, summary, [tabindex]):focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+/* Visually hidden utility */
+.visually-hidden:where(:not(:focus-within, :active)) {
+  position: absolute !important;
+  clip-path: inset(50%) !important;
+  overflow: hidden !important;
+  width: 1px !important;
+  height: 1px !important;
+  margin: -1px !important;
+  padding: 0 !important;
+  border: 0 !important;
+  white-space: nowrap !important;
+}
+
+.skip-link:focus {
+  position: fixed;
+  top: 8px;
+  left: 8px;
+  z-index: 9999;
+  padding: 6px 14px;
+  background: var(--accent);
+  color: var(--accent-fg);
+  border-radius: var(--radius-pill);
+  text-decoration: none;
+  font-weight: 500;
+}
+
+/* Fallback for older browsers without accent-color */
+@supports not (accent-color: #111113) {
+  input[type="checkbox"],
+  input[type="radio"] {
+    border: 1px solid var(--border-strong);
+  }
+  progress {
+    appearance: none;
+    border: none;
+    background: var(--border);
+    height: 6px;
+    border-radius: var(--radius-xs);
+  }
+  progress::-webkit-progress-bar {
+    background: var(--border);
+    border-radius: var(--radius-xs);
+  }
+  progress::-webkit-progress-value {
+    background: var(--accent);
+    border-radius: var(--radius-xs);
+  }
+}
+
+/* Native modal dialog scroll containment & styling */
+dialog:modal {
+  overscroll-behavior: contain;
+}
+
+dialog::backdrop {
+  overflow: hidden;
+  overscroll-behavior: contain;
+  background: rgba(17, 17, 19, 0.36);
+  backdrop-filter: blur(4px);
+}
+
+.dq-dialog {
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-panel);
+  color: var(--text-1);
+  box-shadow: var(--shadow-float);
+  max-width: min(560px, calc(100vw - 32px));
+  width: 100%;
+  max-height: calc(100vh - 48px);
+}
+
+.dq-dialog--wide {
+  max-width: min(740px, calc(100vw - 32px));
+}
+
+.dq-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+
+.dq-dialog__header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 16px 20px 12px;
+  border-bottom: 1px solid var(--border);
+}
+
+.dq-dialog__title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 600;
+  color: var(--text-1);
+}
+
+.dq-dialog__body {
+  padding: 16px 20px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+.dq-dialog__footer {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 12px 20px 16px;
+  border-top: 1px solid var(--border);
+}
+
+/* Native Popover positioning with progressive enhancement */
+.dq-popover {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--bg-panel);
+  color: var(--text-1);
+  box-shadow: var(--shadow-float);
+  padding: 6px;
+  min-width: 192px;
+  max-width: 304px;
+}
+
+.dq-popover--card {
+  padding: 12px;
+  min-width: 248px;
+  max-width: 296px;
+}
+
+[popover]:is(:popover-open, .\:popover-open) {
+  display: flex;
+  flex-direction: column;
+}
+
+@supports (position-area: block-end) {
+  [popover].dq-popover {
+    inset: auto;
+    margin: 6px 0 0 0;
+    position-area: block-end span-inline-end;
+    position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
+  }
+}
+
+@supports not (position-area: block-end) {
+  [popover].dq-popover {
+    position: fixed;
+    inset: auto;
+    margin: 0;
+  }
+}
+
+/* Mobile portrait guard (< 600px) */
+.dq-desktop-guard {
+  display: none;
+}
+
+@media (max-width: 599px) {
+  .dq-app-shell {
+    display: none !important;
+  }
+  .dq-desktop-guard {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    min-height: 100vh;
+    padding: 32px;
+    text-align: center;
+    background: var(--bg-landing);
+  }
+  .dq-desktop-guard h1 {
+    font-family: var(--font-display);
+    font-size: 22px;
+    font-weight: 600;
+    margin: 0 0 8px;
+  }
+  .dq-desktop-guard p {
+    margin: 0;
+    color: var(--text-2);
+    max-width: 400px;
+  }
+}

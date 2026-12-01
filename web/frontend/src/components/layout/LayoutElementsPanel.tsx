@@ -1,7 +1,8 @@
 import React, { useId, useMemo, useRef } from "react";
-import { ArrowDown, ArrowUp, Lock, Plus } from "lucide-react";
+import { ArrowDown, ArrowUp, Lock, PanelLeftClose, Plus } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { type LayoutPanelItem, useLayoutStudioStore } from "../../layout/layoutStore";
+import { useStudioStore } from "../../store";
 
 export function LayoutElementsPanel(): React.ReactElement {
   const { t } = useTranslation();
@@ -16,6 +17,7 @@ export function LayoutElementsPanel(): React.ReactElement {
   const selectQuickCount = useLayoutStudioStore((s) => s.selectQuickCount);
   const setFocusedPanelId = useLayoutStudioStore((s) => s.setFocusedPanelId);
   const uploadLayoutFiles = useLayoutStudioStore((s) => s.uploadLayoutFiles);
+  const setLeftIslandOpen = useStudioStore((s) => s.setLeftIslandOpen);
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const fileInputId = useId();
@@ -57,7 +59,7 @@ export function LayoutElementsPanel(): React.ReactElement {
             total: panels.length,
           })}
         </h2>
-        <div>
+        <div className="dq-island-head-actions">
           <label htmlFor={fileInputId} className="visually-hidden">
             {t("layoutStudio.left.uploadMore")}
           </label>
@@ -83,6 +85,15 @@ export function LayoutElementsPanel(): React.ReactElement {
             onClick={() => fileInputRef.current?.click()}
           >
             <Plus size={14} strokeWidth={1.6} aria-hidden="true" />
+          </button>
+          <button
+            type="button"
+            className="dq-btn dq-btn--ghost dq-btn--icon"
+            aria-label={t("workspace.island.collapseLeft")}
+            title={t("workspace.island.collapseLeft")}
+            onClick={() => setLeftIslandOpen(false)}
+          >
+            <PanelLeftClose size={14} strokeWidth={1.6} aria-hidden="true" />
           </button>
         </div>
       </div>

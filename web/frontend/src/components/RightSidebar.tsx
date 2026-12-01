@@ -3,17 +3,21 @@ import {
   ArrowLeft,
   ChevronDown,
   ExternalLink,
+  Eye,
   Info,
   Layers,
   Lock,
+  PanelRightClose,
   RotateCcw,
   Search,
+  ShieldCheck,
   SlidersHorizontal,
   Sparkles,
   X,
 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useStudioStore } from "../store";
+import { AestheticDnaCard } from "./AestheticDnaCard";
 import type {
   CvdMode,
   ElementRole,
@@ -536,11 +540,15 @@ export function RightSidebar(): React.ReactElement | null {
   const setRule = useStudioStore((s) => s.setRule);
   const setVibrancy = useStudioStore((s) => s.setVibrancy);
   const setAestheticStyle = useStudioStore((s) => s.setAestheticStyle);
+  const setManifoldMode = useStudioStore((s) => s.setManifoldMode);
+  const setFluorescenceLut = useStudioStore((s) => s.setFluorescenceLut);
   const setCvdMode = useStudioStore((s) => s.setCvdMode);
-  const setPalettesDrawerOpen = useStudioStore((s) => s.setPalettesDrawerOpen);
+  const setRightIslandOpen = useStudioStore((s) => s.setRightIslandOpen);
+  const figureInspectorTab = useStudioStore((s) => s.figureInspectorTab);
+  const setFigureInspectorTab = useStudioStore((s) => s.setFigureInspectorTab);
+  const openDialog = useStudioStore((s) => s.openDialog);
   const selectEntity = useStudioStore((s) => s.selectEntity);
 
-  const [inspectorMode, setInspectorMode] = useState<"global" | "element">("global");
   const [activeTab, setActiveTab] = useState<TabCategory>("all");
   const [query, setQuery] = useState("");
   const [filterCbSafe, setFilterCbSafe] = useState(false);
@@ -795,13 +803,7 @@ export function RightSidebar(): React.ReactElement | null {
   ]);
 
   const selectedSingleEntityId = selectedIds.length === 1 ? selectedIds[0] : null;
-  useEffect(() => {
-    if (selectedSingleEntityId) {
-      setInspectorMode("element");
-    } else {
-      setInspectorMode("global");
-    }
-  }, [selectedSingleEntityId]);
+  const inspectorTabId = useId();
 
   const panelPals = figure?.panel_palettes || {};
 
@@ -868,64 +870,279 @@ export function RightSidebar(): React.ReactElement | null {
   const cvdModes: CvdMode[] = ["normal", "deutan", "protan", "tritan", "grayscale"];
   const hasMultiplePanels = figure.panels.length > 1;
 
-  const showingElementInspector = inspectorMode === "element" && Boolean(singleSelectedElement);
-
   return (
     <aside
       className={`dq-right-sidebar${palettesDrawerOpen ? " dq-right-sidebar--open" : ""}`}
       aria-label={t("a11y.palettesRegion")}
     >
-      {/* Apple Keynote Dual-Mode Segmented Header */}
-      <div className="dq-keynote-bar">
-        <div className="dq-keynote-seg" role="tablist" aria-label={t("a11y.palettesRegion")}>
+      {/* Unified Direction A 3-Tab Segmented Header: Presets / Refine / Audit */}
+      <div className="dq-inspector-shell-head">
+        <div
+          className="dq-inspector-tabs"
+          role="tablist"
+          aria-label={t("workspace.tabs.ariaLabel")}
+        >
           <button
             type="button"
             role="tab"
-            className="dq-keynote-seg__btn"
-            aria-selected={!showingElementInspector}
-            onClick={() => setInspectorMode("global")}
+            id={`${inspectorTabId}-presets`}
+            className="dq-inspector-tabs__tab"
+            aria-selected={figureInspectorTab === "presets"}
+            onClick={() => setFigureInspectorTab("presets")}
           >
-            {t("palettes.tabGlobal")}
+            <span>{t("workspace.tabs.presets")}</span>
           </button>
           <button
             type="button"
             role="tab"
-            className="dq-keynote-seg__btn"
-            aria-selected={showingElementInspector}
-            disabled={figure.elements.length === 0}
+            id={`${inspectorTabId}-refine`}
+            className="dq-inspector-tabs__tab"
+            aria-selected={figureInspectorTab === "refine"}
+            title={
+              singleSelectedElement
+                ? `${t("palettes.tabElement")} · ${singleSelectedElement.label}`
+                : t("palettes.tabElement")
+            }
             onClick={() => {
               if (!singleSelectedElement && figure.elements.length > 0) {
                 selectEntity(figure.elements[0].entity_id);
               }
-              setInspectorMode("element");
+              setFigureInspectorTab("refine");
             }}
           >
-            <span>
-              {singleSelectedElement
-                ? `${t("palettes.tabElement")} · ${singleSelectedElement.label}`
-                : t("palettes.tabElement")}
-            </span>
+            <span>{t("workspace.tabs.refine")}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            id={`${inspectorTabId}-audit`}
+            className="dq-inspector-tabs__tab"
+            aria-selected={figureInspectorTab === "audit"}
+            onClick={() => setFigureInspectorTab("audit")}
+          >
+            <span className="dq-inspector-tabs__dot" aria-hidden="true" />
+            <span>{t("workspace.tabs.audit")}</span>
           </button>
         </div>
         <button
           type="button"
-          className="dq-btn dq-btn--ghost dq-btn--icon dq-drawer-trigger"
-          aria-label={t("a11y.closeDrawer")}
-          onClick={() => setPalettesDrawerOpen(false)}
+          className="dq-btn dq-btn--ghost dq-btn--icon"
+          aria-label={t("workspace.island.collapseRight")}
+          title={t("workspace.island.collapseRight")}
+          onClick={() => setRightIslandOpen(false)}
         >
-          <X size={15} strokeWidth={1.5} aria-hidden="true" />
+          <PanelRightClose size={14} strokeWidth={1.6} aria-hidden="true" />
         </button>
       </div>
 
-      {showingElementInspector && singleSelectedElement ? (
-        <div className="dq-inspector-scroll">
-          <InspectorCard
-            el={singleSelectedElement}
-            onBackToPalettes={() => setInspectorMode("global")}
-          />
+      {figureInspectorTab === "refine" ? (
+        <div
+          className="dq-inspector-scroll"
+          role="tabpanel"
+          aria-labelledby={`${inspectorTabId}-refine`}
+        >
+          {singleSelectedElement ? (
+            <InspectorCard
+              el={singleSelectedElement}
+              onBackToPalettes={() => setFigureInspectorTab("presets")}
+            />
+          ) : (
+            <div className="dq-inspector-empty-state">
+              <p style={{ margin: 0 }}>{t("workspace.refineEmpty.figure")}</p>
+              <button
+                type="button"
+                className="dq-btn"
+                onClick={() => setFigureInspectorTab("presets")}
+              >
+                {t("workspace.refineEmpty.goPresets")}
+              </button>
+            </div>
+          )}
+        </div>
+      ) : figureInspectorTab === "audit" ? (
+        <div
+          className="dq-inspector-scroll"
+          role="tabpanel"
+          aria-labelledby={`${inspectorTabId}-audit`}
+        >
+          <div className="dq-rules__body" style={{ padding: "12px" }}>
+            <div className="dq-rule-block">
+              <div className="dq-rule-label">{t("rules.crossPanelLabel")}</div>
+              <label className="dq-radio-option">
+                <input
+                  type="radio"
+                  name="dq-cross-panel-rule"
+                  checked={figure.rule === "same_name"}
+                  onChange={() => void setRule("same_name")}
+                />
+                <div>
+                  <div>{t("rules.sameName")}</div>
+                  <div className="dq-radio-help">{t("rules.sameNameHelp")}</div>
+                </div>
+              </label>
+              <label className="dq-radio-option">
+                <input
+                  type="radio"
+                  name="dq-cross-panel-rule"
+                  checked={figure.rule === "unique"}
+                  onChange={() => void setRule("unique")}
+                />
+                <div>
+                  <div>{t("rules.unique")}</div>
+                  <div className="dq-radio-help">{t("rules.uniqueHelp")}</div>
+                </div>
+              </label>
+              {!figure.is_original_mode && figure.diagnostics.generated_count > 0 ? (
+                <div className="dq-generated-note">
+                  {t("rules.generatedNotice", {
+                    paletteCount: figure.diagnostics.palette_color_count,
+                    requiredCount: figure.diagnostics.required_color_count,
+                    generatedCount: figure.diagnostics.generated_count,
+                  })}
+                </div>
+              ) : null}
+            </div>
+
+            <div className="dq-rule-block">
+              <label htmlFor={cvdSelectId} className="dq-rule-label">
+                <span>{t("rules.cvdLabel")}</span>
+                <span style={{ fontWeight: 400, color: "var(--text-3)", fontSize: 11.5 }}>
+                  {t("rules.cvdPreviewOnly")}
+                </span>
+              </label>
+              <select
+                id={cvdSelectId}
+                className="dq-select"
+                value={cvdMode}
+                onChange={(e) => setCvdMode(e.target.value as CvdMode)}
+              >
+                {cvdModes.map((m) => (
+                  <option key={m} value={m}>
+                    {t(`rules.cvdModes.${m}`)}
+                  </option>
+                ))}
+              </select>
+            </div>
+
+            <div className="dq-rule-block">
+              <div className="dq-rule-label">{t("rules.vibrancyLabel")}</div>
+              <div className="dq-segmented" role="group" aria-label={t("rules.vibrancyLabel")}>
+                {vibrancyModes.map((vm) => (
+                  <button
+                    key={vm}
+                    type="button"
+                    className="dq-btn"
+                    aria-pressed={figure.vibrancy === vm}
+                    onClick={() => void setVibrancy(vm)}
+                  >
+                    {t(`rules.vibrancyModes.${vm}`)}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="dq-rule-block">
+              <div className="dq-rule-label">{t("rules.manifold5AxisLabel")}</div>
+              <label className="dq-radio-option">
+                <input
+                  type="checkbox"
+                  checked={Boolean(figure.manifold_5axis_mode)}
+                  onChange={(e) => void setManifoldMode(e.target.checked)}
+                />
+                <div>
+                  <div>{t("rules.manifold5AxisToggle")}</div>
+                  <div className="dq-radio-help">{t("rules.manifold5AxisHint")}</div>
+                </div>
+              </label>
+              <label className="dq-radio-option" style={{ marginTop: 6 }}>
+                <input
+                  type="checkbox"
+                  checked={Boolean(figure.allow_fluorescence_lut)}
+                  onChange={(e) => void setFluorescenceLut(e.target.checked)}
+                />
+                <div>
+                  <div>{t("rules.fluorLutToggle")}</div>
+                  <div className="dq-radio-help">{t("rules.fluorLutHint")}</div>
+                </div>
+              </label>
+              {figure.diagnostics.g3_apca_min_lc !== undefined ? (
+                <div
+                  style={{
+                    display: "flex",
+                    flexWrap: "wrap",
+                    gap: 6,
+                    marginTop: 6,
+                    fontSize: 11.5,
+                    color: "var(--text-2)",
+                  }}
+                >
+                  <span className="dq-style-pill">
+                    {t("rules.pillContrast", {
+                      val: Math.round(figure.diagnostics.g3_apca_min_lc),
+                    })}
+                  </span>
+                  <span className="dq-style-pill">
+                    {t("rules.pillGray", {
+                      val: (figure.diagnostics.min_de2000_grayscale ?? 0).toFixed(1),
+                    })}
+                  </span>
+                  <span className="dq-style-pill">
+                    {t("rules.pillCmyk", {
+                      val: (figure.diagnostics.min_de2000_cmyk_print ?? 0).toFixed(1),
+                    })}
+                  </span>
+                  {figure.diagnostics.min_de2000_retinal_csf !== undefined ? (
+                    <span className="dq-style-pill">
+                      {t("rules.pillCsf", {
+                        val: figure.diagnostics.min_de2000_retinal_csf.toFixed(1),
+                      })}
+                    </span>
+                  ) : null}
+                  {(figure.diagnostics.dual_channel_dashed_groups ?? 0) > 0 ? (
+                    <span className="dq-style-pill">
+                      {t("rules.manifoldDashBadge", {
+                        count: figure.diagnostics.dual_channel_dashed_groups,
+                      })}
+                    </span>
+                  ) : null}
+                  {(figure.diagnostics.dual_channel_patterned_groups ?? 0) > 0 ? (
+                    <span className="dq-style-pill">
+                      {t("rules.manifoldPatternBadge", {
+                        count: figure.diagnostics.dual_channel_patterned_groups,
+                      })}
+                    </span>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+          </div>
+
+          <div className="dq-audit-quick-actions">
+            <button
+              type="button"
+              className="dq-audit-action-card"
+              onClick={() => openDialog("manuscript")}
+            >
+              <span>{t("workspace.audit.manuscriptBtn")}</span>
+              <ShieldCheck size={14} strokeWidth={1.6} aria-hidden="true" />
+            </button>
+            <button
+              type="button"
+              className="dq-audit-action-card"
+              onClick={() => openDialog("psychophysics")}
+            >
+              <span>{t("workspace.audit.psychophysicsBtn")}</span>
+              <Eye size={14} strokeWidth={1.6} aria-hidden="true" />
+            </button>
+          </div>
         </div>
       ) : (
-        <>
+        <div
+          className="dq-inspector-tabpanel"
+          role="tabpanel"
+          aria-labelledby={`${inspectorTabId}-presets`}
+          style={{ flex: 1, minHeight: 0 }}
+        >
           <div className="dq-palettes-pane">
             <div className="dq-palettes-top">
               {/* Foolproof One-Click CNS Journal Tone Card (Open by Default) */}
@@ -1307,6 +1524,8 @@ export function RightSidebar(): React.ReactElement | null {
             </div>
           </div>
 
+          <AestheticDnaCard />
+
           {styles.length > 0 ? (
             <details className="dq-rules dq-styles-section">
               <summary>
@@ -1379,102 +1598,7 @@ export function RightSidebar(): React.ReactElement | null {
               </div>
             </details>
           ) : null}
-
-          <details className="dq-rules">
-            <summary>
-              <span className="dq-styles-summary-main">
-                <ChevronDown
-                  className="dq-styles-chevron"
-                  size={14}
-                  strokeWidth={1.6}
-                  aria-hidden="true"
-                />
-                <span>{t("rules.heading")}</span>
-              </span>
-              <span className="dq-style-pill">
-                {figure.rule === "same_name"
-                  ? t("rules.summarySameName")
-                  : t("rules.summaryUnique")}
-              </span>
-            </summary>
-            <div className="dq-rules__body">
-              <div className="dq-rule-block">
-                <div className="dq-rule-label">{t("rules.crossPanelLabel")}</div>
-                <label className="dq-radio-option">
-                  <input
-                    type="radio"
-                    name="dq-cross-panel-rule"
-                    checked={figure.rule === "same_name"}
-                    onChange={() => void setRule("same_name")}
-                  />
-                  <div>
-                    <div>{t("rules.sameName")}</div>
-                    <div className="dq-radio-help">{t("rules.sameNameHelp")}</div>
-                  </div>
-                </label>
-                <label className="dq-radio-option">
-                  <input
-                    type="radio"
-                    name="dq-cross-panel-rule"
-                    checked={figure.rule === "unique"}
-                    onChange={() => void setRule("unique")}
-                  />
-                  <div>
-                    <div>{t("rules.unique")}</div>
-                    <div className="dq-radio-help">{t("rules.uniqueHelp")}</div>
-                  </div>
-                </label>
-                {!figure.is_original_mode && figure.diagnostics.generated_count > 0 ? (
-                  <div className="dq-generated-note">
-                    {t("rules.generatedNotice", {
-                      paletteCount: figure.diagnostics.palette_color_count,
-                      requiredCount: figure.diagnostics.required_color_count,
-                      generatedCount: figure.diagnostics.generated_count,
-                    })}
-                  </div>
-                ) : null}
-              </div>
-
-              <div className="dq-rule-block">
-                <label htmlFor={cvdSelectId} className="dq-rule-label">
-                  <span>{t("rules.cvdLabel")}</span>
-                  <span style={{ fontWeight: 400, color: "var(--text-3)", fontSize: 11 }}>
-                    {t("rules.cvdPreviewOnly")}
-                  </span>
-                </label>
-                <select
-                  id={cvdSelectId}
-                  className="dq-select"
-                  value={cvdMode}
-                  onChange={(e) => setCvdMode(e.target.value as CvdMode)}
-                >
-                  {cvdModes.map((m) => (
-                    <option key={m} value={m}>
-                      {t(`rules.cvdModes.${m}`)}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="dq-rule-block">
-                <div className="dq-rule-label">{t("rules.vibrancyLabel")}</div>
-                <div className="dq-segmented" role="group" aria-label={t("rules.vibrancyLabel")}>
-                  {vibrancyModes.map((vm) => (
-                    <button
-                      key={vm}
-                      type="button"
-                      className="dq-btn"
-                      aria-pressed={figure.vibrancy === vm}
-                      onClick={() => void setVibrancy(vm)}
-                    >
-                      {t(`rules.vibrancyModes.${vm}`)}
-                    </button>
-                  ))}
-                </div>
-              </div>
-            </div>
-          </details>
-        </>
+        </div>
       )}
     </aside>
   );

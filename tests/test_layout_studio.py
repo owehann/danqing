@@ -257,7 +257,8 @@ def test_layout_fastapi_v2_routes() -> None:
     data = r_init.json()
     assert len(data["panels"]) == 12
     assert len(data["journals"]) >= 25
-    assert len(data["journal_families"]) == 9
+    assert len(data["journal_families"]) == 13
+    assert {"ieee", "acs", "aps", "agu"}.issubset({f["family_id"] for f in data["journal_families"]})
 
     # Upload a real vector PDF via multipart /api/v2/layout/upload
     pdf_bytes = (CORPUS_DIR / "c07_mpl_boxplot_arms.pdf").read_bytes()

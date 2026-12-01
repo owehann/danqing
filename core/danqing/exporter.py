@@ -144,7 +144,11 @@ def build_verification_certificate(
             "min_de2000_normal": gates_summary.get("min_de2000_normal"),
             "min_de2000_deuteranopia": gates_summary.get("min_de2000_deutan"),
             "min_de2000_protanopia": gates_summary.get("min_de2000_protan"),
-            "generated_colors": gates_summary.get("generated_count", 0),
+            "generated_colors": (
+                int(gates_summary["generated_count"])
+                if "generated_count" in gates_summary
+                else 0
+            ),
         },
         "integrity_gates": {
             "G0_raw_evidence_shield": {
@@ -154,7 +158,9 @@ def build_verification_certificate(
                         "region_id": ev.region_id,
                         "panel_id": ev.panel_id,
                         "subtype": ev.subtype_label,
+                        "physical_class": ev.physical_class or ev.subtype_label,
                         "sha256": ev.sha256_original,
+                        "g0_features": ev.g0_features,
                     }
                     for ev in evidence_regions
                 ],

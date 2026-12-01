@@ -1,0 +1,62 @@
+name: "Danqing Manuscript Gatekeeper"
+description: "Audit or losslessly compile figures, tables, typography, and cross-modal claims across a scientific manuscript."
+author: "Danqing Consortium"
+
+inputs:
+  target:
+    description: "Path to manuscript directory, LaTeX root, or .zip/.tar.gz archive"
+    required: true
+    default: "."
+  mode:
+    description: "Execution mode: audit or compile"
+    required: false
+    default: "audit"
+  palette:
+    description: "Palette ID used when mode=compile"
+    required: false
+    default: "cns_harmony_lineage"
+  output-dir:
+    description: "Directory for referee report, TeX fixes, compiled figures, and Manuscript Passport"
+    required: false
+    default: "danqing_manuscript_audit"
+  fail-on-anomaly:
+    description: "Fail CI step if Passes M1-M5 report any issue"
+    required: false
+    default: "false"
+
+outputs:
+  all-passes-clean:
+    description: "Whether Passes M1-M5 all succeeded cleanly"
+    value: ${{ steps.danqing-run.outputs.all_passes_clean }}
+  report-html:
+    description: "Path to HTML referee report"
+    value: ${{ steps.danqing-run.outputs.report_html }}
+  certificate-path:
+    description: "Path to Manuscript Passport certificate"
+    value: ${{ steps.danqing-run.outputs.certificate_path }}
+
+runs:
+  using: "composite"
+  steps:
+    - name: Run Danqing Manuscript Gatekeeper
+      id: danqing-run
+      shell: bash
+      run: |
+        set -euo pipefail
+        CMD="audit-manuscript"
+        if [ "${{ inputs.mode }}" = "compile" ]; then
+          CMD="compile-manuscript"
+        fi
+        ARGS=("${CMD}" "${{ inputs.target }}" "--palette" "${{ inputs.palette }}" "-o" "${{ inputs.output-dir }}")
+        if [ "${{ inputs.fail-on-anomaly }}" = "true" ]; then
+          ARGS+=("--fail-on-anomaly")
+        fi
+        REPORT_JSON=$(danqing "${ARGS[@]}")
+        echo "${REPORT_JSON}"
+        python3 - <<'PY' "${REPORT_JSON}" >> "${GITHUB_OUTPUT}"
+        import json, sys
+        rep = json.loads(sys.argv[1])
+        print(f"all_passes_clean={str(bool(rep.get('all_passes_clean'))).lower()}")
+        print(f"report_html={rep.get('referee_report_html_path', '')}")
+        print(f"certificate_path={rep.get('passport_certificate_path', '')}")
+        PY

@@ -42,11 +42,13 @@ class EvidenceRegion:
     width_px: int
     height_px: int
     mutability: MutabilityClass
-    subtype_label: str  # e.g. "colorbar_strip", "heatmap_raster_1d", "western_blot", "histology_he_ihc", "fluorescence_if"
+    subtype_label: str  # e.g. "colorbar_strip", "heatmap_raster_1d", "western_blot_or_gel", "natural_or_multistain_image"
     sha256_original: str
     dominant_stain_hex: list[str] = field(default_factory=list)
     can_linear_cvd_lut: bool = False
     reason: str = ""
+    physical_class: str = ""
+    g0_features: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass

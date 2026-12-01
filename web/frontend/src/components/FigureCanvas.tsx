@@ -30,6 +30,7 @@ export function FigureCanvas(): React.ReactElement | null {
   const setElementRoles = useStudioStore((s) => s.setElementRoles);
   const toggleSplitCompare = useStudioStore((s) => s.toggleSplitCompare);
   const dismissOnboarding = useStudioStore((s) => s.dismissOnboarding);
+  const setFigureZoomPct = useStudioStore((s) => s.setFigureZoomPct);
 
   const viewportRef = useRef<HTMLDivElement | null>(null);
   const stageRef = useRef<HTMLDivElement | null>(null);
@@ -80,6 +81,10 @@ export function FigureCanvas(): React.ReactElement | null {
     setDisplayedSrc("");
     setRenderError(false);
   }, [figure?.figure_id]);
+
+  useEffect(() => {
+    setFigureZoomPct(Math.round(zoomFactor * 100));
+  }, [zoomFactor, setFigureZoomPct]);
 
   useEffect(() => {
     return () => {

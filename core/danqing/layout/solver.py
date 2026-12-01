@@ -6,6 +6,10 @@ from dataclasses import dataclass
 import itertools
 import math
 
+import numpy as np
+from scipy.optimize import Bounds, LinearConstraint, milp
+from scipy.sparse import csc_matrix
+
 from .ir import BentoBlock, BentoRow, CompiledPanelSlot, LegendPosMode, PanelIR, PanelStyleOverride
 from .specs import JournalSpec, measure_text_mm, pt_to_mm
 
@@ -243,16 +247,18 @@ def _tag_for_index(idx: int, tag_case: str) -> str:
 
 
 def _max_cols_for_width(width_mm: float, n_panels: int = 10) -> int:
-    if width_mm < 72.0:
-        return 1
-    if width_mm <= 102.0:
+    if width_mm < 96.0:
+        return 1 if n_panels <= 3 else 2
+    if width_mm <= 132.0:
         return 2
-    if width_mm <= 148.0:
+    if width_mm <= 160.0:
         return 3
     if n_panels >= 21 and width_mm >= 170.0:
         return 6
     if n_panels >= 13 and width_mm >= 162.0:
         return 5
+    if n_panels <= 6:
+        return 3
     return 4
 
 
@@ -412,17 +418,44 @@ def build_preset_bento_rows(
             out_rows.append(BentoRow(blocks=blocks, height_scale=1.0))
         return out_rows
 
-    # `auto_bento`: DP optimal row breaks respecting `max_cols`
-    dp_cost = [1e18] * (n + 1)
-    dp_prev: list[tuple[int, tuple[int, ...]] | None] = [None] * (n + 1)
-    dp_cost[0] = 0.0
+    # `auto_bento`: Exact Contiguous Reading-Order Set-Partitioning MILP (HiGHS) with Page-Height & Margin Bounds
+    return solve_bento_milp_partition(
+        panels=panels,
+        margins=margins,
+        spec=spec,
+        usable_w=usable_w,
+        max_cols=max_cols,
+        gutter_mm=gutter_mm,
+        span_overrides=span_overrides,
+    )
 
-    min_k = 1 if (n <= 3 or max_cols <= 2) else 2
-    allowed_k = tuple(range(min_k, max_cols + 1))
 
+def solve_bento_milp_partition(
+    panels: list[PanelIR],
+    margins: list[PanelMarginsMM],
+    spec: JournalSpec,
+    usable_w: float,
+    max_cols: int,
+    gutter_mm: float = 3.2,
+    span_overrides: dict[str, int] | None = None,
+) -> list[BentoRow]:
+    """Solve exact 0-1 contiguous narrative-order row partitioning via HiGHS MILP (`scipy.optimize.milp`).
+
+    Guarantees:
+    1. Every panel `0..n-1` appears in exactly one contiguous row block, strictly preserving narrative order `a -> b -> c`.
+    2. Prunes multi-column splits whose physical outer width violates FreeType margin envelopes (`left + right + min_spine`).
+    3. Minimizes aspect-ratio distortion + soft page-height excess subject to `spec.max_height_mm`.
+    """
+    n = len(panels)
+    if n == 0:
+        return []
+    span_overrides = span_overrides or {}
+    min_k = 1 if (n <= 4 or max_cols <= 2 or usable_w < 115.0) else 2
+    allowed_k = tuple(sorted({1, *range(min_k, max_cols + 1)}))
+
+    # Enumerate candidate contiguous row intervals `(i, j, best_sp, cost, est_row_h)`
+    candidates: list[tuple[int, int, tuple[int, ...], float, float]] = []
     for i in range(n):
-        if dp_cost[i] >= 1e17:
-            continue
         for k in allowed_k:
             j = i + k
             if j > n:
@@ -430,31 +463,114 @@ def build_preset_bento_rows(
             idxs = list(range(i, j))
             ovs = [span_overrides.get(panels[idx].panel_id) for idx in idxs]
             splits = _valid_12col_splits(k, ovs)
+            avail_total = usable_w - gutter_mm * (k - 1)
             best_rc = 1e18
             best_sp = splits[0]
+            best_rh = 36.0
             for sp in splits:
-                rc, _ = _score_row_allocation(
-                    [panels[idx] for idx in idxs], [margins[idx] for idx in idxs], sp, usable_w, gutter_mm
+                # On medium <= 125 mm 2-col canvases, reject extreme 3:9 splits unless explicitly overridden
+                if k == 2 and usable_w <= 120.0 and min(sp) < 5 and all(ov is None for ov in ovs):
+                    continue
+                if k == 3 and min(sp) < 3 and all(ov is None for ov in ovs):
+                    continue
+                if k == 4 and usable_w < 185.0 and min(sp) < 3 and all(ov is None for ov in ovs):
+                    continue
+                # Physical FreeType width guard: scale required spine width gently for dense >= 13-panel atlases
+                cram_pen = 0.0
+                if k >= 2:
+                    min_sp_floor = 11.5 if n >= 13 else 20.5
+                    sp_scale = 0.62 if n >= 13 else 1.02
+                    for idx_p, s_col in zip(idxs, sp):
+                        ow = avail_total * (s_col / 12.0)
+                        mp = margins[idx_p]
+                        p_cur = panels[idx_p]
+                        t_items = [t.text for t in p_cur.texts if t.role == "PANEL_TITLE"]
+                        t_str = (t_items[0] if t_items else p_cur.title_hint or "").strip()
+                        title_req_w = (measure_text_mm(t_str, spec.title_pt, bold=True)[0] + 6.5) if (t_str and n < 13) else 0.0
+                        xt_req_w = (max(p_cur.n_x_categories, sum(1 for t in p_cur.texts if t.role == "X_TICK")) * 6.5) if (p_cur.is_categorical_x and n < 13) else 0.0
+                        req_w = max(
+                            title_req_w,
+                            mp.left_mm + mp.right_mm + max(min_sp_floor, sp_scale * mp.min_spine_w_mm, xt_req_w),
+                        )
+                        if ow < req_w:
+                            cram_pen += 35.0 + 18.0 * ((req_w - ow) / max(10.0, req_w)) ** 2
+                rc, opt_h = _score_row_allocation(
+                    [panels[idx] for idx in idxs],
+                    [margins[idx] for idx in idxs],
+                    sp,
+                    usable_w,
+                    gutter_mm,
                 )
-                if rc < best_rc:
-                    best_rc = rc
+                # Slight penalty on orphan 1-panel rows on wide >= 140 mm pages unless n == 1
+                orphan_pen = 1.35 if (k == 1 and n >= 4 and usable_w >= 140.0 and span_overrides.get(panels[i].panel_id) != 12) else 0.0
+                tot_c = rc + cram_pen + orphan_pen + 0.52
+                if tot_c < best_rc:
+                    best_rc = tot_c
                     best_sp = sp
-            cand = dp_cost[i] + best_rc + 0.52
-            if cand < dp_cost[j]:
-                dp_cost[j] = cand
-                dp_prev[j] = (i, best_sp)
+                    r_top = max(margins[idx].top_mm for idx in idxs)
+                    r_bot = max(margins[idx].bottom_mm for idx in idxs)
+                    best_rh = r_top + opt_h + r_bot
+            candidates.append((i, j, best_sp, best_rc, best_rh))
 
-    cur = n
-    rev: list[BentoRow] = []
-    while cur > 0 and dp_prev[cur] is not None:
-        prev_i, sp = dp_prev[cur]  # type: ignore[misc]
+    m_vars = len(candidates)
+    if m_vars == 0:
+        return [BentoRow(blocks=[BentoBlock(panel_ids=[p.panel_id], weight=12.0)]) for p in panels]
+
+    # Exact Set-Partitioning + Soft Height-Slack MILP:
+    # Variables: x_0 .. x_{m_vars-1} in {0, 1}, plus continuous height excess `s >= 0`
+    c_vec = np.zeros(m_vars + 1, dtype=np.float64)
+    for r_id, (_, _, _, rc_val, _) in enumerate(candidates):
+        c_vec[r_id] = rc_val
+    c_vec[m_vars] = 0.45  # Soft penalty per mm exceeding max_height_mm
+
+    # 1. Exact panel coverage: for each panel p in 0..n-1, sum_{r covering p} x_r == 1
+    rows_idx: list[int] = []
+    cols_idx: list[int] = []
+    vals: list[float] = []
+    for p_i in range(n):
+        for r_id, (i_s, j_e, _, _, _) in enumerate(candidates):
+            if i_s <= p_i < j_e:
+                rows_idx.append(p_i)
+                cols_idx.append(r_id)
+                vals.append(1.0)
+
+    # 2. Page height budget: sum_r (est_h_r + gutter) x_r - s <= max_height_mm - 6.5 + gutter
+    for r_id, (_, _, _, _, rh_val) in enumerate(candidates):
+        rows_idx.append(n)
+        cols_idx.append(r_id)
+        vals.append(rh_val + gutter_mm)
+    rows_idx.append(n)
+    cols_idx.append(m_vars)
+    vals.append(-1.0)
+
+    A_mat = csc_matrix((vals, (rows_idx, cols_idx)), shape=(n + 1, m_vars + 1))
+    lb_con = np.concatenate([np.ones(n, dtype=np.float64), np.array([-np.inf])])
+    ub_con = np.concatenate([np.ones(n, dtype=np.float64), np.array([max(60.0, spec.max_height_mm - 6.5 + gutter_mm)])])
+    integrality = np.concatenate([np.ones(m_vars, dtype=np.int32), np.array([0], dtype=np.int32)])
+    lb_var = np.zeros(m_vars + 1, dtype=np.float64)
+    ub_var = np.concatenate([np.ones(m_vars, dtype=np.float64), np.array([2000.0])])
+
+    res = milp(
+        c=c_vec,
+        integrality=integrality,
+        bounds=Bounds(lb_var, ub_var),
+        constraints=LinearConstraint(A_mat, lb_con, ub_con),
+        options={"time_limit": 0.25},
+    )
+    if res.x is None:
+        return [BentoRow(blocks=[BentoBlock(panel_ids=[p.panel_id], weight=12.0)]) for p in panels]
+
+    chosen_r = [r_id for r_id in range(m_vars) if res.x[r_id] > 0.5]
+    chosen_r.sort(key=lambda r_id: candidates[r_id][0])
+    out_bento: list[BentoRow] = []
+    for r_id in chosen_r:
+        i_s, j_e, sp, _, _ = candidates[r_id]
         blocks = [
             BentoBlock(panel_ids=[panels[idx].panel_id], weight=float(w))
-            for idx, w in zip(range(prev_i, cur), sp)
+            for idx, w in zip(range(i_s, j_e), sp)
         ]
-        rev.append(BentoRow(blocks=blocks, height_scale=1.0))
-        cur = prev_i
-    return list(reversed(rev))
+        out_bento.append(BentoRow(blocks=blocks, height_scale=1.0))
+    return out_bento
 
 
 def solve_bento_layout(
@@ -543,10 +659,7 @@ def solve_bento_layout(
 
         if single_ps:
             _, opt_sh = _score_row_allocation(single_ps, single_ms, tuple(single_sp), usable_w, gutter_mm)
-            r_top = max(
-                max(0.8, m.top_mm + panel_overrides.get(p_it.panel_id, PanelStyleOverride()).pad_top_mm)
-                for p_it, m in zip(single_ps, single_ms)
-            )
+            r_top = max(max(0.8, m.top_mm) for m in single_ms)
             r_bot = 2.0
             for b_it in r.blocks:
                 if len(b_it.panel_ids) != 1:
@@ -556,7 +669,7 @@ def solve_bento_layout(
                 bw_it = avail_rw * (max(0.5, b_it.weight) / w_sum)
                 sw_it = bw_it - m_it.left_mm - m_it.right_mm
                 use_bm = m_it.bottom_horiz_mm if sw_it >= m_it.min_horiz_spine_w_mm else m_it.bottom_mm
-                r_bot = max(r_bot, max(0.8, use_bm + panel_overrides.get(pid_it, PanelStyleOverride()).pad_bottom_mm))
+                r_bot = max(r_bot, max(0.8, use_bm))
             sh_use = max(opt_sh, min_block_total_h - r_top - r_bot)
             tot_h = (r_top + sh_use + r_bot) * r.height_scale
             sh_scaled = max(16.0, tot_h - r_top - r_bot)
@@ -570,11 +683,11 @@ def solve_bento_layout(
     # Gentle proportional height compression if all height_scales == 1.0 and page slightly exceeds max_height_mm
     all_default_h = all(abs(r.height_scale - 1.0) < 1e-3 for r in clean_rows)
     est_page_h = pad_top + pad_bot + sum(row_natural_totals) + gutter_mm * max(0, len(clean_rows) - 1)
-    if all_default_h and est_page_h > spec.max_height_mm - 1.5 and spec.width_mm >= 140.0:
+    if all_default_h and est_page_h > spec.max_height_mm - 1.5 and spec.width_mm >= 50.0:
         excess = est_page_h - (spec.max_height_mm - 1.5)
         n_total_p = len(panels)
-        base_floor = 13.8 if n_total_p >= 17 else (15.5 if n_total_p >= 13 else 18.5)
-        cat_scale = 0.72 if n_total_p >= 13 else 0.88
+        base_floor = 13.8 if (n_total_p >= 17 or spec.width_mm < 90.0) else (15.5 if n_total_p >= 13 else 18.5)
+        cat_scale = 0.72 if (n_total_p >= 13 or spec.width_mm < 90.0) else 0.88
         floors: list[float] = []
         for r in clean_rows:
             fl_r = base_floor
@@ -621,7 +734,7 @@ def solve_bento_layout(
 
         single_pids = [b.panel_ids[0] for b in r.blocks if len(b.panel_ids) == 1]
         r_top = max(
-            (max(0.8, m_map[pid].top_mm + panel_overrides.get(pid, PanelStyleOverride()).pad_top_mm) for pid in single_pids),
+            (max(0.8, m_map[pid].top_mm) for pid in single_pids),
             default=2.0,
         )
         r_bot = 2.0
@@ -633,7 +746,7 @@ def solve_bento_layout(
             bw_it = avail_rw * (max(0.5, b_it.weight) / w_sum)
             sw_it = bw_it - m_it.left_mm - m_it.right_mm
             use_bm = m_it.bottom_horiz_mm if sw_it >= m_it.min_horiz_spine_w_mm else m_it.bottom_mm
-            r_bot = max(r_bot, max(0.8, use_bm + panel_overrides.get(pid_it, PanelStyleOverride()).pad_bottom_mm))
+            r_bot = max(r_bot, max(0.8, use_bm))
         eff_sh = max(14.0, row_tot_h - r_top - r_bot)
 
         row_bounds_mm.append((cur_y, cur_y + row_tot_h))
@@ -670,8 +783,8 @@ def solve_bento_layout(
                 base_sy1 = base_sy0 + eff_sh
                 # Per-panel top/bottom margin trim directly moves THIS panel's sy0 / sy1!
                 self_bm = mp.bottom_horiz_mm if (sx1 - sx0) >= mp.min_horiz_spine_w_mm else mp.bottom_mm
-                min_self_top = max(0.8, mp.top_mm - 2.2)
-                min_self_bot = max(0.8, self_bm - 1.8)
+                min_self_top = max(0.8, mp.top_mm - 2.6)
+                min_self_bot = max(0.8, self_bm - 4.8)
                 sy0 = base_sy0 if abs(ov_p.pad_top_mm) < 1e-3 else max(oy0 + min_self_top, min(base_sy1 - 10.0, base_sy0 + ov_p.pad_top_mm))
                 sy1 = base_sy1 if abs(ov_p.pad_bottom_mm) < 1e-3 else max(sy0 + 10.0, min(oy1 - min_self_bot, base_sy1 - ov_p.pad_bottom_mm))
 

@@ -38,9 +38,11 @@
     "holdToCompare": "按住对比",
     "palettesDrawer": "调色板",
     "shortcuts": "快捷键",
+    "manuscriptGate": "全稿投稿闸门总检",
+    "psychophysicsLab": "盲法视觉心理学实验台",
     "langEn": "EN",
     "langZh": "中",
-    "moreMenu": "语言与快捷键",
+    "moreMenu": "语言、闸门与快捷键",
     "languageLabel": "界面语言",
     "export": "导出"
   },
@@ -200,13 +202,61 @@
       "muted": "柔和",
       "standard": "标准",
       "vivid": "鲜明"
-    }
+    },
+    "manifold5AxisLabel": "五轴印刷与对比度联合优化",
+    "manifold5AxisToggle": "开启色盲、印刷、灰度与对比度联合求解",
+    "manifold5AxisHint": "在五重感知/印刷流形上执行精确 MILP 求解，并在类别数 k > 8 时为折线和填充面自动注入向量双通道纤维编码。",
+    "pillContrast": "对比度 Lc {{val}}",
+    "pillGray": "灰度差 {{val}}",
+    "pillCmyk": "印刷差 {{val}}",
+    "pillCsf": "视敏差 {{val}}",
+    "manifoldDashBadge": "{{count}} 组折线已注入双通道虚线",
+    "manifoldPatternBadge": "{{count}} 组面积块已注入向量斜线",
+    "fluorLutToggle": "允许双通道荧光安全 LUT 重映射 (红+绿 → 品红+绿)",
+    "fluorLutHint": "仅对经 Rank-2 正交检验的暗场双通道荧光显微图生效，H&E 与 Western blot 仍严格保持字节级锁死。"
   },
   "styles": {
     "heading": "风格雕塑",
     "optionalTag": "可选",
     "off": "关闭",
     "lead": "在所选调色板基础上统一整图色调气质，保留分组清晰度与原配个性。"
+  },
+  "aestheticDna": {
+    "heading": "数字审美基因 (Aesthetic DNA)",
+    "lead": "从任意传世书画、瓷釉或模板中提取白盒感知色彩规律，在零几何漂移下无损迁移科研图表。",
+    "radarLabel": "六维数字审美基因雷达对比图",
+    "salienceBias": "视觉偏倚度",
+    "geometryDrift": "几何结构漂移",
+    "zeroDrift": "0.00 px",
+    "evidenceLock": "原始实验证据",
+    "lockedCount": "{{count}} 项字节锁死",
+    "lockedReady": "字节锁死",
+    "c2paReady": "已生成可验溯源凭证",
+    "referenceHeading": "传世名作审美迁移模板",
+    "uploadArtworkBtn": "上传名画 / 参考图提取审美基因",
+    "extracting": "正在解析感知审美基因…",
+    "paretoLabel": "审美和谐 vs 色盲安全前沿权重",
+    "axes": {
+      "ca": "面积律",
+      "iso": "均衡度",
+      "hue": "色相流",
+      "lgt": "明度阶",
+      "spc": "呼吸感",
+      "gam": "零刺眼"
+    },
+    "presets": {
+      "ruCeladon": "北宋汝窑天青",
+      "mineralDanqing": "青绿山水丹青",
+      "mingCobalt": "明代成化青花",
+      "familleRose": "清代乾隆粉彩"
+    },
+    "reviewerTitle": "审稿人可验完整性与方法学披露",
+    "auditableBadge": "可审计矢量隔离",
+    "nonAuditableBadge": "拒签非矢量展平图",
+    "editSummary": "已改 {{groups}} 组 · {{scales}} 色带 · 锁定 {{protected}} 块原始影像",
+    "disclosureLabel": "可直接粘贴至论文方法部分的透明披露声明",
+    "copyDisclosure": "复制声明",
+    "copiedDisclosure": "已复制"
   },
   "export": {
     "title": "导出图表",
@@ -229,6 +279,10 @@
     "checkImages": "原始实验图像未改动 ({{count}})",
     "checkColorblind": "色盲友好 (绿色盲模拟)",
     "checkColorblindWarn": "{{panels}} 中部分元素在绿色盲模拟下较接近",
+    "check5Axis": "五轴联检：对比度 Lc ≥ {{apca}} · 灰度差 {{gray}} · 印刷差 {{cmyk}}",
+    "checkDashed": "已在 {{count}} 组超临界线图上注入向量双通道虚线编码 (k > k*)",
+    "checkPatterned": "已在 {{count}} 组超临界填充区注入向量斜线纤维编码 (k > k*)",
+    "checkFluorLut": "已在 {{count}} 张双通道荧光图上通过 Rank-2 共定位保真重映射",
     "download": "下载",
     "downloadAnyway": "仍要下载",
     "close": "关闭"
@@ -639,7 +693,21 @@
         "zebra": "隔行斑马纹",
         "group_breathing": "每 3 行呼吸底色"
       },
-      "tabularNums": "等宽数字右对齐 (tabular-nums)"
+      "tabularNums": "等宽数字右对齐 (tabular-nums)",
+      "secForensics": "免原始数据数学验真 (v2.0)",
+      "forensicsHint": "自动执行 GRIM 均值粒度、Analytic-GRIMMER 方差奇偶律、Bhatia–Davis 界、百分比与 statcheck 闭环审计。",
+      "forensicsRunBtn": "运行 GRIMMER · BD · 百分比 · statcheck 审计",
+      "forensicsRunning": "正在审计…",
+      "forensicsClean": "零矛盾（共校验 {{checked}} 项）",
+      "forensicsIssues": "发现 {{count}} 处数学矛盾（共校验 {{checked}} 项）",
+      "forensicsBadgeReady": "GRIMMER / statcheck",
+      "crossModalTitle": "跨模态图–表–文守恒联合验真 (CM1–CM3)",
+      "crossModalHint": "上传配套矢量 PDF/SVG 柱状散点图，自动校准 Y 轴并交叉核对样本量点数、柱高均值与显著性星号 P 值。",
+      "crossModalCaptionPlaceholder": "可选图注文本（如 n = 8，Control vs Treated: P = 0.001）",
+      "crossModalUploadBtn": "上传配套 PDF / SVG 进行跨模态核查",
+      "crossModalClean": "跨模态完全守恒（通过 {{checked}} 项 CM1–CM3 检查）",
+      "crossModalIssues": "检出 {{count}} 处跨模态矛盾（共核查 {{checked}} 项）",
+      "crossModalItem": "{{rule}} · {{kind}} · {{group}}"
     },
     "palettes": {
       "autoContrastBadge": "自动反白/反黑",
@@ -1082,5 +1150,87 @@
       "closeInspector": "关闭版式抽屉",
       "packThumbAlt": "组图示例预览：{{title}}"
     }
+  },
+  "manuscriptGate": {
+    "title": "整篇论文跨模态投稿闸门总检",
+    "lead": "上传 .zip 或 .tar.gz 论文压缩包（含 LaTeX / Markdown / XML、矢量图与表格），或一键审计内置论文终稿。",
+    "chooseArchive": "选择论文压缩包 (.zip / .tar.gz)",
+    "runArchive": "审计压缩包",
+    "runSelfDemo": "一键审计内置论文",
+    "running": "正在执行全稿核验…",
+    "compileToggle": "同时生成跨图语义一致配色与纤维编码修复图",
+    "paletteLabel": "目标调色板",
+    "paletteOkabeIto": "Okabe-Ito 经典色盲安全",
+    "paletteNpg": "Nature Reviews (NPG)",
+    "noInputError": "请先选择 .zip / .tar.gz 文件，或点击一键审计内置论文。",
+    "requestError": "论文总检接口请求失败，请检查后端服务状态。",
+    "verdictClean": "五重全稿闸门全部通过",
+    "verdictNeedsFix": "投稿前仍需修订",
+    "dlHtml": "下载 HTML 审稿意见书",
+    "dlPatch": "下载 LaTeX 补丁",
+    "dlCert": "下载整篇论文护照",
+    "m1Label": "跨图语义漂移",
+    "m2Label": "印刷字号塌陷",
+    "m3Label": "已检矢量图数",
+    "m4Label": "表格算术异常",
+    "m5Label": "图文交叉矛盾"
+  },
+  "psychophysics": {
+    "title": "双盲视觉心理学人类对比实验台",
+    "progress": "第 {{current}} / {{total}} 组 · 已作答 {{answered}} 组",
+    "cvdToggle": "开启红绿色盲视觉模拟",
+    "cvdActive": "绿色盲视觉模拟已开启",
+    "loading": "正在载入双盲对比实验样本…",
+    "loadError": "未能从后端加载双盲刺激图组。",
+    "evalError": "揭盲评分请求失败。",
+    "trialMeta": "{{trialId}} · 学科：{{domain}} · 矢量要素：{{entities}} · 受保护原始影像：{{regions}}",
+    "altLeft": "{{trialId}} 左侧盲测候选图",
+    "altRight": "{{trialId}} 右侧盲测候选图",
+    "preferA": "偏好左侧 (A)",
+    "preferB": "偏好右侧 (B)",
+    "prevBtn": "上一组",
+    "nextBtn": "下一组",
+    "scoreBtn": "提交并揭盲统计 ({{count}})",
+    "resultHeadline": "受试者偏好丹青比例：{{wins}} / {{total}} ({{pct}}%) · 双侧二项检验 p = {{pval}}"
+  },
+  "workspace": {
+    "tabs": {
+      "presets": "预设",
+      "refine": "精修",
+      "audit": "核验",
+      "ariaLabel": "右侧检视器切换"
+    },
+    "dock": {
+      "ariaLabel": "画布快捷控制栏",
+      "zenMode": "纯净画布",
+      "exitZen": "显示面板",
+      "zenTitle": "一键收起或恢复两侧悬浮岛（快捷键 Z）"
+    },
+    "island": {
+      "collapseLeft": "收起左侧浮岛",
+      "collapseRight": "收起右侧浮岛",
+      "openPanels": "子图",
+      "openElements": "元素",
+      "openStructure": "结构",
+      "openInspector": "检视"
+    },
+    "gate": {
+      "layoutPassed": "{{passed}}/{{total}}",
+      "layoutTitle": "版面规范门禁：{{passed}}/{{total}} 通过（点击查看核验详情）",
+      "figureShield": "色彩核验",
+      "figureTitle": "打开色彩核验、色盲模拟与全稿闸门",
+      "tableAudit": "数学验真",
+      "tableTitle": "打开 GRIM / aGRIMMER 统计取证与跨模态校验"
+    },
+    "refineEmpty": {
+      "figure": "点击画布或左侧栏中的任意颜色元素，即可在此精修色值、透明度、强调角色或拆分图层。",
+      "goPresets": "返回预设与配色库"
+    },
+    "audit": {
+      "modeBBtn": "打开方案 B 毫米槽位契约与导出",
+      "manuscriptBtn": "整篇论文跨模态投稿闸门总检",
+      "psychophysicsBtn": "盲法视觉心理学对比实验台"
+    },
+    "loadingStudio": "正在载入工作台…"
   }
 }

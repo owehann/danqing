@@ -68,6 +68,7 @@ def render_pdf_page_to_pil(
 from .color_science import (
     ciede2000_matrix,
     describe_color_group,
+    detect_1d_vector_color_manifold,
     hex_to_oklch,
     hex_to_srgb01,
     interpolate_oklch_lut,
@@ -77,7 +78,11 @@ from .color_science import (
     srgb01_to_hex,
     srgb_to_oklab,
 )
-from .evidence_shield import classify_raster_object
+from .evidence_shield import (
+    apply_bijective_fluorescence_lut,
+    classify_raster_object,
+    test_fluorescence_bijective_identifiability,
+)
 from .ir import (
     CellTextLabel,
     CollisionNotice,
@@ -128,8 +133,9 @@ _STREAM_CMD_RE = re.compile(
 _COLOR_STRIP_RE = re.compile(
     rb"(?<![A-Za-z0-9_./])(?:"
     rb"(?:" + _NUM_P + rb"\s++)++(?:/[A-Za-z0-9_.-]++\s++)?(?:rg|RG|g|G|k|K|scn?|SCN?)|"
+    rb"/DqPT[A-Za-z0-9_]*+\s++(?:scn|SCN)|"
     rb"/[A-Za-z0-9_.-]++\s++(?:cs|CS)|"
-    rb"/Dq[FS]A\d{1,3}\s++gs"
+    rb"/Dq(?:[FS]A\d{1,3}|DS\d+)\s++gs"
     rb")(?![A-Za-z0-9_])"
 )
 
@@ -924,7 +930,13 @@ def parse_pdf_scene(
                     if str(xo.get("/Subtype", "")) == "/Image":
                         full_img_key = "/".join(xobj_chain + [str(k_xo)]) if xobj_chain else str(k_xo)
                         if full_img_key not in xobj_images:
-                            rgb01 = _decode_pdf_image_rgb01(xo)
+                            xo_w = int(xo.get("/Width", 0))
+                            xo_h = int(xo.get("/Height", 0))
+                            if 0 < xo_w < 24 and 0 < xo_h < 24:
+                                # O(1) micro-raster bypass: <24x24 images cannot be colorbars or 2D heatmaps
+                                rgb01 = np.broadcast_to(0.0, (xo_h, xo_w, 3))
+                            else:
+                                rgb01 = _decode_pdf_image_rgb01(xo)
                             if rgb01 is not None:
                                 try:
                                     raw_b = xo.read_raw_bytes()
@@ -1328,8 +1340,8 @@ def parse_pdf_scene(
         if L > 0.985 and C < 0.015:
             sp.mutable = False
             continue
-        # Protect pure black (#000000) axes, ticks, borders, and point outlines
-        if L < 0.08 and C < 0.015:
+        # Protect pure & CMYK-converted black/charcoal structural ink (axes, ticks, borders, text paths)
+        if (L < 0.28 and C < 0.022) or (L < 0.18 and C < 0.035):
             sp.mutable = False
             continue
         # Protect achromatic outline strokes around differently-colored filled shapes (e.g. `#222222`/`#333333` scatter & boxplot borders)
@@ -1348,18 +1360,24 @@ def parse_pdf_scene(
     if progress_cb:
         progress_cb("legends", 68)
 
-    # Classify XObject images under Gate G0
+    # Classify XObject images under Gate G0 (single-pass deduplicated + colorbar geometry pre-filter)
     evidence_regions: list[EvidenceRegion] = []
     colorbar_luts: dict[str, tuple[str, tuple[float, float, float, float], np.ndarray, bool, float]] = {}
     colorbar_raw_rgb: dict[str, np.ndarray] = {}
     colorbar_lut_t: dict[str, np.ndarray] = {}
 
     pending_2d_xobjs: list[tuple[str, str, tuple[float, float, float, float], np.ndarray, bytes, list[str]]] = []
+    seen_xobj_panel: set[tuple[str, str]] = set()
     for xo_name, ibbox in xobj_placements:
         if xo_name not in xobj_images:
             continue
         _, rgb01, raw_b = xobj_images[xo_name]
         pid = _assign_panel_id(panels, 0.5 * (ibbox[0] + ibbox[2]), 0.5 * (ibbox[1] + ibbox[3]))
+        dedup_k = (xo_name, pid)
+        if dedup_k in seen_xobj_panel:
+            continue
+        seen_xobj_panel.add(dedup_k)
+
         near_txts = [
             t.text
             for t in texts
@@ -1369,15 +1387,22 @@ def parse_pdf_scene(
             and t.bbox[1] >= ibbox[1] - 60
             and t.bbox[3] <= ibbox[3] + 60
         ]
-        ev, lut, is_div, mid_t = classify_raster_object(xo_name, pid, ibbox, rgb01, raw_b, near_txts)
-        if ev.subtype_label == "colorbar_strip" and lut is not None:
-            evidence_regions.append(ev)
-            colorbar_luts[xo_name] = (pid, ibbox, lut, is_div, mid_t)
-            colorbar_raw_rgb[xo_name] = rgb01
-            t_px, _ = project_colors_onto_lut(rgb01.reshape(-1, 3), lut)
-            colorbar_lut_t[xo_name] = t_px.reshape(rgb01.shape[:2])
-        else:
-            pending_2d_xobjs.append((xo_name, pid, ibbox, rgb01, raw_b, near_txts))
+        ih, iw, _ = rgb01.shape
+        disp_w = max(1e-3, abs(ibbox[2] - ibbox[0]))
+        disp_h = max(1e-3, abs(ibbox[3] - ibbox[1]))
+        disp_aspect = max(disp_w / disp_h, disp_h / disp_w)
+        is_cb_candidate = max(ih, iw) >= 24 and min(ih, iw) <= 64 and disp_aspect >= 2.8
+
+        if is_cb_candidate:
+            ev, lut, is_div, mid_t = classify_raster_object(xo_name, pid, ibbox, rgb01, raw_b, near_txts)
+            if ev.subtype_label == "colorbar_strip" and lut is not None:
+                evidence_regions.append(ev)
+                colorbar_luts[xo_name] = (pid, ibbox, lut, is_div, mid_t)
+                colorbar_raw_rgb[xo_name] = rgb01
+                t_px, _ = project_colors_onto_lut(rgb01.reshape(-1, 3), lut)
+                colorbar_lut_t[xo_name] = t_px.reshape(rgb01.shape[:2])
+                continue
+        pending_2d_xobjs.append((xo_name, pid, ibbox, rgb01, raw_b, near_txts))
 
     known_luts = [v[2] for v in colorbar_luts.values()]
     raster_heatmaps_by_panel: dict[str, list[tuple[str, np.ndarray, bool, float]]] = {}
@@ -1531,6 +1556,8 @@ def parse_pdf_scene(
 
     # Detect vector colorbar stacks (e.g. matplotlib/seaborn/svglite 32+ adjacent thin color rectangles without an /Image strip!)
     _detect_vector_colorbar_scales(op_spans, color_groups, continuous_scales, texts)
+    # Detect exploded colorbar-free vector gradient/contour ramps (e.g., contourf/shaded surfaces without raster colorbar)
+    _detect_colorbar_free_vector_scales(color_groups, continuous_scales)
 
     # Detect Gate G3b In-Cell Numeric Labels inside matrix heatmaps (<= 600 tiles)
     cell_text_labels: list[CellTextLabel] = []
@@ -1789,6 +1816,55 @@ def _detect_vector_colorbar_scales(
                 midpoint_t=round(mid_rel / 255.0, 3) if is_div else 0.5,
                 colorbar_xobject=None,
                 colorbar_bbox=tuple(round(v, 2) for v in cb_bbox),
+                raster_heatmap_xobject=None,
+                member_group_ids=members,
+                original_stops_hex=orig_stops,
+                current_stops_hex=list(orig_stops),
+            )
+
+
+def _detect_colorbar_free_vector_scales(
+    color_groups: dict[str, ColorGroup],
+    continuous_scales: dict[str, ContinuousScale],
+) -> None:
+    """Cluster exploded colorbar-free continuous vector contours/ramps into ContinuousScales."""
+    by_panel: dict[str, list[ColorGroup]] = {}
+    for cg in color_groups.values():
+        if not cg.is_continuous_member:
+            by_panel.setdefault(cg.panel_id, []).append(cg)
+
+    for pid, panel_cgs in by_panel.items():
+        fill_cgs = [cg for cg in panel_cgs if cg.role == "fill"]
+        target_cgs = fill_cgs if len(fill_cgs) >= 12 else panel_cgs
+        if len(target_cgs) < 12 or (target_cgs is panel_cgs and len(target_cgs) < 14):
+            continue
+
+        is_man, is_div, mid_t, lut, mask, ts = detect_1d_vector_color_manifold(
+            [cg.original_hex for cg in target_cgs],
+            min_colors=12,
+        )
+        if not is_man:
+            continue
+
+        scale_id = f"scale_{len(continuous_scales) + 1:02d}"
+        members: list[str] = []
+        for cg, m_flag, tv in zip(target_cgs, mask, ts):
+            if m_flag:
+                cg.is_continuous_member = True
+                cg.continuous_scale_id = scale_id
+                cg.continuous_t = round(float(tv), 4)
+                members.append(cg.group_id)
+
+        if len(members) >= 12:
+            orig_stops = [srgb01_to_hex(lut[i]) for i in (0, 64, 128, 192, 255)]
+            continuous_scales[scale_id] = ContinuousScale(
+                scale_id=scale_id,
+                panel_id=pid,
+                title=f"{pid} Continuous Scale (Vector)",
+                kind="continuous_diverging" if is_div else "continuous_sequential",
+                midpoint_t=round(mid_t, 3) if is_div else 0.5,
+                colorbar_xobject=None,
+                colorbar_bbox=None,
                 raster_heatmap_xobject=None,
                 member_group_ids=members,
                 original_stops_hex=orig_stops,
@@ -2119,9 +2195,14 @@ def _resolve_nested_xobject(
             return None
         xo = res["/XObject"][key]
         if clone_for_isolation and depth_i == len(chain) - 1:
-            cloned = pdf_doc.make_stream(xo.read_bytes())
+            try:
+                cloned = pdf_doc.make_stream(xo.read_bytes())
+                skip_keys = {"/Length", "/Filter", "/DecodeParms"}
+            except Exception:
+                cloned = pdf_doc.make_stream(xo.read_raw_bytes())
+                skip_keys = {"/Length"}
             for dk in xo.keys():
-                if str(dk) not in ("/Length", "/Filter", "/DecodeParms"):
+                if str(dk) not in skip_keys:
                     cloned[dk] = xo[dk]
             res["/XObject"][key] = cloned
             return cloned
@@ -2279,6 +2360,9 @@ def render_preview_png(
     scale_stops_map: dict[str, list[str]],
     scale: float | None = None,
     group_alpha_map: dict[str, float] | None = None,
+    group_dash_map: dict[str, str] | None = None,
+    group_pattern_map: dict[str, str] | None = None,
+    allow_fluorescence_safe_lut: bool = False,
 ) -> bytes:
     """Render the EXACT recolored PDF at `scale` (default `scene.preview_scale`), ensuring preview == export."""
     pdf_bytes, _ = export_recolored_pdf(
@@ -2287,6 +2371,9 @@ def render_preview_png(
         scale_stops_map,
         verify=False,
         group_alpha_map=group_alpha_map,
+        group_dash_map=group_dash_map,
+        group_pattern_map=group_pattern_map,
+        allow_fluorescence_safe_lut=allow_fluorescence_safe_lut,
     )
     target_scale = float(scale) if scale is not None else scene.preview_scale
     if pdf_bytes is scene.raw_pdf_bytes and abs(target_scale - scene.preview_scale) < 1e-4 and scene.original_png:
@@ -2302,12 +2389,44 @@ def render_preview_png(
     return buf.getvalue()
 
 
+_PDF_DASH_SPECS: dict[str, tuple[str, list[float]]] = {
+    "solid": ("/DqDS0", []),
+    "dashed": ("/DqDS1", [4.2, 2.2]),
+    "dotted": ("/DqDS2", [1.4, 1.6]),
+    "dashdot": ("/DqDS3", [5.2, 2.0, 1.4, 2.0]),
+    "longdash": ("/DqDS4", [7.0, 2.5]),
+    "shortdash": ("/DqDS5", [2.4, 1.8]),
+    "densely_dashed": ("/DqDS6", [6.0, 1.2]),
+}
+
+_PDF_MICRO_POINT_SPECS: dict[str, bytes] = {
+    "micro_ring": b"1.05 1.05 1.90 1.90 re f",
+    "micro_split_v": b"2.0 0.0 2.0 4.0 re f",
+    "micro_split_h": b"0.0 2.0 4.0 2.0 re f",
+    "micro_check": b"0.0 0.0 2.0 2.0 re 2.0 2.0 2.0 2.0 re f",
+    "micro_plus": b"0.0 1.45 4.0 1.10 re 1.45 0.0 1.10 4.0 re f",
+}
+
+_PDF_HATCH_SPECS: dict[str, bytes] = {
+    "diag_pos": b"-4 -4.95 m 12 11.05 l 12 12.95 l -4 -3.05 l h -4 3.05 m 12 19.05 l 12 20.95 l -4 4.95 l h -4 -12.95 m 12 3.05 l 12 4.95 l -4 -11.05 l h f",
+    "diag_neg": b"-4 11.05 m 12 -4.95 l 12 -3.05 l -4 12.95 l h -4 3.05 m 12 -12.95 l 12 -11.05 l -4 4.95 l h -4 19.05 m 12 3.05 l 12 4.95 l -4 20.95 l h f",
+    "cross": b"0 3.35 8 1.30 re 3.35 0 1.30 8 re f",
+    "horiz": b"0 1.35 8 1.30 re 0 5.35 8 1.30 re f",
+    "vert": b"1.35 0 1.30 8 re 5.35 0 1.30 8 re f",
+    "grid_dots": b"1.2 1.2 1.8 1.8 re 5.2 5.2 1.8 1.8 re f",
+    **_PDF_MICRO_POINT_SPECS,
+}
+
+
 def export_recolored_pdf(
     scene: ParsedPdfScene,
     group_hex_map: dict[str, str],
     scale_stops_map: dict[str, list[str]],
     verify: bool = True,
     group_alpha_map: dict[str, float] | None = None,
+    group_dash_map: dict[str, str] | None = None,
+    group_pattern_map: dict[str, str] | None = None,
+    allow_fluorescence_safe_lut: bool = False,
 ) -> tuple[bytes, dict[str, Any]]:
     """Write byte-exact vector PDF on `scene.page_index` with G0 raw-image lock and G6 geometry verification."""
     resolved_group_hex = dict(group_hex_map)
@@ -2318,6 +2437,24 @@ def export_recolored_pdf(
                 clamped_a = max(0.0, min(1.0, float(raw_a)))
                 if abs(clamped_a - scene.color_groups[gid_a].alpha) >= 0.005:
                     alpha_changed_groups[gid_a] = clamped_a
+
+    dash_changed_groups: dict[str, str] = {}
+    if group_dash_map:
+        for gid_d, d_style in group_dash_map.items():
+            st_key = str(d_style or "").strip().lower()
+            if st_key in _PDF_DASH_SPECS and st_key != "solid" and gid_d in scene.color_groups:
+                cg_d = scene.color_groups[gid_d]
+                if cg_d.role == "stroke":
+                    dash_changed_groups[gid_d] = st_key
+
+    pattern_changed_groups: dict[str, str] = {}
+    if group_pattern_map:
+        for gid_p, p_style in group_pattern_map.items():
+            pt_key = str(p_style or "").strip().lower()
+            if pt_key in _PDF_HATCH_SPECS and gid_p in scene.color_groups:
+                cg_p = scene.color_groups[gid_p]
+                if cg_p.role == "fill":
+                    pattern_changed_groups[gid_p] = pt_key
 
     scale_luts: dict[str, np.ndarray] = {}
     scale_modified: dict[str, bool] = {}
@@ -2340,13 +2477,20 @@ def export_recolored_pdf(
             idx = int(round(cg.continuous_t * 255.0))
             resolved_group_hex[gid] = srgb01_to_hex(lut[max(0, min(255, idx))])
 
+    has_eligible_fluor = bool(
+        allow_fluorescence_safe_lut
+        and any(ev.mutability == "class1_fluorescence_lut" for ev in scene.evidence_regions)
+    )
     any_changed = (
         any(
             resolved_group_hex.get(gid, cg.original_hex).upper() != cg.original_hex.upper()
             for gid, cg in scene.color_groups.items()
         )
         or bool(alpha_changed_groups)
+        or bool(dash_changed_groups)
+        or bool(pattern_changed_groups)
         or any(scale_modified.values())
+        or has_eligible_fluor
     )
     if not any_changed:
         return scene.raw_pdf_bytes, {
@@ -2356,6 +2500,7 @@ def export_recolored_pdf(
                 for ev in scene.evidence_regions
                 if ev.mutability in ("class0_sacrosanct_evidence", "class1_fluorescence_lut")
             ],
+            "remapped_fluorescence_xobjects": [],
             "g6_geometry_hash_before": scene.geometry_hash_original,
             "g6_geometry_hash_after": scene.geometry_hash_original,
             "g6_geometry_identical": True,
@@ -2368,7 +2513,7 @@ def export_recolored_pdf(
     changed_groups: dict[str, tuple[bytes, bytes, str]] = {}
     for gid, cg in scene.color_groups.items():
         nh = resolved_group_hex.get(gid, cg.original_hex).upper()
-        if nh != cg.original_hex.upper():
+        if nh != cg.original_hex.upper() or gid in pattern_changed_groups:
             changed_groups[gid] = (_format_rgb_op(nh, False), _format_rgb_op(nh, True), nh)
 
     has_named_cs = any(bool(v) for v in scene.cs_tokens_by_stream.values())
@@ -2378,6 +2523,10 @@ def export_recolored_pdf(
             if sp.mutable and sp.group_id in changed_groups and sp.cs_op in ("sc", "scn", "SC", "SCN"):
                 if not (sp.active_cs_kind == "rgb" and sp.active_cs_ncomp == 3):
                     streams_switching_cs.add(sp.stream_key)
+    if pattern_changed_groups:
+        for sp in scene.op_spans:
+            if sp.mutable and not sp.is_stroke and sp.group_id in pattern_changed_groups:
+                streams_switching_cs.add(sp.stream_key)
 
     streams_switching_alpha: set[str] = set()
     if alpha_changed_groups:
@@ -2385,7 +2534,16 @@ def export_recolored_pdf(
             if sp.mutable and sp.group_id in alpha_changed_groups:
                 streams_switching_alpha.add(sp.stream_key)
 
+    streams_switching_dash: set[str] = set()
+    if dash_changed_groups:
+        for sp in scene.op_spans:
+            if sp.mutable and sp.is_stroke and sp.group_id in dash_changed_groups:
+                streams_switching_dash.add(sp.stream_key)
+
     needed_alpha_gs: dict[str, dict[str, tuple[bool, int]]] = {}
+    needed_dash_gs: dict[str, dict[str, list[float]]] = {}
+    needed_patterns: dict[str, dict[str, tuple[str, str]]] = {}
+    pattern_tag_map: dict[tuple[str, str, str], str] = {}
     slices_by_stream: dict[str, list[tuple[int, int, bytes]]] = {}
     sc_rep_cache: dict[tuple[str, str], bytes] = {}
     mod_ops = 0
@@ -2396,18 +2554,46 @@ def export_recolored_pdf(
         needed_alpha_gs.setdefault(stream_k, {})[gs_tag] = (is_st, pct)
         return f" {gs_tag} gs".encode("ascii")
 
+    def _dash_gs_suffix(stream_k: str, d_style: str) -> bytes:
+        gs_tag, d_arr = _PDF_DASH_SPECS[d_style]
+        needed_dash_gs.setdefault(stream_k, {})[gs_tag] = d_arr
+        return f" {gs_tag} gs".encode("ascii")
+
+    def _pattern_fill_op(stream_k: str, fill_hex: str, pat_style: str) -> bytes:
+        pk = (stream_k, pat_style, fill_hex.upper())
+        pt_tag = pattern_tag_map.get(pk)
+        if pt_tag is None:
+            pt_tag = f"/DqPT{len(needed_patterns.get(stream_k, {}))}"
+            pattern_tag_map[pk] = pt_tag
+            needed_patterns.setdefault(stream_k, {})[pt_tag] = (pat_style, fill_hex.upper())
+        return f"/Pattern cs {pt_tag} scn".encode("ascii")
+
     for sp in scene.op_spans:
         gid = sp.group_id
         in_alpha_stream = sp.stream_key in streams_switching_alpha
+        in_dash_stream = sp.is_stroke and (sp.stream_key in streams_switching_dash)
         has_custom_alpha = bool(sp.mutable and gid is not None and gid in alpha_changed_groups)
+        has_custom_dash = bool(sp.mutable and sp.is_stroke and gid is not None and gid in dash_changed_groups)
+        has_custom_pat = bool(sp.mutable and not sp.is_stroke and gid is not None and gid in pattern_changed_groups)
         alpha_suffix = b""
         if in_alpha_stream:
             target_a = alpha_changed_groups[gid] if has_custom_alpha and gid is not None else sp.alpha
             alpha_suffix = _alpha_gs_suffix(sp.stream_key, sp.is_stroke, target_a)
+        dash_suffix = b""
+        if in_dash_stream:
+            target_d = dash_changed_groups[gid] if has_custom_dash and gid is not None else "solid"
+            dash_suffix = _dash_gs_suffix(sp.stream_key, target_d)
+        state_suffix = alpha_suffix + dash_suffix
 
-        if sp.mutable and gid is not None and gid in changed_groups:
-            fill_rep, stroke_rep, new_h = changed_groups[gid]
-            if sp.cs_op in ("sc", "scn", "SC", "SCN") and sp.active_cs_kind == "rgb" and sp.active_cs_ncomp == 3:
+        if sp.mutable and gid is not None and (gid in changed_groups or has_custom_pat):
+            if gid in changed_groups:
+                fill_rep, stroke_rep, new_h = changed_groups[gid]
+            else:
+                new_h = resolved_group_hex.get(gid, scene.color_groups[gid].original_hex).upper()
+                fill_rep, stroke_rep = _format_rgb_op(new_h, False), _format_rgb_op(new_h, True)
+            if has_custom_pat:
+                rep = _pattern_fill_op(sp.stream_key, new_h, pattern_changed_groups[gid])
+            elif sp.cs_op in ("sc", "scn", "SC", "SCN") and sp.active_cs_kind == "rgb" and sp.active_cs_ncomp == 3:
                 ck = (new_h, sp.cs_op)
                 rep = sc_rep_cache.get(ck)
                 if rep is None:
@@ -2416,27 +2602,36 @@ def export_recolored_pdf(
                     sc_rep_cache[ck] = rep
             else:
                 rep = stroke_rep if sp.is_stroke else fill_rep
-            slices_by_stream.setdefault(sp.stream_key, []).append((sp.start, sp.end, rep + alpha_suffix))
-            if has_custom_alpha and sp.post_gs_ends:
+            slices_by_stream.setdefault(sp.stream_key, []).append((sp.start, sp.end, rep + state_suffix))
+            if (has_custom_alpha or has_custom_dash) and sp.post_gs_ends:
                 for gs_end in sp.post_gs_ends:
-                    slices_by_stream[sp.stream_key].append((gs_end, gs_end, alpha_suffix))
+                    slices_by_stream[sp.stream_key].append((gs_end, gs_end, state_suffix))
             mod_ops += 1
             continue
 
+        eff_cs_name = (
+            sp.active_cs_name
+            if sp.active_cs_name.startswith("/")
+            else (
+                "/DeviceRGB"
+                if sp.active_cs_kind == "rgb"
+                else ("/DeviceGray" if sp.active_cs_kind == "gray" else "")
+            )
+        )
         need_cs_reassert = (
             streams_switching_cs
             and sp.stream_key in streams_switching_cs
             and sp.cs_op in ("sc", "scn", "SC", "SCN")
-            and sp.active_cs_name.startswith("/")
+            and bool(eff_cs_name)
         )
-        if need_cs_reassert or in_alpha_stream:
+        if need_cs_reassert or in_alpha_stream or in_dash_stream:
             orig_slice = scene.raw_streams[sp.stream_key][sp.start : sp.end]
-            prefix_cs = f"{sp.active_cs_name} {'CS' if sp.is_stroke else 'cs'} ".encode("latin1") if need_cs_reassert else b""
-            slices_by_stream.setdefault(sp.stream_key, []).append((sp.start, sp.end, prefix_cs + orig_slice + alpha_suffix))
-            if has_custom_alpha:
+            prefix_cs = f"{eff_cs_name} {'CS' if sp.is_stroke else 'cs'} ".encode("latin1") if need_cs_reassert else b""
+            slices_by_stream.setdefault(sp.stream_key, []).append((sp.start, sp.end, prefix_cs + orig_slice + state_suffix))
+            if has_custom_alpha or has_custom_dash:
                 mod_ops += 1
                 for gs_end in sp.post_gs_ends:
-                    slices_by_stream[sp.stream_key].append((gs_end, gs_end, alpha_suffix))
+                    slices_by_stream[sp.stream_key].append((gs_end, gs_end, state_suffix))
 
     # Gate G3b: Adaptive in-cell text polarity (#000000 <-> #FFFFFF) on dark heatmap cells
     g3b_flips = 0
@@ -2454,8 +2649,12 @@ def export_recolored_pdf(
             )
             g3b_flips += 1
 
-    def _register_alpha_extgstates(holder_obj: pikepdf.Object, gs_defs: dict[str, tuple[bool, int]]) -> None:
-        if not gs_defs:
+    def _register_extgstates(
+        holder_obj: pikepdf.Object,
+        gs_alpha_defs: dict[str, tuple[bool, int]],
+        gs_dash_defs: dict[str, list[float]],
+    ) -> None:
+        if not gs_alpha_defs and not gs_dash_defs:
             return
         if "/Resources" not in holder_obj:
             holder_obj["/Resources"] = pikepdf.Dictionary()
@@ -2463,16 +2662,60 @@ def export_recolored_pdf(
         if "/ExtGState" not in res_d:
             res_d["/ExtGState"] = pikepdf.Dictionary()
         ext_gs = res_d["/ExtGState"]
-        for gs_tag, (is_st, pct) in gs_defs.items():
+        for gs_tag, (is_st, pct) in gs_alpha_defs.items():
             ext_gs[gs_tag] = pikepdf.Dictionary(
                 {
                     "/Type": pikepdf.Name("/ExtGState"),
                     ("/CA" if is_st else "/ca"): round(pct / 100.0, 3),
                 }
             )
+        for gs_tag, dash_arr in gs_dash_defs.items():
+            ext_gs[gs_tag] = pikepdf.Dictionary(
+                {
+                    "/Type": pikepdf.Name("/ExtGState"),
+                    "/D": pikepdf.Array([pikepdf.Array(dash_arr), 0]),
+                }
+            )
+
+    def _register_patterns(
+        holder_obj: pikepdf.Object,
+        pat_defs: dict[str, tuple[str, str]],
+        pdf_doc: pikepdf.Pdf,
+    ) -> None:
+        if not pat_defs:
+            return
+        if "/Resources" not in holder_obj:
+            holder_obj["/Resources"] = pikepdf.Dictionary()
+        res_d = holder_obj["/Resources"]
+        if "/Pattern" not in res_d:
+            res_d["/Pattern"] = pikepdf.Dictionary()
+        pat_dict = res_d["/Pattern"]
+        for pt_tag, (pt_style, fill_hex) in pat_defs.items():
+            r, g, b = hex_to_srgb01(fill_hex)
+            rl, gl, bl = (
+                c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+                for c in (r, g, b)
+            )
+            rel_y = 0.2126 * rl + 0.7152 * gl + 0.0722 * bl
+            ink_op = b"0.12 0.13 0.15 rg " if rel_y > 0.25 else b"0.97 0.97 0.97 rg "
+            tile_sz = 4 if pt_style in _PDF_MICRO_POINT_SPECS else 8
+            bg_fill = f"{r:.5f} {g:.5f} {b:.5f} rg 0 0 {tile_sz} {tile_sz} re f ".encode("ascii")
+            hatch_ops = _PDF_HATCH_SPECS[pt_style]
+            p_stream = pdf_doc.make_stream(bg_fill + ink_op + hatch_ops)
+            p_stream["/Type"] = pikepdf.Name("/Pattern")
+            p_stream["/PatternType"] = 1
+            p_stream["/PaintType"] = 1
+            p_stream["/TilingType"] = 1
+            p_stream["/BBox"] = pikepdf.Array([0, 0, tile_sz, tile_sz])
+            p_stream["/XStep"] = tile_sz
+            p_stream["/YStep"] = tile_sz
+            p_stream["/Matrix"] = pikepdf.Array([1, 0, 0, 1, 0, 0])
+            p_stream["/Resources"] = pikepdf.Dictionary()
+            pat_dict[pt_tag] = p_stream
 
     g0_pass = True
     evidence_audit: list[dict[str, Any]] = []
+    remapped_fluor_xobjs: list[str] = []
 
     with pikepdf.open(io.BytesIO(scene.raw_pdf_bytes)) as pdf_out:
         p0 = pdf_out.pages[scene.page_index]
@@ -2486,7 +2729,8 @@ def export_recolored_pdf(
                     p0.Contents = pdf_out.make_stream(comp_stream, Filter=pikepdf.Name("/FlateDecode"))
                 else:
                     p0.Contents = pdf_out.make_stream(rewritten)
-                _register_alpha_extgstates(p0.obj, needed_alpha_gs.get(sk, {}))
+                _register_extgstates(p0.obj, needed_alpha_gs.get(sk, {}), needed_dash_gs.get(sk, {}))
+                _register_patterns(p0.obj, needed_patterns.get(sk, {}), pdf_out)
             elif sk in scene.form_xobj_paths:
                 fxo = _resolve_nested_xobject(
                     p0.obj, scene.form_xobj_paths[sk], pdf_out, clone_for_isolation=(scene.page_count > 1)
@@ -2496,7 +2740,8 @@ def export_recolored_pdf(
                         fxo.write(zlib.compress(rewritten, level=1), filter=pikepdf.Name("/FlateDecode"))
                     else:
                         fxo.write(rewritten)
-                    _register_alpha_extgstates(fxo, needed_alpha_gs.get(sk, {}))
+                    _register_extgstates(fxo, needed_alpha_gs.get(sk, {}), needed_dash_gs.get(sk, {}))
+                    _register_patterns(fxo, needed_patterns.get(sk, {}), pdf_out)
 
         mod_rasters = 0
         for sid, cs in scene.continuous_scales.items():
@@ -2511,14 +2756,37 @@ def export_recolored_pdf(
                         t_grid = scene.colorbar_lut_t[xo_key]
                         idx_grid = np.clip(np.round(t_grid * 255.0), 0, 255).astype(np.int32)
                         remapped_u8 = np.clip(np.round(lut[idx_grid] * 255.0), 0, 255).astype(np.uint8)
+                        for stale_k in ("/Filter", "/DecodeParms"):
+                            if stale_k in xo_target:
+                                del xo_target[stale_k]
                         xo_target.write(remapped_u8.tobytes())
                         xo_target["/ColorSpace"] = pikepdf.Name("/DeviceRGB")
                         xo_target["/BitsPerComponent"] = 8
                         mod_rasters += 1
 
+        if allow_fluorescence_safe_lut:
+            for ev in scene.evidence_regions:
+                if ev.mutability == "class1_fluorescence_lut":
+                    chain = [seg if seg.startswith("/") else f"/{seg}" for seg in ev.xobject_name.lstrip("/").split("/")]
+                    xo_f = _resolve_nested_xobject(p0.obj, chain, pdf_out, clone_for_isolation=(scene.page_count > 1))
+                    if xo_f is not None:
+                        rgb_f = _decode_pdf_image_rgb01(xo_f)
+                        if rgb_f is not None and test_fluorescence_bijective_identifiability(rgb_f)["identifiable"]:
+                            remapped_f = apply_bijective_fluorescence_lut(rgb_f)
+                            remapped_u8 = np.clip(np.round(remapped_f * 255.0), 0, 255).astype(np.uint8)
+                            for stale_k in ("/Filter", "/DecodeParms"):
+                                if stale_k in xo_f:
+                                    del xo_f[stale_k]
+                            xo_f.write(remapped_u8.tobytes())
+                            xo_f["/ColorSpace"] = pikepdf.Name("/DeviceRGB")
+                            xo_f["/BitsPerComponent"] = 8
+                            remapped_fluor_xobjs.append(ev.xobject_name)
+
         if verify:
             for ev in scene.evidence_regions:
                 if ev.mutability in ("class0_sacrosanct_evidence", "class1_fluorescence_lut"):
+                    if ev.xobject_name in remapped_fluor_xobjs:
+                        continue
                     chain = [seg if seg.startswith("/") else f"/{seg}" for seg in ev.xobject_name.lstrip("/").split("/")]
                     xo_c = _resolve_nested_xobject(p0.obj, chain, pdf_out, clone_for_isolation=False)
                     if xo_c is None:
@@ -2579,6 +2847,7 @@ def export_recolored_pdf(
     return out_bytes, {
         "g0_evidence_bit_identical": g0_pass,
         "g0_locked_objects": evidence_audit,
+        "remapped_fluorescence_xobjects": remapped_fluor_xobjs,
         "g6_geometry_hash_before": scene.geometry_hash_original,
         "g6_geometry_hash_after": geom_after,
         "g6_geometry_identical": g6_pass,
