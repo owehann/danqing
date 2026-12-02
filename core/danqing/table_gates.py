@@ -927,6 +927,241 @@ def check_bhatia_davis_bound(
     }
 
 
+def check_sprite_feasibility(
+    n: int,
+    mean: float,
+    sd: float,
+    min_val: int | float,
+    max_val: int | float,
+    decimals_mean: int = 2,
+    decimals_sd: int = 2,
+    max_iter: int = 2500,
+    seed: int = 42,
+) -> dict[str, Any]:
+    """Deterministic seeded SPRITE distribution feasibility check (Heathers et al., 2018) in pure numpy.
+
+    First verifies GRIM integer-sum feasibility for `N` bounded integers inside `[min_val, max_val]`,
+    then executes bounded integer-vector swap/perturbation hill-climbing to test whether ANY valid
+    integer dataset of size `N` can simultaneously achieve the reported rounded `mean` and `sd` (`ddof=1`).
+    """
+    n_i = int(n)
+    lo = int(math.ceil(float(min_val)))
+    hi = int(math.floor(float(max_val)))
+    m_val = float(mean)
+    sd_val = float(sd)
+    dec_m = int(decimals_mean)
+    dec_s = int(decimals_sd)
+    if n_i < 2 or lo >= hi or sd_val < 0.0 or dec_m < 0 or dec_s < 0 or not math.isfinite(m_val) or not math.isfinite(sd_val):
+        return {
+            "applicable": False,
+            "feasible": True,
+            "reason": None,
+            "n": n_i,
+            "reported_mean": m_val,
+            "reported_sd": sd_val,
+            "support": [lo, hi],
+            "iterations_used": 0,
+            "seed": seed,
+        }
+
+    tol_m = 0.5 * (10.0 ** (-dec_m)) + 1e-12
+    tol_s = 0.5 * (10.0 ** (-dec_s)) + 1e-12
+
+    def _matches(val: float, target: float, dec: int, tol: float) -> bool:
+        if abs(val - target) <= tol:
+            return True
+        if round(val, dec) == round(target, dec):
+            return True
+        half_up = math.floor(val * (10.0**dec) + 0.5 + 1e-12) / (10.0**dec)
+        return abs(half_up - target) <= 1e-12
+
+    s_lo = max(n_i * lo, int(math.floor((m_val - tol_m) * n_i)) - 1)
+    s_hi = min(n_i * hi, int(math.ceil((m_val + tol_m) * n_i)) + 1)
+    cand_sums = [
+        s for s in range(s_lo, s_hi + 1)
+        if _matches(s / float(n_i), m_val, dec_m, tol_m)
+    ]
+    cand_sums.sort(key=lambda s: abs((s / float(n_i)) - m_val))
+
+    if not cand_sums:
+        return {
+            "applicable": True,
+            "feasible": False,
+            "reason": "SPRITE_INFEASIBLE",
+            "sub_reason": "grim_sum_infeasible",
+            "n": n_i,
+            "reported_mean": m_val,
+            "reported_sd": sd_val,
+            "support": [lo, hi],
+            "decimals_mean": dec_m,
+            "decimals_sd": dec_s,
+            "iterations_used": 0,
+            "seed": seed,
+            "witness_summary": None,
+        }
+
+    def _concentrated_vec(total_s: int) -> np.ndarray:
+        q, r = divmod(total_s, n_i)
+        v = np.full(n_i, q, dtype=np.int64)
+        if r > 0:
+            v[:r] += 1
+        return v
+
+    def _extremal_vec(total_s: int) -> np.ndarray:
+        v = np.full(n_i, lo, dtype=np.int64)
+        rem = total_s - n_i * lo
+        span = hi - lo
+        k_hi = rem // span
+        left = rem % span
+        if k_hi > 0:
+            v[:k_hi] = hi
+        if k_hi < n_i and left > 0:
+            v[k_hi] = lo + left
+        return v
+
+    def _random_sum_vec(total_s: int, rng_obj: np.random.Generator) -> np.ndarray:
+        v = rng_obj.integers(lo, hi + 1, size=n_i, dtype=np.int64)
+        diff = int(total_s - int(np.sum(v)))
+        while diff != 0:
+            if diff > 0:
+                idx_c = np.flatnonzero(v < hi)
+                pick = int(rng_obj.choice(idx_c))
+                step = min(diff, int(hi - v[pick]))
+                v[pick] += step
+                diff -= step
+            else:
+                idx_c = np.flatnonzero(v > lo)
+                pick = int(rng_obj.choice(idx_c))
+                step = min(-diff, int(v[pick] - lo))
+                v[pick] -= step
+                diff += step
+        return v
+
+    rng = np.random.default_rng(int(seed))
+    total_iters = 0
+    budget_per_sum = max(200, int(max_iter) // max(1, min(len(cand_sums), 6)))
+
+    for total_s in cand_sums[:8]:
+        v_min_ss = _concentrated_vec(total_s)
+        v_max_ss = _extremal_vec(total_s)
+        min_ss = int(np.sum(v_min_ss * v_min_ss))
+        max_ss = int(np.sum(v_max_ss * v_max_ss))
+        mean_sq_term = (float(total_s) * float(total_s)) / float(n_i)
+        min_sd = math.sqrt(max(0.0, (min_ss - mean_sq_term) / float(n_i - 1)))
+        max_sd = math.sqrt(max(0.0, (max_ss - mean_sq_term) / float(n_i - 1)))
+
+        if _matches(min_sd, sd_val, dec_s, tol_s):
+            return {
+                "applicable": True,
+                "feasible": True,
+                "reason": None,
+                "n": n_i,
+                "reported_mean": m_val,
+                "reported_sd": sd_val,
+                "support": [lo, hi],
+                "decimals_mean": dec_m,
+                "decimals_sd": dec_s,
+                "iterations_used": total_iters,
+                "seed": seed,
+                "witness_summary": {"sum": int(total_s), "sd": round(min_sd, 6)},
+            }
+        if _matches(max_sd, sd_val, dec_s, tol_s):
+            return {
+                "applicable": True,
+                "feasible": True,
+                "reason": None,
+                "n": n_i,
+                "reported_mean": m_val,
+                "reported_sd": sd_val,
+                "support": [lo, hi],
+                "decimals_mean": dec_m,
+                "decimals_sd": dec_s,
+                "iterations_used": total_iters,
+                "seed": seed,
+                "witness_summary": {"sum": int(total_s), "sd": round(max_sd, 6)},
+            }
+        if sd_val + tol_s < min_sd - 1e-9 or sd_val - tol_s > max_sd + 1e-9:
+            continue
+
+        target_ss = (n_i - 1) * (sd_val * sd_val) + mean_sq_term
+        starts = [v_min_ss.copy(), v_max_ss.copy(), _random_sum_vec(total_s, rng)]
+        per_start = max(60, budget_per_sum // len(starts))
+
+        for vec in starts:
+            cur_ss = int(np.sum(vec * vec))
+            for _ in range(per_start):
+                total_iters += 1
+                cur_sd = math.sqrt(max(0.0, (float(cur_ss) - mean_sq_term) / float(n_i - 1)))
+                if _matches(cur_sd, sd_val, dec_s, tol_s):
+                    return {
+                        "applicable": True,
+                        "feasible": True,
+                        "reason": None,
+                        "n": n_i,
+                        "reported_mean": m_val,
+                        "reported_sd": sd_val,
+                        "support": [lo, hi],
+                        "decimals_mean": dec_m,
+                        "decimals_sd": dec_s,
+                        "iterations_used": total_iters,
+                        "seed": seed,
+                        "witness_summary": {"sum": int(total_s), "sd": round(cur_sd, 6)},
+                    }
+
+                inc_idx = np.flatnonzero(vec < hi)
+                dec_idx = np.flatnonzero(vec > lo)
+                if inc_idx.size == 0 or dec_idx.size == 0:
+                    break
+
+                # Evaluate a deterministic seeded batch of paired (+1, -1) moves preserving sum == total_s
+                n_probes = min(24, int(inc_idx.size * dec_idx.size))
+                cand_is = rng.choice(inc_idx, size=n_probes, replace=True)
+                cand_js = rng.choice(dec_idx, size=n_probes, replace=True)
+                best_pair: tuple[int, int, int] | None = None
+                best_err = abs(float(cur_ss) - target_ss) + 1e9
+
+                for ii_raw, jj_raw in zip(cand_is, cand_js):
+                    ii, jj = int(ii_raw), int(jj_raw)
+                    if ii == jj:
+                        continue
+                    new_ss = cur_ss + 2 * (int(vec[ii]) - int(vec[jj]) + 1)
+                    err = abs(float(new_ss) - target_ss)
+                    if err < best_err:
+                        best_err = err
+                        best_pair = (ii, jj, new_ss)
+
+                # If stuck in local parity/step plateau, take an exploratory random swap
+                if best_pair is None or (best_pair[2] == cur_ss and rng.random() < 0.7):
+                    ii = int(rng.choice(inc_idx))
+                    jj = int(rng.choice(dec_idx))
+                    if ii != jj:
+                        new_ss = cur_ss + 2 * (int(vec[ii]) - int(vec[jj]) + 1)
+                        vec[ii] += 1
+                        vec[jj] -= 1
+                        cur_ss = new_ss
+                else:
+                    ii, jj, new_ss = best_pair
+                    vec[ii] += 1
+                    vec[jj] -= 1
+                    cur_ss = new_ss
+
+    return {
+        "applicable": True,
+        "feasible": False,
+        "reason": "SPRITE_INFEASIBLE",
+        "sub_reason": "no_bounded_integer_vector_matches_mean_sd",
+        "n": n_i,
+        "reported_mean": m_val,
+        "reported_sd": sd_val,
+        "support": [lo, hi],
+        "decimals_mean": dec_m,
+        "decimals_sd": dec_s,
+        "iterations_used": total_iters,
+        "seed": seed,
+        "witness_summary": None,
+    }
+
+
 def _infer_bounded_support(row_lbl: str, h_low: str, mean_val: float, cell: str) -> tuple[float, float] | None:
     """Conservatively infer explicit natural support [m, M] from row/column labels without false triggers."""
     text = f"{row_lbl} {h_low}".lower()
@@ -1060,6 +1295,8 @@ def audit_source_free_published_table(
     agrimmer_inconsistencies: list[dict[str, Any]] = []
     bhatia_davis_checked = 0
     bhatia_davis_inconsistencies: list[dict[str, Any]] = []
+    sprite_checked = 0
+    sprite_inconsistencies: list[dict[str, Any]] = []
     pct_checked = 0
     pct_inconsistencies: list[dict[str, Any]] = []
     statcheck_checked = 0
@@ -1189,6 +1426,46 @@ def audit_source_free_published_table(
                                 if not bd_res["consistent"]:
                                     bhatia_davis_inconsistencies.append({"row": r_i, "col": c_i, "cell": cell, **bd_res})
 
+                            is_int_bound = (
+                                abs(sup[0] - round(sup[0])) < 1e-9
+                                and abs(sup[1] - round(sup[1])) < 1e-9
+                                and (sup[1] - sup[0]) >= 1.0
+                            )
+                            is_pct_or_ratio = (
+                                "%" in cell
+                                or "percent" in row_lbl
+                                or "percent" in h_low
+                                or any(w in f"{row_lbl} {h_low}" for w in ("proportion", "auroc", "auprc", "auc", "dice", "jaccard"))
+                            )
+                            is_discrete_domain = (
+                                is_int_var
+                                or any(k in f"{row_lbl} {h_low}" for k in ("apgar", "glasgow", "gcs", "mmse"))
+                                or ((sup[1] - sup[0]) <= 30.0 and not any(cw in row_lbl for cw in _CONTINUOUS_EXCLUDE_WORDS))
+                            )
+                            if (
+                                is_int_bound
+                                and not is_pct_or_ratio
+                                and is_discrete_domain
+                                and explicit_k is None
+                                and eff_n is not None
+                                and 3 <= eff_n <= 200
+                            ):
+                                sp_res = check_sprite_feasibility(
+                                    eff_n,
+                                    mean_v,
+                                    sd_v,
+                                    int(round(sup[0])),
+                                    int(round(sup[1])),
+                                    decimals_mean=_infer_decimal_places(mean_tok),
+                                    decimals_sd=_infer_decimal_places(sd_tok),
+                                )
+                                if sp_res["applicable"]:
+                                    sprite_checked += 1
+                                    if not sp_res["feasible"]:
+                                        sprite_inconsistencies.append(
+                                            {"rule": "SPRITE_INFEASIBLE", "row": r_i, "col": c_i, "cell": cell, **sp_res}
+                                        )
+
         if explicit_k is None and row_arms:
             row_has_fail = any(x["row"] == r_i for x in grim_inconsistencies) or any(x["row"] == r_i for x in agrimmer_inconsistencies)
             if row_has_fail:
@@ -1260,6 +1537,7 @@ def audit_source_free_published_table(
         len(grim_inconsistencies)
         + len(agrimmer_inconsistencies)
         + len(bhatia_davis_inconsistencies)
+        + len(sprite_inconsistencies)
         + len(pct_inconsistencies)
         + len(statcheck_inconsistencies)
     )
@@ -1274,6 +1552,8 @@ def audit_source_free_published_table(
         "agrimmer_subscale_rationalized_count": agrimmer_subscale,
         "bhatia_davis_checked": bhatia_davis_checked,
         "bhatia_davis_inconsistencies": bhatia_davis_inconsistencies,
+        "sprite_checked": sprite_checked,
+        "sprite_inconsistencies": sprite_inconsistencies,
         "count_pct_checked": pct_checked,
         "count_pct_inconsistencies": pct_inconsistencies,
         "statcheck_checked": statcheck_checked,

@@ -34,6 +34,7 @@ from .cross_modal_forensics import (
     parse_jats_xml_tables,
     parse_latex_tabular_to_grid,
 )
+from .image_forensics import audit_image_duplications
 from .pdf_engine import export_recolored_pdf, parse_pdf_scene
 from .solver import (
     evaluate_gates,
@@ -510,6 +511,32 @@ def audit_manuscript_bundle(
                 }
             )
 
+        # Automated Pass M3 sub-audit: embedded micrograph/blot image duplication forensics (P3-1)
+        raster_exts = {".png", ".tif", ".tiff", ".jpg", ".jpeg"}
+        standalone_rasters = [
+            p for p in sorted(work_dir.rglob("*"))
+            if p.is_file() and p.suffix.lower() in raster_exts and not _skip_out(p)
+        ]
+        pdf_fig_paths = [vp for vp, kind, _ in scenes_by_id.values() if kind == "pdf"]
+        img_audit_targets = [*pdf_fig_paths, *standalone_rasters]
+        img_audit = (
+            audit_image_duplications(img_audit_targets, page_index=-1)
+            if img_audit_targets
+            else {
+                "status": "NO_ELIGIBLE_RASTERS",
+                "clean": True,
+                "rasters_scanned": 0,
+                "rasters_eligible": 0,
+                "rasters_filtered_out": 0,
+                "pages_scanned": 0,
+                "cv2_orb_available": False,
+                "n_findings": 0,
+                "findings": [],
+            }
+        )
+        if int(img_audit["n_findings"]) > 0:
+            all_figs_pass = False
+
         # Pass M4: Tables & Prose Forensics
         tables_found: list[dict[str, Any]] = []
         prose_blobs: list[str] = []
@@ -587,6 +614,7 @@ def audit_manuscript_bundle(
         pass_m3 = {
             "passed": bool(all_figs_pass),
             "figures": fig_audit_rows,
+            "image_forensics": img_audit,
         }
         pass_m4 = {
             "passed": bool(total_tbl_anoms == 0),
@@ -635,7 +663,11 @@ def audit_manuscript_bundle(
             gates={
                 "M1_cross_figure_homology": {"passed": pass_m1["passed"], "shared_labels": len(shared_labels)},
                 "M2_stage2_typography": {"passed": pass_m2["passed"], "collapsed_lt5pt": collapsed_n},
-                "M3_figure_g0_g6_5axis": {"passed": pass_m3["passed"], "figures": len(fig_audit_rows)},
+                "M3_figure_g0_g6_5axis": {
+                    "passed": pass_m3["passed"],
+                    "figures": len(fig_audit_rows),
+                    "image_duplications": int(img_audit["n_findings"]),
+                },
                 "M4_table_and_prose_forensics": {"passed": pass_m4["passed"], "anomalies": total_tbl_anoms},
                 "M5_cross_modal_triangulation": {"passed": pass_m5["passed"], "contradictions": cm_contradictions},
             },
@@ -643,6 +675,7 @@ def audit_manuscript_bundle(
                 "shared_entities_n": len(shared_labels),
                 "typography_collapsed_n": collapsed_n,
                 "figures_n": len(fig_audit_rows),
+                "image_duplications_n": int(img_audit["n_findings"]),
                 "tables_n": len(tbl_results),
                 "cross_modal_pairs_n": len(cm_results),
             },

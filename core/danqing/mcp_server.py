@@ -20,12 +20,14 @@ from typing import Any
 from PIL import Image
 
 from .certificate import build_fidelity_certificate, verify_fidelity_certificate
-from .cross_modal_forensics import audit_cross_modal_bundle
+from .cross_modal_forensics import audit_cross_modal_bundle, audit_source_data_figure_roundtrip
 from .exporter import (
     generate_change_report_csv,
     generate_python_mpl_snippet,
     generate_r_ggplot_snippet,
 )
+from .external_oracles import compile_layout_typst_adapter
+from .image_forensics import audit_image_duplications
 from .layout.compiler import TypographyConfig, compile_modular_scene
 from .layout.exporter import render_scene_pdf, render_scene_svg
 from .layout.gates import run_layout_gates
@@ -159,6 +161,16 @@ TOOLS: list[dict[str, Any]] = [
                     "type": "integer",
                     "description": "Zero-based page index for multi-page PDFs (default 0).",
                     "default": 0,
+                },
+                "audit_images": {
+                    "type": "boolean",
+                    "description": "If true, run P3-1 micrograph/blot duplication & partial-overlap forensics.",
+                    "default": False,
+                },
+                "all_pages": {
+                    "type": "boolean",
+                    "description": "If true, audit embedded rasters across all pages of a multi-page PDF.",
+                    "default": False,
                 },
             },
             "required": ["file_path"],
@@ -312,6 +324,11 @@ TOOLS: list[dict[str, Any]] = [
                     "enum": ["auto_bento", "uniform_grid"],
                     "default": "auto_bento",
                 },
+                "backend": {
+                    "type": "string",
+                    "enum": ["pdf", "typst"],
+                    "default": "pdf",
+                },
                 "write_certificate": {"type": "boolean", "default": True},
             },
             "required": ["panel_paths", "output_path"],
@@ -460,6 +477,8 @@ TOOLS: list[dict[str, Any]] = [
                 "table_path": {"type": "string", "description": "Path to .csv, .tsv, or .xlsx published table."},
                 "caption_text": {"type": "string", "default": ""},
                 "page_index": {"type": "integer", "default": 0},
+                "source_data_mode": {"type": "boolean", "default": False},
+                "all_pages": {"type": "boolean", "default": False},
             },
             "required": ["figure_path", "table_path"],
         },
@@ -670,16 +689,43 @@ def _featured_palettes() -> list[dict[str, Any]]:
     return out
 
 
-def _inspect_figure_dict(path: Path, page_index: int = 0) -> dict[str, Any]:
+def _inspect_figure_dict(
+    path: Path,
+    page_index: int = 0,
+    *,
+    audit_images: bool = False,
+    all_pages: bool = False,
+) -> dict[str, Any]:
     p = path.expanduser().resolve()
-    kind, scene = _parse_any_scene(p, page_index)
+    ext = p.suffix.lower()
+    if ext not in (".pdf", ".svg") and audit_images:
+        img_aud = audit_image_duplications(p, page_index=-1 if all_pages else page_index)
+        return {
+            "file_path": str(p),
+            "filename": p.name,
+            "kind": ext.lstrip(".") or "raster",
+            "page_index": page_index,
+            "panels": [],
+            "element_count": 0,
+            "elements": [],
+            "continuous_scale_count": 0,
+            "protected_raw_image_count": img_aud["rasters_scanned"],
+            "diagnostics": {
+                "colorblind_deutan_safe": True,
+                "min_de2000_deutan": 99.0,
+            },
+            "image_forensics": img_aud,
+        }
+
+    eff_page = 0 if page_index < 0 else page_index
+    kind, scene = _parse_any_scene(p, eff_page)
     orig_map = {eid: ent.original_hex for eid, ent in scene.entities.items()}
     gates = evaluate_gates(scene.entities, orig_map, "panel_scoped")
-    return {
+    out: dict[str, Any] = {
         "file_path": str(p),
         "filename": p.name,
         "kind": kind,
-        "page_index": page_index,
+        "page_index": eff_page,
         "panels": [pb.panel_id for pb in scene.panels],
         "element_count": len(scene.entities),
         "elements": [
@@ -698,6 +744,10 @@ def _inspect_figure_dict(path: Path, page_index: int = 0) -> dict[str, Any]:
             "min_de2000_deutan": round(float(gates.get("min_de2000_deutan", 99.0)), 2),
         },
     }
+    if audit_images:
+        img_page = -1 if (all_pages or page_index < 0) else page_index
+        out["image_forensics"] = audit_image_duplications(p, page_index=img_page)
+    return out
 
 
 def _computed_table_to_export_payload(
@@ -824,7 +874,12 @@ def execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
     if name == "danqing_inspect_figure":
         p = Path(str(args["file_path"])).expanduser().resolve()
-        res = _inspect_figure_dict(p, int(args.get("page_index", 0)))
+        res = _inspect_figure_dict(
+            p,
+            int(args.get("page_index", 0)),
+            audit_images=bool(args.get("audit_images", False)),
+            all_pages=bool(args.get("all_pages", False)),
+        )
         res["view"] = "inspect"
         return res
 
@@ -1105,12 +1160,23 @@ def execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
 
         out_p = Path(str(args["output_path"])).expanduser().resolve()
         out_p.parent.mkdir(parents=True, exist_ok=True)
-        if out_p.suffix.lower() == ".svg":
-            out_p.write_text(render_scene_svg(compiled_scene), encoding="utf-8")
+        backend = str(args.get("backend") or "pdf").lower()
+        typst_info: dict[str, Any] | None = None
+        if backend == "typst":
+            typst_info = compile_layout_typst_adapter(compiled_scene, out_p, panel_paths=raw_paths)
+            cert_out_target = out_p if typst_info.get("compiled") else Path(typst_info["typ_preview_path"])
+            written_files = [str(cert_out_target)]
+            if typst_info.get("compiled") and typst_info["typ_preview_path"] != str(out_p):
+                written_files.append(str(typst_info["typ_preview_path"]))
+            cert_outputs = [{"role": "compiled_layout" if typst_info.get("compiled") else "typst_source", "path": str(cert_out_target)}]
         else:
-            out_p.write_bytes(render_scene_pdf(compiled_scene))
+            if out_p.suffix.lower() == ".svg":
+                out_p.write_text(render_scene_svg(compiled_scene), encoding="utf-8")
+            else:
+                out_p.write_bytes(render_scene_pdf(compiled_scene))
+            written_files = [str(out_p)]
+            cert_outputs = [{"role": "compiled_layout", "path": str(out_p)}]
 
-        written_files = [str(out_p)]
         gate_map = {
             f"{g['id']}_{g['name'].replace(' ', '_')}": {"passed": bool(g["passed"]), "metric": g["metric"]}
             for g in gates_res.get("gates") or []
@@ -1118,11 +1184,12 @@ def execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         cert = build_fidelity_certificate(
             "layout_compose",
             inputs=[{"role": f"panel_{i + 1}", "path": str(pp)} for i, pp in enumerate(raw_paths)],
-            outputs=[{"role": "compiled_layout", "path": str(out_p)}],
+            outputs=cert_outputs,
             gates=gate_map,
             diagnostics={
                 "journal_id": journal_id,
                 "layout_mode": layout_mode,
+                "backend": backend,
                 "font_metrics_backend": get_font_metrics_backend(),
                 "width_mm": compiled_scene.width_mm,
                 "height_mm": compiled_scene.height_mm,
@@ -1138,9 +1205,10 @@ def execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             cert_path_str = str(cert_p)
             written_files.append(cert_path_str)
 
-        return {
+        res_payload: dict[str, Any] = {
             "view": "layout_compile",
             "journal_id": journal_id,
+            "backend": backend,
             "output_path": str(out_p),
             "certificate_path": cert_path_str,
             "written_files": written_files,
@@ -1148,6 +1216,9 @@ def execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "layout_gates": gates_res,
             "fidelity_certificate": cert,
         }
+        if typst_info is not None:
+            res_payload["typst_adapter"] = typst_info
+        return res_payload
 
     if name == "danqing_compile_table":
         in_p = Path(str(args["input_path"])).expanduser().resolve()
@@ -1270,6 +1341,10 @@ def execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             raise FileNotFoundError(f"Figure not found: {fig_p}")
         if not tbl_p.is_file():
             raise FileNotFoundError(f"Table not found: {tbl_p}")
+        all_pages = bool(args.get("all_pages", False))
+        p_idx = -1 if all_pages else int(args.get("page_index", 0))
+        if bool(args.get("source_data_mode", False)) or tbl_p.suffix.lower() == ".zip":
+            return audit_source_data_figure_roundtrip(fig_p, tbl_p, page_index=p_idx)
         snap = parse_tabular_bytes(tbl_p.read_bytes(), tbl_p.name)
         headers = [str(c) for c in (snap.grid[0] if snap.grid else [])]
         body = [[str(c) for c in row] for row in snap.grid[1:]] if len(snap.grid) >= 2 else []
@@ -1278,8 +1353,8 @@ def execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             fig_p.name,
             headers,
             body,
-            caption_text=str(args.get("caption_text") or ""),
-            page_index=int(args.get("page_index", 0)),
+            caption_or_text=str(args.get("caption_text") or ""),
+            page_index=0 if p_idx < 0 else p_idx,
         )
 
     if name in ("danqing_audit_manuscript", "danqing_compile_manuscript"):

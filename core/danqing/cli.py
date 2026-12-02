@@ -9,10 +9,33 @@ import sys
 from pathlib import Path
 from typing import Sequence
 
-from .certificate import verify_fidelity_certificate
+from .certificate import (
+    build_defect_ticket_bundle,
+    extract_defect_findings_from_report,
+    verify_fidelity_certificate,
+)
 from .mcp_server import execute_tool
 from .table_gates import audit_source_free_published_table
 from .table_studio import parse_tabular_bytes
+
+
+def _maybe_emit_defect_tickets(
+    ticket_out_path: str,
+    *,
+    command: str,
+    report: dict,
+    evidence_path: str | Path,
+    project_id: str = "",
+) -> None:
+    if not ticket_out_path:
+        return
+    out_p = Path(ticket_out_path).expanduser().resolve()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    ev_p = Path(evidence_path)
+    proj = project_id or ev_p.stem or "danqing_project"
+    findings = extract_defect_findings_from_report(command, report, ev_p)
+    bundle = build_defect_ticket_bundle(proj, findings, ev_p, base_dir=out_p.parent)
+    out_p.write_text(json.dumps(bundle, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -32,8 +55,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ver.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
 
     p_insp = sub.add_parser("inspect", help="Inspect a vector PDF/SVG figure without mutating it")
-    p_insp.add_argument("file_path", type=str, help="Path to .pdf or .svg figure")
+    p_insp.add_argument("file_path", type=str, help="Path to .pdf, .svg, or raster image")
     p_insp.add_argument("--page-index", type=int, default=0, help="Zero-based page index for PDFs")
+    p_insp.add_argument("--audit-images", action="store_true", help="Run P3-1 micrograph/blot duplication forensics")
+    p_insp.add_argument("--all-pages", action="store_true", help="Scan all PDF pages during image duplication audit")
+    p_insp.add_argument("--emit-defect-tickets", default="", dest="emit_defect_tickets", help="Write Contract E suite.defect_ticket.v1.1 JSON")
     p_insp.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
 
     p_rec = sub.add_parser("recolor", help="Losslessly recolor a PDF/SVG figure + emit fidelity certificate")
@@ -57,22 +83,28 @@ def _build_parser() -> argparse.ArgumentParser:
 
     p_lay = sub.add_parser("compile-layout", help="Compile multiple panels into a Layout-Gated multi-panel figure")
     p_lay.add_argument("panel_paths", nargs="+", help="Ordered panel files (.pdf, .svg, .png, .tif)")
-    p_lay.add_argument("-o", "--output", required=True, dest="output_path", help="Destination .pdf or .svg file")
+    p_lay.add_argument("-o", "--output", required=True, dest="output_path", help="Destination .pdf, .svg, or .typ file")
     p_lay.add_argument("--journal", default="nature_double", help="Journal preset (default: nature_double)")
     p_lay.add_argument("--layout-mode", default="auto_bento", choices=["auto_bento", "uniform_grid"])
+    p_lay.add_argument("--backend", default="pdf", choices=["pdf", "typst"], help="Rendering backend (pdf or optional typst adapter)")
     p_lay.add_argument("--no-cert", action="store_true")
 
-    p_tbl = sub.add_parser("audit-table", help="Audit a published table (GRIM, k-item Analytic-GRIMMER, Bhatia-Davis, statcheck)")
+    p_tbl = sub.add_parser("audit-table", help="Audit a published table (GRIM, k-item Analytic-GRIMMER, SPRITE, Bhatia-Davis, statcheck)")
     p_tbl.add_argument("table_path", type=str, help="Path to published .csv, .tsv, or .xlsx table")
     p_tbl.add_argument("--raw-path", default="", help="Optional raw source table for T0-T5 conservation checks")
     p_tbl.add_argument("--footnotes", default="", help="Optional caption/footnote prose for statcheck")
+    p_tbl.add_argument("--emit-defect-tickets", default="", dest="emit_defect_tickets", help="Write Contract E suite.defect_ticket.v1.1 JSON")
     p_tbl.add_argument("--fail-on-anomaly", action="store_true", help="Exit non-zero if anomalies are detected")
 
-    p_cm = sub.add_parser("audit-cross-modal", help="Audit figure-table-text consistency (CM1-CM3)")
+    p_cm = sub.add_parser("audit-cross-modal", help="Audit figure-table-text consistency (CM1-CM4)")
     p_cm.add_argument("figure_path", type=str, help="Path to .pdf or .svg figure")
-    p_cm.add_argument("table_path", type=str, help="Path to .csv, .tsv, or .xlsx table")
+    p_cm.add_argument("table_path", type=str, help="Path to .csv, .tsv, .xlsx, or .zip Source Data table")
     p_cm.add_argument("--caption", default="", help="Optional figure/table caption prose")
     p_cm.add_argument("--page-index", type=int, default=0)
+    p_cm.add_argument("--source-data-mode", action="store_true", help="Run P3-2 CM4 Source Data round-trip verification")
+    p_cm.add_argument("--all-pages", action="store_true", help="Scan all pages of multi-page PDFs")
+    p_cm.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    p_cm.add_argument("--emit-defect-tickets", default="", dest="emit_defect_tickets", help="Write Contract E suite.defect_ticket.v1.1 JSON")
     p_cm.add_argument("--fail-on-anomaly", action="store_true", help="Exit non-zero if contradictions are detected")
 
     p_ms = sub.add_parser("audit-manuscript", help="Audit a manuscript directory or .zip/.tar.gz archive (Passes M1-M5)")
@@ -80,6 +112,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ms.add_argument("-o", "--output", default="", dest="output_dir", help="Output directory for report, patch & passport")
     p_ms.add_argument("--palette", default="cns_harmony_lineage")
     p_ms.add_argument("--allow-fluorescence-lut", action="store_true")
+    p_ms.add_argument("--emit-defect-tickets", default="", dest="emit_defect_tickets", help="Write Contract E suite.defect_ticket.v1.1 JSON")
     p_ms.add_argument("--fail-on-anomaly", action="store_true", help="Exit non-zero if any gate M1-M5 fails")
 
     p_msc = sub.add_parser("compile-manuscript", help="Audit + losslessly compile all figures in a manuscript bundle")
@@ -116,16 +149,31 @@ def main(argv: Sequence[str] | None = None) -> int:
     if ns.command == "inspect":
         res = execute_tool(
             "danqing_inspect_figure",
-            {"file_path": ns.file_path, "page_index": ns.page_index},
+            {
+                "file_path": ns.file_path,
+                "page_index": ns.page_index,
+                "audit_images": bool(ns.audit_images),
+                "all_pages": bool(ns.all_pages),
+            },
+        )
+        _maybe_emit_defect_tickets(
+            ns.emit_defect_tickets,
+            command="inspect",
+            report=res,
+            evidence_path=ns.file_path,
         )
         if ns.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         else:
             diag = res["diagnostics"]
+            extra = ""
+            if "image_forensics" in res:
+                imf = res["image_forensics"]
+                extra = f" image_audit={imf['status']} dup_findings={imf['n_findings']}"
             print(
                 f"{res['filename']} | panels={len(res['panels'])} elements={res['element_count']} "
                 f"scales={res['continuous_scale_count']} protected_rasters={res['protected_raw_image_count']} "
-                f"deutan_safe={diag['colorblind_deutan_safe']} min_de_deutan={diag['min_de2000_deutan']}"
+                f"deutan_safe={diag['colorblind_deutan_safe']} min_de_deutan={diag['min_de2000_deutan']}{extra}"
             )
         return 0
 
@@ -155,6 +203,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "output_path": ns.output_path,
                 "journal_id": ns.journal,
                 "layout_mode": ns.layout_mode,
+                "backend": ns.backend,
                 "write_certificate": not bool(ns.no_cert),
             },
         )
@@ -175,6 +224,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "compiled_body": body,
                 },
             )
+            _maybe_emit_defect_tickets(
+                ns.emit_defect_tickets,
+                command="audit-table",
+                report=res,
+                evidence_path=tbl_p,
+            )
             print(json.dumps(res, ensure_ascii=False, indent=2))
             if ns.fail_on_anomaly and not res.get("all_passed", True):
                 return 1
@@ -190,6 +245,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         headers = rows[0] if rows else []
         body = rows[1:] if len(rows) >= 2 else []
         res = audit_source_free_published_table(headers, body, ns.footnotes)
+        _maybe_emit_defect_tickets(
+            ns.emit_defect_tickets,
+            command="audit-table",
+            report=res,
+            evidence_path=tbl_p,
+        )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         if ns.fail_on_anomaly and int(res["total_anomalies"]) > 0:
             return 1
@@ -203,7 +264,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "table_path": ns.table_path,
                 "caption_text": ns.caption,
                 "page_index": ns.page_index,
+                "source_data_mode": bool(ns.source_data_mode),
+                "all_pages": bool(ns.all_pages),
             },
+        )
+        _maybe_emit_defect_tickets(
+            ns.emit_defect_tickets,
+            command="audit-cross-modal",
+            report=res,
+            evidence_path=ns.figure_path,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         if ns.fail_on_anomaly and not res.get("cross_modal_clean", True):
@@ -221,6 +290,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "allow_fluorescence_lut": bool(ns.allow_fluorescence_lut),
             },
         )
+        if ns.command == "audit-manuscript":
+            _maybe_emit_defect_tickets(
+                ns.emit_defect_tickets,
+                command="audit-manuscript",
+                report=res,
+                evidence_path=ns.target_path,
+            )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         if ns.fail_on_anomaly and not res.get("all_passes_clean", False):
             return 1

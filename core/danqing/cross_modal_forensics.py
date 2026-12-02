@@ -1,10 +1,13 @@
-"""Cross-Modal Figure-Table-Text Triangulation Forensics (`CM1`-`CM3`) for Danqing v3.0.
+"""Cross-Modal Figure-Table-Text Triangulation Forensics (`CM1`-`CM4`) for Danqing v3.0 / P3.
 
 Verifies quantitative conservation across vector figure geometry (PDF / SVG), companion
-summary tables (`Mean +/- SD`, `n`, `P`-value), and manuscript captions:
+summary tables (`Mean +/- SD`, `n`, `P`-value), raw Nature/eLife `Source Data` workbooks
+(`.xlsx`/`.csv`/`.tsv`/`.zip`), and manuscript captions:
   - CM1 (`sample_size_dot_conservation`): Replicate dot markers per group vs reported group N.
   - CM2 (`bar_magnitude_axis_conservation`): Least-squares Y-axis tick calibration vs bar heights & table means.
   - CM3 (`significance_bracket_p_conservation`): Figure bracket stars/annotations (`*..****`, `ns`, `P`) vs table P-values.
+  - CM4 (`source_data_figure_roundtrip`): Multi-sheet Source Data tables vs multi-page PDF/SVG boxplots,
+    bars, scatter points, and line / Kaplan-Meier polylines.
 """
 
 from __future__ import annotations
@@ -20,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+import openpyxl
 import pikepdf
 from lxml import etree
 
@@ -71,6 +75,10 @@ def _extract_pdf_primitives(pdf_bytes: bytes, page_index: int = 0) -> dict[str, 
         bars: list[dict[str, Any]] = []
         points: list[dict[str, Any]] = []
         lines: list[tuple[float, float, float, float]] = []
+        rect_boxes: list[dict[str, Any]] = []
+        h_segments: list[tuple[float, float, float]] = []
+        v_segments: list[tuple[float, float, float]] = []
+        polylines: list[list[tuple[float, float]]] = []
 
         def _mm(m1: tuple[float, float, float, float, float, float], m2: tuple[float, float, float, float, float, float]) -> tuple[float, float, float, float, float, float]:
             a1, b1, c1, d1, e1, f1 = m1
@@ -170,6 +178,10 @@ def _extract_pdf_primitives(pdf_bytes: bytes, page_index: int = 0) -> dict[str, 
                                 continue
                             # Check pure 2-point horizontal / vertical stroke segments
                             if len(sp) <= 4 and is_stroke and not is_fill:
+                                if w >= 3.0 and h <= 1.5 and len(sp) == 2:
+                                    h_segments.append((x0, 0.5 * (y0 + y1), x1))
+                                if h >= 3.0 and w <= 1.5 and len(sp) == 2:
+                                    v_segments.append((0.5 * (x0 + x1), y0, y1))
                                 if w >= 8.0 and h <= 2.0:
                                     lines.append((x0, 0.5 * (y0 + y1), x1, 0.5 * (y0 + y1)))
                                 elif len(sp) >= 3 and w >= 8.0 and h <= 24.0:
@@ -180,6 +192,15 @@ def _extract_pdf_primitives(pdf_bytes: bytes, page_index: int = 0) -> dict[str, 
                                         top_xs = [px for px, py, _ in sp if abs(py - top_y) <= 1.2]
                                         if len(top_xs) >= 2 and (max(top_xs) - min(top_xs)) >= 6.0:
                                             lines.append((min(top_xs), top_y, max(top_xs), top_y))
+
+                            # Capture stroked data / KM polylines (exclude closed 4-corner frames)
+                            if is_stroke and not is_fill and len(sp) >= 3:
+                                uniq_x_sp = len({round(x, 1) for x in xs})
+                                uniq_y_sp = len({round(y, 1) for y in ys})
+                                is_closed_rect = bool(sp[-1][2]) and len(sp) in (4, 5) and uniq_x_sp <= 3 and uniq_y_sp <= 3
+                                if not is_closed_rect and w >= 12.0 and (uniq_x_sp >= 3 or len(sp) >= 5):
+                                    polylines.append([(float(p[0]), float(p[1])) for p in sp])
+
                             if is_near_white:
                                 continue
                             # Compact scatter marker / dot detection
@@ -189,12 +210,24 @@ def _extract_pdf_primitives(pdf_bytes: bytes, page_index: int = 0) -> dict[str, 
                                 if len(sp) >= 6 or (max(w, h) <= 10.5 and not is_axis_box_frame):
                                     points.append({"cx": 0.5 * (x0 + x1), "cy": 0.5 * (y0 + y1), "r": 0.25 * (w + h), "bbox": (x0, y0, x1, y1)})
                                     continue
-                            # Rectangular bar candidate (filled rectangle inside page)
-                            if is_fill and w >= 5.0 and h >= 2.0 and w <= 0.45 * page_w and h <= 0.85 * page_h:
+                            # Rectangular box / bar candidate (filled or stroked rectangle inside page)
+                            if w >= 4.0 and h >= 1.5 and w <= 0.45 * page_w and h <= 0.85 * page_h:
                                 uniq_x = len({round(x, 1) for x in xs})
                                 uniq_y = len({round(y, 1) for y in ys})
-                                if uniq_x <= 3 and uniq_y <= 3:
-                                    bars.append({"bbox": (x0, y0, x1, y1), "cx": 0.5 * (x0 + x1), "y0": y0, "y1": y1, "w": w, "h": h})
+                                if uniq_x <= 3 and uniq_y <= 3 and len(sp) in (4, 5):
+                                    rect_rec = {
+                                        "bbox": (x0, y0, x1, y1),
+                                        "cx": 0.5 * (x0 + x1),
+                                        "y0": y0,
+                                        "y1": y1,
+                                        "w": w,
+                                        "h": h,
+                                        "is_fill": is_fill,
+                                        "is_stroke": is_stroke,
+                                    }
+                                    rect_boxes.append(rect_rec)
+                                    if is_fill and w >= 5.0 and h >= 2.0:
+                                        bars.append({"bbox": (x0, y0, x1, y1), "cx": 0.5 * (x0 + x1), "y0": y0, "y1": y1, "w": w, "h": h})
                     subpaths.clear()
                     cur_sub = []
                     clip_pending = False
@@ -208,7 +241,19 @@ def _extract_pdf_primitives(pdf_bytes: bytes, page_index: int = 0) -> dict[str, 
                             _walk_stream(xo, f_res, _mm(ctm, f_mat), depth + 1)  # type: ignore[arg-type]
 
         _walk_stream(page, page.get("/Resources"), (1.0, 0.0, 0.0, 1.0, 0.0, 0.0), 0)
-        return {"page_width": page_w, "page_height": page_h, "texts": texts, "bars": bars, "points": points, "lines": lines}
+        return {
+            "page_index": page_index,
+            "page_width": page_w,
+            "page_height": page_h,
+            "texts": texts,
+            "bars": bars,
+            "points": points,
+            "lines": lines,
+            "rect_boxes": rect_boxes,
+            "h_segments": h_segments,
+            "v_segments": v_segments,
+            "polylines": polylines,
+        }
 
 
 def _extract_svg_primitives(svg_bytes: bytes, filename: str) -> dict[str, Any]:
@@ -223,6 +268,10 @@ def _extract_svg_primitives(svg_bytes: bytes, filename: str) -> dict[str, Any]:
     bars: list[dict[str, Any]] = []
     points: list[dict[str, Any]] = []
     lines: list[tuple[float, float, float, float]] = []
+    rect_boxes: list[dict[str, Any]] = []
+    h_segments: list[tuple[float, float, float]] = []
+    v_segments: list[tuple[float, float, float]] = []
+    polylines: list[list[tuple[float, float]]] = []
 
     def _walk(el: etree._Element, mat: tuple[float, float, float, float, float, float]) -> None:
         if not isinstance(el.tag, str):
@@ -261,6 +310,10 @@ def _extract_svg_primitives(svg_bytes: bytes, filename: str) -> dict[str, Any]:
                 w, h = x1 - x0, y1 - y0
                 if w >= 8.0 and h <= 24.0:
                     lines.append((x0, y0, x1, y0))
+                if w >= 3.0 and h <= 1.5:
+                    h_segments.append((x0, 0.5 * (y0 + y1), x1))
+                if h >= 3.0 and w <= 1.5:
+                    v_segments.append((0.5 * (x0 + x1), y0, y1))
         for child in el:
             _walk(child, cur_m)
 
@@ -278,9 +331,23 @@ def _extract_svg_primitives(svg_bytes: bytes, filename: str) -> dict[str, Any]:
         ):
             points.append({"cx": 0.5 * (x0 + x1), "cy": 0.5 * (y0 + y1), "r": 0.25 * (w + h), "bbox": (x0, y0, x1, y1)})
         elif inst.fill_hex and not inst.is_line_only and w >= 5.0 and h >= 2.0 and w <= 0.45 * sc.width:
-            bars.append({"bbox": (x0, y0, x1, y1), "cx": 0.5 * (x0 + x1), "y0": y0, "y1": y1, "w": w, "h": h})
+            bar_rec = {"bbox": (x0, y0, x1, y1), "cx": 0.5 * (x0 + x1), "y0": y0, "y1": y1, "w": w, "h": h}
+            bars.append(bar_rec)
+            rect_boxes.append({**bar_rec, "is_fill": True, "is_stroke": bool(inst.stroke_hex)})
 
-    return {"page_width": sc.width, "page_height": sc.height, "texts": texts, "bars": bars, "points": points, "lines": lines}
+    return {
+        "page_index": 0,
+        "page_width": sc.width,
+        "page_height": sc.height,
+        "texts": texts,
+        "bars": bars,
+        "points": points,
+        "lines": lines,
+        "rect_boxes": rect_boxes,
+        "h_segments": h_segments,
+        "v_segments": v_segments,
+        "polylines": polylines,
+    }
 
 
 def _calibrate_all_yaxis_clusters(texts: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -1103,3 +1170,994 @@ def extract_manuscript_figure_table_pairs(
     finally:
         if tmp_ctx is not None:
             tmp_ctx.cleanup()
+
+
+# ---------------------------------------------------------------------------
+# P3-2: CM4 Multi-Chart Source Data (.xlsx/.csv/.tsv/.zip) <-> PDF Round-Trip
+# ---------------------------------------------------------------------------
+
+_NON_DATA_COL_NAMES = {
+    "id",
+    "sample",
+    "sample id",
+    "replicate",
+    "rep",
+    "subject",
+    "mouse",
+    "patient",
+    "index",
+    "row",
+    "no",
+    "no.",
+    "n",
+    "amino acid",
+    "residue",
+    "position",
+    "coord",
+    "coordinate",
+    "coordinates",
+    "genomic",
+    "locus",
+    "bin",
+    "rank",
+    "site",
+    "pos",
+}
+_NON_DATA_TOKEN_WORDS = {
+    "amino",
+    "residue",
+    "position",
+    "coord",
+    "coordinate",
+    "coordinates",
+    "genomic",
+    "locus",
+    "bin",
+    "index",
+    "rank",
+    "id",
+    "replicate",
+    "sample",
+}
+
+
+def _is_non_data_index_column(col_name: str, vals: list[float] | None = None) -> bool:
+    """Reject site/coordinate/index columns and strictly monotonic +1 integer sequences."""
+    cn_norm = _normalize_label(col_name)
+    if cn_norm in _NON_DATA_COL_NAMES:
+        return True
+    toks = set(cn_norm.split())
+    if toks & _NON_DATA_TOKEN_WORDS:
+        return True
+    if any(kw in cn_norm for kw in ("amino acid", "residue", "position", "coord", "genomic", "locus")):
+        return True
+    if vals is not None and len(vals) >= 5:
+        arr = np.asarray(vals, dtype=np.float64)
+        if np.all(np.abs(arr - np.rint(arr)) < 1e-9):
+            diffs = np.diff(np.rint(arr).astype(np.int64))
+            if diffs.size >= 4 and bool(np.all(diffs == 1)):
+                return True
+    return False
+_X_AXIS_COL_NAMES = {
+    "x",
+    "time",
+    "day",
+    "days",
+    "hour",
+    "hours",
+    "hr",
+    "hrs",
+    "min",
+    "minute",
+    "minutes",
+    "week",
+    "weeks",
+    "month",
+    "months",
+    "year",
+    "years",
+    "dose",
+    "conc",
+    "concentration",
+}
+
+
+def _cell_to_float(val: Any) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        fv = float(val)
+        return fv if math.isfinite(fv) else None
+    s = str(val).strip()
+    if not s or s.lower() in ("na", "nan", "null", "none", "-", "nd", "n/a"):
+        return None
+    return _parse_float_safe(s)
+
+
+def _extract_groups_from_sheet_rows(
+    raw_rows: list[list[Any]],
+    sheet_name: str,
+    source_name: str,
+) -> list[dict[str, Any]]:
+    """Scan messy Nature/eLife Source Data sheet rows to locate headers and extract numeric groups."""
+    if not raw_rows:
+        return []
+
+    # Split sheet into contiguous non-empty row blocks (handles stacked sub-tables & blank separators)
+    blocks: list[list[list[Any]]] = []
+    cur_blk: list[list[Any]] = []
+    for row in raw_rows:
+        has_content = any(c is not None and str(c).strip() != "" for c in row)
+        if has_content:
+            cur_blk.append(list(row))
+        elif cur_blk:
+            blocks.append(cur_blk)
+            cur_blk = []
+    if cur_blk:
+        blocks.append(cur_blk)
+
+    groups: list[dict[str, Any]] = []
+    for blk in blocks:
+        if len(blk) < 2:
+            continue
+        max_cols = max(len(r) for r in blk)
+        if max_cols == 0:
+            continue
+        norm_blk = [r + [None] * (max_cols - len(r)) for r in blk]
+
+        # Locate the header row: earliest row in top 15 with non-numeric header labels above >=2 numeric rows
+        header_idx: int | None = None
+        for r_i in range(min(len(norm_blk) - 1, 15)):
+            row = norm_blk[r_i]
+            non_empty = [c for c in row if c is not None and str(c).strip() != ""]
+            if len(non_empty) < 1:
+                continue
+            # Check if this row has text labels (not purely numeric)
+            text_cols = [
+                c_i for c_i, c in enumerate(row)
+                if c is not None and str(c).strip() != "" and _cell_to_float(c) is None
+            ]
+            if not text_cols:
+                continue
+            # Look at remaining rows below r_i: count columns with >= 2 numeric entries
+            data_below = norm_blk[r_i + 1 :]
+            num_cols_below = 0
+            for c_i in range(max_cols):
+                n_nums = sum(1 for dr in data_below if _cell_to_float(dr[c_i]) is not None)
+                if n_nums >= 2:
+                    num_cols_below += 1
+            if num_cols_below >= 1:
+                # Prefer a row with >=2 filled cells over a single-cell merged title banner
+                if len(non_empty) == 1 and r_i + 2 < len(norm_blk):
+                    nxt_non_empty = [c for c in norm_blk[r_i + 1] if c is not None and str(c).strip() != ""]
+                    if len(nxt_non_empty) >= 2:
+                        continue
+                header_idx = r_i
+                break
+
+        if header_idx is None:
+            continue
+
+        hdr_row = norm_blk[header_idx]
+        # Combine optional super-header row directly above header_idx (forward-filling merged group labels)
+        super_labels: list[str] = [""] * max_cols
+        if header_idx > 0:
+            above = norm_blk[header_idx - 1]
+            above_non_empty = [c for c in above if c is not None and str(c).strip() != ""]
+            if len(above_non_empty) >= 2 and all(_cell_to_float(c) is None for c in above_non_empty):
+                last_lbl = ""
+                for c_i in range(max_cols):
+                    v_ab = str(above[c_i]).strip() if above[c_i] is not None else ""
+                    if v_ab:
+                        last_lbl = v_ab
+                    super_labels[c_i] = last_lbl
+
+        col_names: list[str] = []
+        for c_i in range(max_cols):
+            h_txt = str(hdr_row[c_i]).strip() if hdr_row[c_i] is not None else ""
+            sup = super_labels[c_i]
+            if sup and h_txt and sup.lower() != h_txt.lower():
+                col_names.append(f"{sup} {h_txt}".strip())
+            else:
+                col_names.append(h_txt or sup or f"Col_{c_i + 1}")
+
+        data_rows = norm_blk[header_idx + 1 :]
+
+        # Detect optional X-axis column (e.g. Time/Day/Concentration)
+        x_col_idx: int | None = None
+        x_col_vals: list[float] | None = None
+        for c_i, cname in enumerate(col_names):
+            cn_norm = _normalize_label(cname)
+            if cn_norm in _X_AXIS_COL_NAMES:
+                c_nums = [_cell_to_float(r[c_i]) for r in data_rows]
+                if sum(1 for v in c_nums if v is not None) >= 2:
+                    x_col_idx = c_i
+                    x_col_vals = [v for v in c_nums if v is not None]
+                    break
+
+        # Detect tidy/long format: categorical grouping column with repeated labels + numeric column(s)
+        tidy_cat_col: int | None = None
+        for c_i, cname in enumerate(col_names):
+            if _is_non_data_index_column(cname) or c_i == x_col_idx:
+                continue
+            str_vals = [str(r[c_i]).strip() for r in data_rows if r[c_i] is not None and str(r[c_i]).strip() != ""]
+            if len(str_vals) >= 4 and all(_cell_to_float(sv) is None for sv in str_vals):
+                uniq = set(str_vals)
+                if 2 <= len(uniq) <= min(20, len(str_vals) // 2):
+                    tidy_cat_col = c_i
+                    break
+
+        def _make_group_rec(grp_name: str, vals: list[float], x_vals: list[float] | None = None) -> dict[str, Any]:
+            arr = np.asarray(vals, dtype=np.float64)
+            return {
+                "sheet": sheet_name,
+                "norm_sheet": _normalize_label(sheet_name),
+                "source_file": source_name,
+                "group": grp_name,
+                "norm_group": _normalize_label(grp_name),
+                "n": int(arr.size),
+                "min": float(np.min(arr)),
+                "q1": float(np.percentile(arr, 25)),
+                "median": float(np.median(arr)),
+                "q3": float(np.percentile(arr, 75)),
+                "max": float(np.max(arr)),
+                "mean": float(np.mean(arr)),
+                "sd": float(np.std(arr, ddof=1)) if arr.size >= 2 else 0.0,
+                "values": [float(v) for v in arr],
+                "x_values": x_vals,
+            }
+
+        if tidy_cat_col is not None:
+            for c_i, cname in enumerate(col_names):
+                if c_i == tidy_cat_col or c_i == x_col_idx or _is_non_data_index_column(cname):
+                    continue
+                by_cat: dict[str, list[float]] = {}
+                by_cat_x: dict[str, list[float]] = {}
+                for dr in data_rows:
+                    cat = str(dr[tidy_cat_col]).strip() if dr[tidy_cat_col] is not None else ""
+                    fv = _cell_to_float(dr[c_i])
+                    if cat and fv is not None:
+                        by_cat.setdefault(cat, []).append(fv)
+                        if x_col_idx is not None:
+                            xv = _cell_to_float(dr[x_col_idx])
+                            if xv is not None:
+                                by_cat_x.setdefault(cat, []).append(xv)
+                for cat, vals in by_cat.items():
+                    if len(vals) >= 2 and not _is_non_data_index_column(cname, vals):
+                        xv_list = by_cat_x.get(cat) if x_col_idx is not None and len(by_cat_x.get(cat, [])) == len(vals) else None
+                        groups.append(_make_group_rec(cat, vals, xv_list))
+            continue
+
+        # Wide format: each numeric column is a series/group
+        for c_i, cname in enumerate(col_names):
+            if c_i == x_col_idx:
+                continue
+            if _is_non_data_index_column(cname):
+                continue
+            vals: list[float] = []
+            paired_x: list[float] = []
+            for dr in data_rows:
+                fv = _cell_to_float(dr[c_i])
+                if fv is not None:
+                    vals.append(fv)
+                    if x_col_idx is not None:
+                        xv = _cell_to_float(dr[x_col_idx])
+                        if xv is not None:
+                            paired_x.append(xv)
+            if len(vals) >= 2 and not _is_non_data_index_column(cname, vals):
+                xv_use = paired_x if (x_col_idx is not None and len(paired_x) == len(vals)) else (x_col_vals if x_col_vals and len(x_col_vals) == len(vals) else None)
+                groups.append(_make_group_rec(cname, vals, xv_use))
+
+    return groups
+
+
+def _parse_source_data_tables(raw_bytes: bytes, filename: str) -> tuple[int, list[dict[str, Any]]]:
+    """Ingest `.xlsx`, `.csv`, `.tsv`, or `.zip` Nature/eLife Source Data workbooks."""
+    fname_low = (filename or "").lower()
+    sheets_parsed = 0
+    all_groups: list[dict[str, Any]] = []
+
+    if fname_low.endswith(".zip"):
+        with zipfile.ZipFile(io.BytesIO(raw_bytes), "r") as zf:
+            for info in sorted(zf.infolist(), key=lambda x: x.filename):
+                if info.is_dir():
+                    continue
+                bn = Path(info.filename).name
+                if "__MACOSX" in info.filename or bn.startswith("._"):
+                    continue
+                low_m = bn.lower()
+                if low_m.endswith((".xlsx", ".xlsm", ".csv", ".tsv")):
+                    s_n, grps = _parse_source_data_tables(zf.read(info.filename), bn)
+                    sheets_parsed += s_n
+                    all_groups.extend(grps)
+        return sheets_parsed, all_groups
+
+    if fname_low.endswith((".xlsx", ".xlsm")):
+        wb = openpyxl.load_workbook(io.BytesIO(raw_bytes), data_only=True, read_only=True)
+        try:
+            for sname in wb.sheetnames:
+                ws = wb[sname]
+                rows = [list(r) for r in ws.iter_rows(values_only=True)]
+                sheets_parsed += 1
+                all_groups.extend(_extract_groups_from_sheet_rows(rows, str(sname), filename))
+        finally:
+            wb.close()
+        return sheets_parsed, all_groups
+
+    if fname_low.endswith((".csv", ".tsv")):
+        delim = "\t" if fname_low.endswith(".tsv") else ","
+        text = raw_bytes.decode("utf-8", errors="ignore")
+        rows_c = list(csv.reader(io.StringIO(text), delimiter=delim))
+        sheets_parsed = 1
+        stem = Path(filename).stem
+        all_groups.extend(_extract_groups_from_sheet_rows(rows_c, stem, filename))
+        return sheets_parsed, all_groups
+
+    raise ValueError(f"Unsupported Source Data format: {filename!r}")
+
+
+def _calibrate_all_xaxis_clusters(texts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Identify all linear horizontal X-axis tick clusters across single- or multi-panel figures."""
+    num_items: list[dict[str, Any]] = []
+    for t in texts:
+        tok = t["text"].strip()
+        if not _NUM_TICK_RE.match(tok):
+            continue
+        v = _parse_float_safe(tok)
+        if v is None:
+            continue
+        num_items.append({**t, "val": v})
+    if len(num_items) < 3:
+        return []
+
+    num_items.sort(key=lambda it: it["cy"])
+    raw_clusters: list[dict[str, Any]] = []
+    for anchor in num_items:
+        yc = anchor["cy"]
+        cand = sorted(
+            [it for it in num_items if abs(it["cy"] - yc) <= 8.0],
+            key=lambda c: c["cx"],
+        )
+        dedup_ticks: list[dict[str, Any]] = []
+        for it in cand:
+            if dedup_ticks and abs(it["cx"] - dedup_ticks[-1]["cx"]) <= 4.0:
+                if abs(it["cy"] - yc) < abs(dedup_ticks[-1]["cy"] - yc):
+                    dedup_ticks[-1] = it
+                continue
+            dedup_ticks.append(it)
+        if len(dedup_ticks) < 3:
+            continue
+
+        # Split at horizontal subplot boundaries where tick values drop sharply (v_next < v_prev)
+        segments: list[list[dict[str, Any]]] = [[dedup_ticks[0]]]
+        for nxt in dedup_ticks[1:]:
+            if nxt["val"] < segments[-1][-1]["val"] - 1e-9:
+                segments.append([nxt])
+            else:
+                segments[-1].append(nxt)
+
+        for seg in segments:
+            if len(seg) < 3:
+                continue
+            xs = np.array([c["cx"] for c in seg], dtype=np.float64)
+            vs = np.array([c["val"] for c in seg], dtype=np.float64)
+            if np.ptp(xs) < 25.0 or np.ptp(vs) <= 1e-9:
+                continue
+            if not np.all(np.diff(vs) >= -1e-9):
+                continue
+            a, b = np.polyfit(xs, vs, 1)
+            pred = a * xs + b
+            ss_tot = float(np.sum((vs - np.mean(vs)) ** 2))
+            r2 = 1.0 - float(np.sum((vs - pred) ** 2)) / max(1e-12, ss_tot)
+            if r2 < 0.995:
+                continue
+            raw_clusters.append(
+                {
+                    "a": float(a),
+                    "b": float(b),
+                    "r2": round(r2, 6),
+                    "axis_y_top": min(c["bbox"][1] for c in seg),
+                    "min_val": float(np.min(vs)),
+                    "max_val": float(np.max(vs)),
+                    "x_min": float(np.min(xs)),
+                    "x_max": float(np.max(xs)),
+                    "n_ticks": len(seg),
+                    "axis_rank": len(seg) * 10.0 + r2,
+                }
+            )
+
+    deduped: list[dict[str, Any]] = []
+    for cl in sorted(raw_clusters, key=lambda c: (-c["axis_rank"], c["axis_y_top"])):
+        overlaps = any(
+            abs(cl["axis_y_top"] - ex["axis_y_top"]) <= 14.0
+            and min(cl["x_max"], ex["x_max"]) > max(cl["x_min"], ex["x_min"]) - 5.0
+            for ex in deduped
+        )
+        if not overlaps:
+            deduped.append(cl)
+    return deduped
+
+
+def _extract_panel_calibrated_primitives(
+    geom: dict[str, Any],
+    ax_y: dict[str, Any],
+    x_max_b: float,
+    ax_x: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Extract calibrated boxplots, bars, scatter groups, and line/KM polylines for one panel axis."""
+    a_y, b_y = ax_y["a"], ax_y["b"]
+    x_lo = ax_y["axis_x_right"] - 4.0
+    x_hi = x_max_b
+    y_lo = ax_y["y_min"] - 18.0
+    y_hi = ax_y["y_max"] + 18.0
+
+    texts = geom["texts"]
+    h_segs = geom.get("h_segments") or []
+    v_segs = geom.get("v_segments") or []
+    rect_boxes = [
+        r for r in (geom.get("rect_boxes") or [])
+        if r["bbox"][0] >= x_lo and r["bbox"][2] <= x_hi and r["y1"] >= y_lo and r["y0"] <= y_hi
+    ]
+
+    # Deduplicate overlapping fill+stroke rects at the same location
+    dedup_rects: list[dict[str, Any]] = []
+    for r in sorted(rect_boxes, key=lambda it: (not it.get("is_fill", False), -it["w"], -it["h"])):
+        if any(
+            abs(r["cx"] - ex["cx"]) <= 2.5 and abs(r["y0"] - ex["y0"]) <= 2.5 and abs(r["y1"] - ex["y1"]) <= 2.5
+            for ex in dedup_rects
+        ):
+            continue
+        dedup_rects.append(r)
+
+    # 1. Detect boxplot glyphs (box rect + interior median line and/or vertical whiskers)
+    boxplots: list[dict[str, Any]] = []
+    used_box_keys: set[tuple[float, float, float]] = set()
+    for r in dedup_rects:
+        bx0, by0, bx1, by1 = r["bbox"]
+        bw = r["w"]
+        med_cands = [
+            hs for hs in h_segs
+            if hs[0] <= bx0 + 0.35 * bw
+            and hs[2] >= bx1 - 0.35 * bw
+            and (hs[2] - hs[0]) >= 0.55 * bw
+            and (hs[2] - hs[0]) <= bw + 8.0
+            and (by0 + 0.5) <= hs[1] <= (by1 - 0.5)
+        ]
+        # Allow median line near top/bottom edge only if vertical whiskers are also attached
+        edge_med_cands = [
+            hs for hs in h_segs
+            if hs[0] <= bx0 + 0.35 * bw
+            and hs[2] >= bx1 - 0.35 * bw
+            and (hs[2] - hs[0]) >= 0.55 * bw
+            and (hs[2] - hs[0]) <= bw + 8.0
+            and (by0 - 0.5) <= hs[1] <= (by1 + 0.5)
+        ]
+        up_whiskers = [
+            vs for vs in v_segs
+            if abs(vs[0] - r["cx"]) <= max(3.5, 0.28 * bw)
+            and vs[2] >= by0 - 2.5
+            and vs[1] < by0 - 0.8
+        ]
+        lo_whiskers = [
+            vs for vs in v_segs
+            if abs(vs[0] - r["cx"]) <= max(3.5, 0.28 * bw)
+            and vs[1] <= by1 + 2.5
+            and vs[2] > by1 + 0.8
+        ]
+        has_whiskers = bool(up_whiskers or lo_whiskers)
+        if not med_cands and not (has_whiskers and edge_med_cands) and not (up_whiskers and lo_whiskers):
+            continue
+
+        used_box_keys.add((round(r["cx"], 1), round(by0, 1), round(by1, 1)))
+        y_med = med_cands[0][1] if med_cands else (edge_med_cands[0][1] if edge_med_cands else 0.5 * (by0 + by1))
+        y_w_top = min((w[1] for w in up_whiskers), default=by0)
+        y_w_bot = max((w[2] for w in lo_whiskers), default=by1)
+
+        q_a = a_y * by0 + b_y
+        q_b = a_y * by1 + b_y
+        q1_v, q3_v = min(q_a, q_b), max(q_a, q_b)
+        med_v = a_y * y_med + b_y
+        w_a = a_y * y_w_top + b_y
+        w_b = a_y * y_w_bot + b_y
+        w_min_v, w_max_v = min(w_a, w_b, q1_v), max(w_a, w_b, q3_v)
+
+        boxplots.append(
+            {
+                "cx": r["cx"],
+                "y0": by0,
+                "y1": by1,
+                "w": bw,
+                "q1": float(q1_v),
+                "median": float(med_v),
+                "q3": float(q3_v),
+                "whisker_min": float(w_min_v),
+                "whisker_max": float(w_max_v),
+            }
+        )
+    boxplots.sort(key=lambda bp: bp["cx"])
+
+    # Assign X-axis labels to boxplots (anchor at X-axis bottom `ax_y["y_max"]`, not box Q1 `bp["y1"]`)
+    if boxplots:
+        bp_axis_y = max(ax_y["y_max"], max(bp["y1"] for bp in boxplots))
+        bp_labels = _extract_group_labels_for_bars(
+            [{"cx": bp["cx"], "y0": bp["y0"], "y1": bp_axis_y, "w": bp["w"]} for bp in boxplots],
+            [t for t in texts if t["cx"] >= x_lo - 10.0 and t["cx"] <= x_hi + 10.0 and t["cy"] >= bp_axis_y - 6.0],
+        )
+        for bp, lbl in zip(boxplots, bp_labels):
+            bp["label"] = lbl
+            bp["norm_label"] = _normalize_label(lbl)
+
+    # 2. Extract bars (excluding rects already classified as boxplots)
+    cand_bars = [
+        b for b in _deduplicate_bars(geom["bars"], ax_y, x_max_bound=x_hi)
+        if (round(b["cx"], 1), round(b["y0"], 1), round(b["y1"], 1)) not in used_box_keys
+    ]
+    span_v = max(1e-6, abs(ax_y["max_val"] - ax_y["min_val"]))
+    has_zero = (ax_y["min_val"] - 0.05 * span_v) <= 0.0 <= (ax_y["max_val"] + 0.05 * span_v)
+    bar_lbls = _extract_group_labels_for_bars(cand_bars, texts)
+    calibrated_bars: list[dict[str, Any]] = []
+    for b, lbl in zip(cand_bars, bar_lbls):
+        v_top = a_y * b["y0"] + b_y
+        v_bot = a_y * b["y1"] + b_y
+        fv = v_top if has_zero else abs(v_top - v_bot)
+        calibrated_bars.append(
+            {
+                "cx": b["cx"],
+                "w": b["w"],
+                "value": float(fv),
+                "label": lbl,
+                "norm_label": _normalize_label(lbl),
+            }
+        )
+
+    # 3. Extract scatter points in panel
+    panel_pts = [
+        p for p in geom["points"]
+        if x_lo <= p["cx"] <= x_hi and y_lo <= p["cy"] <= y_hi
+    ]
+    calibrated_scatters: list[dict[str, Any]] = []
+    if panel_pts:
+        y_vals = [float(a_y * p["cy"] + b_y) for p in panel_pts]
+        x_vals = [float(ax_x["a"] * p["cx"] + ax_x["b"]) for p in panel_pts] if ax_x is not None else None
+        calibrated_scatters.append(
+            {
+                "n": len(panel_pts),
+                "y_min": float(min(y_vals)),
+                "y_max": float(max(y_vals)),
+                "y_mean": float(np.mean(y_vals)),
+                "y_median": float(np.median(y_vals)),
+                "x_min": float(min(x_vals)) if x_vals else None,
+                "x_max": float(max(x_vals)) if x_vals else None,
+                "x_mean": float(np.mean(x_vals)) if x_vals else None,
+                "points": panel_pts,
+            }
+        )
+
+    # 4. Extract line / step (Kaplan-Meier) polylines in panel
+    calibrated_polylines: list[dict[str, Any]] = []
+    for pl in geom.get("polylines") or []:
+        in_pts = [(px, py) for px, py in pl if x_lo <= px <= x_hi and y_lo <= py <= y_hi]
+        if len(in_pts) < 3:
+            continue
+        xs_pl = [p[0] for p in in_pts]
+        if (max(xs_pl) - min(xs_pl)) < 12.0:
+            continue
+        yv = [float(a_y * p[1] + b_y) for p in in_pts]
+        xv = [float(ax_x["a"] * p[0] + ax_x["b"]) for p in in_pts] if ax_x is not None else None
+        is_step = all(abs(in_pts[k + 1][0] - in_pts[k][0]) <= 0.8 or abs(in_pts[k + 1][1] - in_pts[k][1]) <= 0.8 for k in range(len(in_pts) - 1))
+        calibrated_polylines.append(
+            {
+                "n_vertices": len(in_pts),
+                "is_step_curve": is_step,
+                "y_min": float(min(yv)),
+                "y_max": float(max(yv)),
+                "y_start": float(yv[0]),
+                "y_end": float(yv[-1]),
+                "y_mean": float(np.mean(yv)),
+                "y_values": yv,
+                "x_values": xv,
+            }
+        )
+
+    # Nearby panel texts (for matching sheet/panel names)
+    panel_texts = [
+        t["text"] for t in texts
+        if (x_lo - 35.0) <= t["cx"] <= (x_hi + 20.0) and (y_lo - 25.0) <= t["cy"] <= (y_hi + 30.0)
+        and not _NUM_TICK_RE.match(t["text"].strip())
+    ]
+
+    return {
+        "page_index": int(geom.get("page_index", 0)),
+        "ax_y": ax_y,
+        "ax_x": ax_x,
+        "boxplots": boxplots,
+        "bars": calibrated_bars,
+        "scatters": calibrated_scatters,
+        "polylines": calibrated_polylines,
+        "panel_text_blob": _normalize_label(" ".join(panel_texts)),
+    }
+
+
+def audit_source_data_figure_roundtrip(
+    figure_input: str | Path | bytes,
+    source_data_input: str | Path | bytes,
+    *,
+    filename: str = "",
+    source_filename: str = "",
+    page_index: int = -1,
+) -> dict[str, Any]:
+    """CM4: Multi-sheet Source Data (.xlsx/.csv/.tsv/.zip) <-> multi-page PDF/SVG round-trip verification."""
+    if isinstance(figure_input, (bytes, bytearray)):
+        fig_bytes = bytes(figure_input)
+        fig_name = filename or "figure.pdf"
+    else:
+        fp = Path(figure_input).expanduser().resolve()
+        if not fp.is_file():
+            raise FileNotFoundError(f"Figure not found: {fp}")
+        fig_bytes = fp.read_bytes()
+        fig_name = filename or fp.name
+
+    if isinstance(source_data_input, (bytes, bytearray)):
+        sd_bytes = bytes(source_data_input)
+        sd_name = source_filename or "source_data.xlsx"
+    else:
+        sp = Path(source_data_input).expanduser().resolve()
+        if not sp.is_file():
+            raise FileNotFoundError(f"Source Data file not found: {sp}")
+        sd_bytes = sp.read_bytes()
+        sd_name = source_filename or sp.name
+
+    sheets_parsed, source_groups = _parse_source_data_tables(sd_bytes, sd_name)
+
+    # Extract geometry across single or all pages
+    pages_geom: list[dict[str, Any]] = []
+    if fig_name.lower().endswith(".svg") or fig_bytes.lstrip().startswith((b"<svg", b"<?xml")):
+        pages_geom.append(_extract_svg_primitives(fig_bytes, fig_name))
+    else:
+        with pikepdf.open(io.BytesIO(fig_bytes)) as pdf:
+            n_pages = len(pdf.pages)
+        p_indices = list(range(n_pages)) if page_index < 0 else ([page_index] if 0 <= page_index < n_pages else [])
+        for p_idx in p_indices:
+            pages_geom.append(_extract_pdf_primitives(fig_bytes, page_index=p_idx))
+
+    pages_scanned = len(pages_geom)
+    multi_page_strict = bool(pages_scanned > 1 and page_index < 0)
+
+    # In multi-page PDF mode, restrict evaluation to pages matching Figure X / figure supplement Y in `sd_name`
+    pages_eval = pages_geom
+    if multi_page_strict and sd_name:
+        m_fig_id = re.search(
+            r"fig(?:ure)?[\s._-]*(\d+)(?:[\s._-]*fig(?:ure)?[\s._-]*supp(?:lement)?[\s._-]*(\d+)|[\s._-]*s(\d+))?",
+            sd_name,
+            re.I,
+        )
+        if m_fig_id:
+            fig_num = m_fig_id.group(1)
+            supp_num = m_fig_id.group(2) or m_fig_id.group(3)
+            matched_pages: list[dict[str, Any]] = []
+            for pg in pages_geom:
+                pg_txt = " ".join(str(t.get("text") or "") for t in pg["texts"])
+                if supp_num:
+                    if re.search(
+                        rf"\bfig(?:ure)?\.?\s*{re.escape(fig_num)}\b[^\n]{{0,60}}\bsupp(?:lement)?\s*{re.escape(supp_num)}\b",
+                        pg_txt,
+                        re.I,
+                    ):
+                        matched_pages.append(pg)
+                else:
+                    if re.search(rf"\bfig(?:ure)?\.?\s*{re.escape(fig_num)}\b", pg_txt, re.I) and not re.search(
+                        rf"\bfig(?:ure)?\.?\s*{re.escape(fig_num)}\b[^\n]{{0,40}}\bsupp(?:lement)?\b",
+                        pg_txt,
+                        re.I,
+                    ):
+                        matched_pages.append(pg)
+            if matched_pages:
+                pages_eval = matched_pages
+
+    panels: list[dict[str, Any]] = []
+    for pg in pages_eval:
+        y_clusters = _calibrate_all_yaxis_clusters(pg["texts"])
+        x_clusters = _calibrate_all_xaxis_clusters(pg["texts"])
+        for ax_y in y_clusters:
+            x_max_b = min(
+                (
+                    o["axis_x_right"] - 10.0
+                    for o in y_clusters
+                    if o["axis_x_right"] > ax_y["axis_x_right"] + 25.0
+                    and min(ax_y["y_max"], o["y_max"]) > max(ax_y["y_min"], o["y_min"]) - 15.0
+                ),
+                default=pg["page_width"] + 10.0,
+            )
+            # Match nearest X-axis cluster under/overlapping this panel
+            ax_x = None
+            cand_xs = [
+                xc for xc in x_clusters
+                if xc["x_max"] >= ax_y["axis_x_right"] and xc["x_min"] <= x_max_b and xc["axis_y_top"] >= ax_y["y_max"] - 20.0
+            ]
+            if cand_xs:
+                ax_x = min(cand_xs, key=lambda xc: abs(xc["axis_y_top"] - ax_y["y_max"]))
+            panels.append(_extract_panel_calibrated_primitives(pg, ax_y, x_max_b, ax_x))
+
+    not_evaluable_reasons: list[str] = []
+    if not source_groups:
+        not_evaluable_reasons.append("no_numeric_source_data_groups_extracted")
+    if not panels:
+        not_evaluable_reasons.append("no_calibrated_vector_axes_detected_or_raster_only_pdf")
+
+    total_boxplots = sum(len(p["boxplots"]) for p in panels)
+    total_bars = sum(len(p["bars"]) for p in panels)
+    total_scatters = sum(len(p["scatters"]) for p in panels)
+    total_polylines = sum(len(p["polylines"]) for p in panels)
+
+    if not_evaluable_reasons:
+        return {
+            "status": "NOT_EVALUABLE",
+            "cross_modal_clean": True,
+            "sheets_parsed": sheets_parsed,
+            "numeric_groups_extracted": len(source_groups),
+            "pages_scanned": pages_scanned,
+            "axis_calibration_count": len(panels),
+            "matched_checks": 0,
+            "n_contradictions": 0,
+            "contradictions": [],
+            "not_evaluable_reasons": not_evaluable_reasons,
+            "matched_details": [],
+            "primitives_summary": {
+                "boxplots": total_boxplots,
+                "bars": total_bars,
+                "scatters": total_scatters,
+                "polylines": total_polylines,
+            },
+        }
+
+    # Group Source Data series by sheet for panel-level matching
+    groups_by_sheet: dict[str, list[dict[str, Any]]] = {}
+    for g in source_groups:
+        groups_by_sheet.setdefault(g["sheet"], []).append(g)
+
+    def _lbl_match(a: str, b: str) -> bool:
+        if not a or not b or a.startswith("group ") or b.startswith("group "):
+            return False
+        return a == b or (len(a) >= 3 and len(b) >= 3 and (a in b or b in a))
+
+    matched_checks = 0
+    contradictions: list[dict[str, Any]] = []
+    matched_details: list[dict[str, Any]] = []
+
+    for panel in panels:
+        ax_y = panel["ax_y"]
+        span_v = max(1e-6, abs(ax_y["max_val"] - ax_y["min_val"]))
+        tol = abs(ax_y["a"]) * 2.5 + 0.035 * span_v + 1e-6
+
+        # Rank sheets matching this panel's labels / text
+        best_sheet_name: str | None = None
+        best_score = 0
+        p_lbls = {bp["norm_label"] for bp in panel["boxplots"]} | {br["norm_label"] for br in panel["bars"]}
+        p_blob = panel["panel_text_blob"]
+        if not multi_page_strict and len(groups_by_sheet) == 1:
+            best_sheet_name = next(iter(groups_by_sheet))
+            best_score = 1
+        else:
+            for sname, sgrps in groups_by_sheet.items():
+                sc = 0
+                nsn = _normalize_label(sname)
+                if nsn and len(nsn) >= 3 and nsn in p_blob:
+                    sc += 5
+                for g in sgrps:
+                    if any(_lbl_match(g["norm_group"], pl) for pl in p_lbls):
+                        sc += 3
+                    elif g["norm_group"] and len(g["norm_group"]) >= 3 and g["norm_group"] in p_blob:
+                        sc += 1
+                if sc > best_score:
+                    best_score = sc
+                    best_sheet_name = sname
+            if best_score <= 0:
+                best_sheet_name = None
+
+        cand_groups = groups_by_sheet.get(best_sheet_name, []) if best_sheet_name else ([] if multi_page_strict else source_groups)
+
+        # A. Boxplot round-trip reconciliation
+        if panel["boxplots"] and cand_groups:
+            all_unlabeled = all(bp["label"].startswith("Group_") for bp in panel["boxplots"])
+            for idx_b, bp in enumerate(panel["boxplots"]):
+                grp = next((g for g in cand_groups if _lbl_match(g["norm_group"], bp["norm_label"])), None)
+                if grp is None and (not multi_page_strict) and all_unlabeled and len(panel["boxplots"]) == len(cand_groups):
+                    grp = cand_groups[idx_b]
+                if grp is None:
+                    continue
+                matched_checks += 1
+                d_med = abs(bp["median"] - grp["median"])
+                d_q1 = abs(bp["q1"] - grp["q1"])
+                d_q3 = abs(bp["q3"] - grp["q3"])
+                max_d = max(d_med, d_q1, d_q3)
+                matched_details.append(
+                    {
+                        "kind": "boxplot",
+                        "page": panel["page_index"],
+                        "sheet": grp["sheet"],
+                        "group": grp["group"],
+                        "fig_q1_med_q3": [round(bp["q1"], 3), round(bp["median"], 3), round(bp["q3"], 3)],
+                        "sd_q1_med_q3": [round(grp["q1"], 3), round(grp["median"], 3), round(grp["q3"], 3)],
+                        "max_diff": round(max_d, 3),
+                        "tolerance": round(tol, 3),
+                    }
+                )
+                if max_d > tol:
+                    contradictions.append(
+                        {
+                            "rule": "CM4",
+                            "kind": "boxplot_summary_mismatch",
+                            "page": panel["page_index"],
+                            "sheet": grp["sheet"],
+                            "group": grp["group"],
+                            "figure_q1_median_q3": [round(bp["q1"], 3), round(bp["median"], 3), round(bp["q3"], 3)],
+                            "source_data_q1_median_q3": [round(grp["q1"], 3), round(grp["median"], 3), round(grp["q3"], 3)],
+                            "max_diff": round(max_d, 3),
+                            "tolerance": round(tol, 3),
+                        }
+                    )
+
+        # B. Bar round-trip reconciliation
+        if panel["bars"] and cand_groups:
+            all_unlabeled = all(br["label"].startswith("Group_") for br in panel["bars"])
+            for idx_b, br in enumerate(panel["bars"]):
+                grp = next((g for g in cand_groups if _lbl_match(g["norm_group"], br["norm_label"])), None)
+                if grp is None and (not multi_page_strict) and all_unlabeled and len(panel["bars"]) == len(cand_groups):
+                    grp = cand_groups[idx_b]
+                if grp is None:
+                    continue
+                matched_checks += 1
+                diff_mean = abs(br["value"] - grp["mean"])
+                matched_details.append(
+                    {
+                        "kind": "bar",
+                        "page": panel["page_index"],
+                        "sheet": grp["sheet"],
+                        "group": grp["group"],
+                        "figure_val": round(br["value"], 3),
+                        "source_data_mean": round(grp["mean"], 3),
+                        "diff": round(diff_mean, 3),
+                        "tolerance": round(tol, 3),
+                    }
+                )
+                if diff_mean > tol:
+                    contradictions.append(
+                        {
+                            "rule": "CM4",
+                            "kind": "bar_source_data_mismatch",
+                            "page": panel["page_index"],
+                            "sheet": grp["sheet"],
+                            "group": grp["group"],
+                            "figure_val": round(br["value"], 3),
+                            "source_data_mean": round(grp["mean"], 3),
+                            "tolerance": round(tol, 3),
+                        }
+                    )
+
+        # C. Line / step (Kaplan-Meier) polyline reconciliation
+        if panel["polylines"] and cand_groups:
+            line_cands = [g for g in cand_groups]
+            named = [
+                g for g in line_cands
+                if (g["norm_group"] and len(g["norm_group"]) >= 3 and g["norm_group"] in panel["panel_text_blob"])
+                or (g["norm_sheet"] and len(g["norm_sheet"]) >= 3 and g["norm_sheet"] in panel["panel_text_blob"])
+            ]
+            for idx_pl, pl in enumerate(panel["polylines"]):
+                grp: dict[str, Any] | None = None
+                if len(named) == len(panel["polylines"]):
+                    grp = named[idx_pl]
+                elif len(named) == 1 and len(panel["polylines"]) == 1:
+                    grp = named[0]
+                elif not multi_page_strict:
+                    if len(panel["polylines"]) == len(line_cands):
+                        grp = line_cands[idx_pl]
+                    elif len(line_cands) == 1 and len(panel["polylines"]) == 1:
+                        grp = line_cands[0]
+                if grp is None:
+                    continue
+                matched_checks += 1
+                d_min = abs(pl["y_min"] - grp["min"])
+                d_max = abs(pl["y_max"] - grp["max"])
+                d_end = abs(pl["y_end"] - grp["values"][-1])
+                max_d = max(d_min, d_max, d_end)
+                matched_details.append(
+                    {
+                        "kind": "km_step" if pl["is_step_curve"] else "polyline",
+                        "page": panel["page_index"],
+                        "sheet": grp["sheet"],
+                        "group": grp["group"],
+                        "fig_range": [round(pl["y_min"], 3), round(pl["y_max"], 3)],
+                        "sd_range": [round(grp["min"], 3), round(grp["max"], 3)],
+                        "max_diff": round(max_d, 3),
+                        "tolerance": round(tol, 3),
+                    }
+                )
+                if max_d > tol:
+                    contradictions.append(
+                        {
+                            "rule": "CM4",
+                            "kind": "line_curve_source_data_mismatch",
+                            "page": panel["page_index"],
+                            "sheet": grp["sheet"],
+                            "group": grp["group"],
+                            "figure_y_range": [round(pl["y_min"], 3), round(pl["y_max"], 3)],
+                            "source_data_y_range": [round(grp["min"], 3), round(grp["max"], 3)],
+                            "figure_y_end": round(pl["y_end"], 3),
+                            "source_data_y_end": round(grp["values"][-1], 3),
+                            "tolerance": round(tol, 3),
+                        }
+                    )
+
+        # D. Scatter plot reconciliation (only when panel is a scatter-dominant chart without bars/boxplots/lines)
+        if panel["scatters"] and cand_groups and not panel["boxplots"] and not panel["bars"] and not panel["polylines"]:
+            sc_obj = panel["scatters"][0]
+            sc_cands = [g for g in cand_groups if g["x_values"] is not None] or cand_groups
+            sc_named = [
+                g for g in sc_cands
+                if (g["norm_group"] and len(g["norm_group"]) >= 3 and g["norm_group"] in panel["panel_text_blob"])
+                or (g["norm_sheet"] and len(g["norm_sheet"]) >= 3 and g["norm_sheet"] in panel["panel_text_blob"])
+            ]
+            if len(sc_cands) == 1 and (not multi_page_strict or len(sc_named) == 1):
+                grp = sc_cands[0]
+                matched_checks += 1
+                d_min = abs(sc_obj["y_min"] - grp["min"])
+                d_max = abs(sc_obj["y_max"] - grp["max"])
+                d_mean = abs(sc_obj["y_mean"] - grp["mean"])
+                max_d = max(d_min, d_max, d_mean)
+                matched_details.append(
+                    {
+                        "kind": "scatter",
+                        "page": panel["page_index"],
+                        "sheet": grp["sheet"],
+                        "group": grp["group"],
+                        "fig_n": sc_obj["n"],
+                        "sd_n": grp["n"],
+                        "fig_y_mean": round(sc_obj["y_mean"], 3),
+                        "sd_y_mean": round(grp["mean"], 3),
+                        "max_diff": round(max_d, 3),
+                    }
+                )
+                if max_d > tol or abs(sc_obj["n"] - grp["n"]) > max(1, int(0.15 * grp["n"])):
+                    contradictions.append(
+                        {
+                            "rule": "CM4",
+                            "kind": "scatter_source_data_mismatch",
+                            "page": panel["page_index"],
+                            "sheet": grp["sheet"],
+                            "group": grp["group"],
+                            "figure_n": sc_obj["n"],
+                            "source_data_n": grp["n"],
+                            "figure_y_mean": round(sc_obj["y_mean"], 3),
+                            "source_data_y_mean": round(grp["mean"], 3),
+                            "tolerance": round(tol, 3),
+                        }
+                    )
+
+    if matched_checks == 0:
+        not_evaluable_reasons.append("no_source_data_groups_matched_calibrated_panels")
+        status = "NOT_EVALUABLE"
+    elif contradictions:
+        status = "CONTRADICTIONS_DETECTED"
+    else:
+        status = "CLEAN"
+
+    return {
+        "status": status,
+        "cross_modal_clean": bool(len(contradictions) == 0),
+        "sheets_parsed": sheets_parsed,
+        "numeric_groups_extracted": len(source_groups),
+        "pages_scanned": len(pages_geom),
+        "axis_calibration_count": len(panels),
+        "matched_checks": matched_checks,
+        "n_contradictions": len(contradictions),
+        "contradictions": contradictions,
+        "not_evaluable_reasons": not_evaluable_reasons,
+        "matched_details": matched_details,
+        "primitives_summary": {
+            "boxplots": total_boxplots,
+            "bars": total_bars,
+            "scatters": total_scatters,
+            "polylines": total_polylines,
+        },
+    }
+

@@ -10,6 +10,20 @@ from pathlib import Path
 from typing import Any
 
 SCHEMA_VERSION = "danqing.fidelity_certificate.v1.0"
+DEFECT_TICKET_SCHEMA_VERSION = "suite.defect_ticket.v1.1"
+ALLOWED_DEFECT_CATEGORIES = (
+    "EXECUTION_DRIFT",
+    "IMAGE_DUPLICATION",
+    "SOURCE_DATA_MISMATCH",
+    "CITATION_ENTAILMENT",
+    "EQUATOR_OMISSION",
+    "STEALTH_FILLER",
+    "OVERCLAIM",
+    "RETRACTION_ALERT",
+)
+ALLOWED_PILLARS = ("gewu", "danqing", "wenshu", "steward", "research_world")
+ALLOWED_SEVERITIES = ("CRITICAL", "HIGH", "WARNING")
+ALLOWED_TICKET_STATUSES = ("OPEN", "MITIGATED", "CLOSED_VERIFIED", "WONTFIX_DISCLOSED")
 
 
 def sha256_file(path: str | Path) -> str:
@@ -26,8 +40,8 @@ def sha256_file(path: str | Path) -> str:
 
 
 def canonical_payload_sha256(payload: dict[str, Any]) -> str:
-    """Compute canonical SHA-256 over certificate contents (excluding `certificate_sha256`)."""
-    clean = {k: v for k, v in payload.items() if k != "certificate_sha256"}
+    """Compute canonical SHA-256 over certificate or defect-ticket bundle contents."""
+    clean = {k: v for k, v in payload.items() if k not in ("certificate_sha256", "ticket_bundle_sha256")}
     encoded = json.dumps(clean, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -227,3 +241,250 @@ def verify_fidelity_certificate(
         "certificate_sha256": computed_sha,
         "errors": errors,
     }
+
+
+def _sanitize_relative_evidence_path(raw_path: str | Path, base_dir: str | Path | None = None) -> str:
+    """Convert any path into a clean relative path with zero absolute home/root directory leaks."""
+    s = str(raw_path or "").strip()
+    if not s:
+        return "artifact"
+    p = Path(s)
+    if not p.is_absolute() and not s.startswith(("/Users/", "/home/", "C:\\", "\\\\")):
+        return s
+    if base_dir is not None:
+        try:
+            rel = os.path.relpath(p.expanduser().resolve(), Path(base_dir).expanduser().resolve())
+            if not rel.startswith("..") and not os.path.isabs(rel):
+                return rel
+        except Exception:
+            pass
+    try:
+        rel_cwd = os.path.relpath(p.expanduser().resolve(), Path.cwd().resolve())
+        if not rel_cwd.startswith("..") and not os.path.isabs(rel_cwd):
+            return rel_cwd
+    except Exception:
+        pass
+    return p.name or "artifact"
+
+
+def _map_finding_category(raw_cat: str) -> str:
+    uc = str(raw_cat or "").strip().upper()
+    if uc in ALLOWED_DEFECT_CATEGORIES:
+        return uc
+    if "IMAGE_DUPLICATION" in uc or "IMAGE" in uc or "DUPLICATION" in uc:
+        return "IMAGE_DUPLICATION"
+    if any(k in uc for k in ("CM1", "CM2", "CM3", "CM4", "SOURCE_DATA", "SPRITE", "GRIM", "BHATIA", "STATCHECK", "COUNT_PCT", "TABLE")):
+        return "SOURCE_DATA_MISMATCH"
+    if "OVERCLAIM" in uc:
+        return "OVERCLAIM"
+    if "CITATION" in uc:
+        return "CITATION_ENTAILMENT"
+    if "EQUATOR" in uc:
+        return "EQUATOR_OMISSION"
+    if "STEALTH" in uc:
+        return "STEALTH_FILLER"
+    if "RETRACT" in uc:
+        return "RETRACTION_ALERT"
+    return "EXECUTION_DRIFT"
+
+
+def build_defect_ticket_bundle(
+    project_id: str,
+    findings: list[dict[str, Any]],
+    evidence_path: str | Path,
+    *,
+    base_dir: str | Path | None = None,
+) -> dict[str, Any]:
+    """Contract E (`suite.defect_ticket.v1.1`) reverse defect-ticket exporter."""
+    now_utc = datetime.now(timezone.utc)
+    now_iso = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
+    date_tag = now_utc.strftime("%Y%m%d")
+    default_rel_ev = _sanitize_relative_evidence_path(evidence_path, base_dir=base_dir)
+
+    tickets: list[dict[str, Any]] = []
+    for idx, f in enumerate(findings or [], start=1):
+        rec = dict(f)
+        raw_cat = str(rec.get("category") or rec.get("rule_code") or rec.get("rule") or rec.get("kind") or "EXECUTION_DRIFT")
+        category = _map_finding_category(raw_cat)
+
+        sev = str(rec.get("severity") or ("CRITICAL" if category in ("IMAGE_DUPLICATION", "SOURCE_DATA_MISMATCH") else "HIGH")).upper()
+        if sev not in ALLOWED_SEVERITIES:
+            sev = "HIGH"
+
+        src_p = str(rec.get("source_pillar") or "danqing").lower()
+        if src_p not in ("gewu", "danqing", "wenshu", "steward"):
+            src_p = "danqing"
+        tgt_p = str(rec.get("target_pillar") or ("gewu" if category == "SOURCE_DATA_MISMATCH" else "danqing")).lower()
+        if tgt_p not in ("gewu", "danqing", "wenshu", "research_world"):
+            tgt_p = "gewu"
+
+        status = str(rec.get("status") or "OPEN").upper()
+        if status not in ALLOWED_TICKET_STATUSES:
+            status = "OPEN"
+
+        ev_p = _sanitize_relative_evidence_path(rec.get("evidence_path") or default_rel_ev, base_dir=base_dir)
+        claim_id = rec.get("claim_id")
+        claim_id_str = str(claim_id) if claim_id is not None and str(claim_id).strip() else None
+        blocking = bool(rec.get("blocking", sev in ("CRITICAL", "HIGH")))
+        detail = str(rec.get("detail") or rec.get("reason") or rec.get("kind") or raw_cat).strip()
+
+        tickets.append(
+            {
+                "ticket_id": str(rec.get("ticket_id") or f"TKT-{date_tag}-{idx:03d}"),
+                "source_pillar": src_p,
+                "target_pillar": tgt_p,
+                "severity": sev,
+                "category": category,
+                "claim_id": claim_id_str,
+                "evidence_path": ev_p,
+                "blocking": blocking,
+                "status": status,
+                "created_at_utc": str(rec.get("created_at_utc") or now_iso),
+                "detail": detail,
+            }
+        )
+
+    bundle: dict[str, Any] = {
+        "schema_version": DEFECT_TICKET_SCHEMA_VERSION,
+        "created_at_utc": now_iso,
+        "project_id": str(project_id or "danqing_project"),
+        "tickets": tickets,
+    }
+    bundle["ticket_bundle_sha256"] = canonical_payload_sha256(bundle)
+    return bundle
+
+
+def extract_defect_findings_from_report(
+    command: str,
+    report: dict[str, Any],
+    default_evidence_path: str | Path,
+) -> list[dict[str, Any]]:
+    """Convert Danqing CLI audit report dictionaries into Contract E defect findings."""
+    findings: list[dict[str, Any]] = []
+    ev_name = _sanitize_relative_evidence_path(default_evidence_path)
+
+    if command == "inspect":
+        img_aud = report.get("image_forensics") or {}
+        for f in img_aud.get("findings") or []:
+            findings.append(
+                {
+                    "category": "IMAGE_DUPLICATION",
+                    "severity": "CRITICAL",
+                    "target_pillar": "danqing",
+                    "evidence_path": ev_name,
+                    "blocking": True,
+                    "detail": (
+                        f"{f.get('rule_code')}: {f.get('object_a')} vs {f.get('object_b')} "
+                        f"(transform={f.get('transform')}, zncc={f.get('zncc')}, hd={f.get('hamming_distance')})"
+                    ),
+                }
+            )
+    elif command == "audit-table":
+        for key, label in (
+            ("grim_inconsistencies", "GRIM"),
+            ("agrimmer_inconsistencies", "Analytic-GRIMMER"),
+            ("bhatia_davis_inconsistencies", "Bhatia-Davis"),
+            ("sprite_inconsistencies", "SPRITE_INFEASIBLE"),
+            ("count_pct_inconsistencies", "Count-%"),
+            ("statcheck_inconsistencies", "statcheck"),
+        ):
+            for item in report.get(key) or []:
+                findings.append(
+                    {
+                        "category": "SOURCE_DATA_MISMATCH",
+                        "severity": "CRITICAL",
+                        "target_pillar": "gewu",
+                        "evidence_path": ev_name,
+                        "blocking": True,
+                        "detail": f"{label}: {json.dumps(item, ensure_ascii=False, sort_keys=True)[:220]}",
+                    }
+                )
+        tg = report.get("table_gates") or report
+        for viol in tg.get("violations") or []:
+            findings.append(
+                {
+                    "category": "SOURCE_DATA_MISMATCH",
+                    "severity": "CRITICAL",
+                    "target_pillar": "gewu",
+                    "evidence_path": ev_name,
+                    "blocking": True,
+                    "detail": f"TableGate: {viol}",
+                }
+            )
+    elif command == "audit-cross-modal":
+        for c in report.get("contradictions") or []:
+            findings.append(
+                {
+                    "category": "SOURCE_DATA_MISMATCH",
+                    "severity": "CRITICAL",
+                    "target_pillar": "gewu",
+                    "evidence_path": ev_name,
+                    "blocking": True,
+                    "detail": f"{c.get('rule', 'CM')}:{c.get('kind', 'mismatch')} ({json.dumps(c, ensure_ascii=False, sort_keys=True)[:200]})",
+                }
+            )
+    elif command in ("audit-manuscript", "compile-manuscript"):
+        m1 = report.get("pass_m1_cross_figure_homology") or {}
+        for item in m1.get("cross_figure_inconsistent_entities") or []:
+            findings.append(
+                {
+                    "category": "EXECUTION_DRIFT",
+                    "severity": "HIGH",
+                    "target_pillar": "danqing",
+                    "evidence_path": ev_name,
+                    "blocking": True,
+                    "detail": f"M1 palette drift on label {item.get('label')}: max_de00={item.get('max_de00')}",
+                }
+            )
+        m2 = report.get("pass_m2_typography") or {}
+        if not m2.get("passed", True):
+            findings.append(
+                {
+                    "category": "EXECUTION_DRIFT",
+                    "severity": "HIGH",
+                    "target_pillar": "wenshu",
+                    "evidence_path": ev_name,
+                    "blocking": True,
+                    "detail": f"M2 LaTeX typography collapse (<5pt): {m2.get('collapsed_count')} figure(s)",
+                }
+            )
+        m3 = report.get("pass_m3_figures") or {}
+        img_aud = m3.get("image_forensics") or report.get("image_forensics") or {}
+        for f in img_aud.get("findings") or []:
+            findings.append(
+                {
+                    "category": "IMAGE_DUPLICATION",
+                    "severity": "CRITICAL",
+                    "target_pillar": "danqing",
+                    "evidence_path": ev_name,
+                    "blocking": True,
+                    "detail": f"{f.get('rule_code')}: {f.get('object_a')} vs {f.get('object_b')} (zncc={f.get('zncc')})",
+                }
+            )
+        m4 = report.get("pass_m4_tables_and_prose") or {}
+        if int(m4.get("total_anomalies", 0)) > 0:
+            findings.append(
+                {
+                    "category": "SOURCE_DATA_MISMATCH",
+                    "severity": "CRITICAL",
+                    "target_pillar": "gewu",
+                    "evidence_path": ev_name,
+                    "blocking": True,
+                    "detail": f"M4 table/prose statistical anomalies detected: count={m4.get('total_anomalies')}",
+                }
+            )
+        m5 = report.get("pass_m5_cross_modal") or {}
+        for pr in m5.get("pairs") or []:
+            for c in pr.get("contradictions") or []:
+                findings.append(
+                    {
+                        "category": "SOURCE_DATA_MISMATCH",
+                        "severity": "CRITICAL",
+                        "target_pillar": "gewu",
+                        "evidence_path": str(pr.get("figure_name") or ev_name),
+                        "blocking": True,
+                        "detail": f"M5 {c.get('rule', 'CM')}:{c.get('kind')} in {pr.get('figure_name')}",
+                    }
+                )
+    return findings
+

@@ -18,15 +18,18 @@ Provides verification routines strictly independent of Danqing's internal IR gat
 
 from __future__ import annotations
 
+import io
 import json
 import math
 import os
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Any, Sequence
 
 import numpy as np
+import pikepdf
 import pypdfium2 as pdfium
 from PIL import Image, ImageDraw, ImageFont
 from scipy import stats
@@ -465,3 +468,323 @@ def verify_fluorescence_colocalization_oracle(orig_rgb01: np.ndarray, remapped_r
         "deutan_pole_de00_after": round(deut_post, 2),
         "colocalization_exact": bool(abs(p1 - p0) < 1e-3 and max(abs(m1_1 - m1_0), abs(m2_1 - m2_0)) < 1e-3),
     }
+
+
+def _mm2d_oracle(
+    m1: tuple[float, float, float, float, float, float],
+    m2: tuple[float, float, float, float, float, float],
+) -> tuple[float, float, float, float, float, float]:
+    a1, b1, c1, d1, e1, f1 = m1
+    a2, b2, c2, d2, e2, f2 = m2
+    return (
+        a1 * a2 + c1 * b2,
+        b1 * a2 + d1 * b2,
+        a1 * c2 + c1 * d2,
+        b1 * c2 + d1 * d2,
+        a1 * e2 + c1 * f2 + e1,
+        b1 * e2 + d1 * f2 + f1,
+    )
+
+
+def verify_pdf_preflight_oracle(pdf_path: str | Path | bytes) -> dict[str, Any]:
+    """Preflight PDF oracle: inspect Font embedding, hairline strokes (< 0.25 pt), ColorSpaces & optional veraPDF."""
+    if isinstance(pdf_path, (bytes, bytearray)):
+        pdf_bytes = bytes(pdf_path)
+        disp_path = "<bytes>"
+        disk_path: Path | None = None
+    else:
+        p = Path(pdf_path).expanduser().resolve()
+        if not p.is_file():
+            raise FileNotFoundError(f"PDF not found: {p}")
+        pdf_bytes = p.read_bytes()
+        disp_path = str(p)
+        disk_path = p
+
+    fonts: list[dict[str, Any]] = []
+    seen_font_keys: set[tuple[int, str, str]] = set()
+    color_spaces: set[str] = set()
+    min_stroke_pt: float | None = None
+    hairline_count = 0
+
+    def _inspect_font_dict(font_dict: pikepdf.Object, page_idx: int) -> None:
+        if not hasattr(font_dict, "keys"):
+            return
+        for fk in font_dict.keys():
+            fobj = font_dict[fk]
+            base_font = str(fobj.get("/BaseFont", fk)).lstrip("/")
+            subtype = str(fobj.get("/Subtype", "")).lstrip("/")
+            key = (page_idx, base_font, subtype)
+            if key in seen_font_keys:
+                continue
+            seen_font_keys.add(key)
+            is_emb = False
+            if subtype == "Type3":
+                is_emb = True
+            elif subtype == "Type0" and "/DescendantFonts" in fobj:
+                try:
+                    desc_list = fobj["/DescendantFonts"]
+                    if len(desc_list) > 0:
+                        fd = desc_list[0].get("/FontDescriptor")
+                        if fd is not None:
+                            is_emb = any(k in fd for k in ("/FontFile", "/FontFile2", "/FontFile3"))
+                except Exception:
+                    is_emb = False
+            elif "/FontDescriptor" in fobj:
+                fd = fobj["/FontDescriptor"]
+                is_emb = any(k in fd for k in ("/FontFile", "/FontFile2", "/FontFile3"))
+            fonts.append(
+                {
+                    "page": page_idx,
+                    "font_name": base_font,
+                    "subtype": subtype or "Unknown",
+                    "is_embedded": bool(is_emb),
+                }
+            )
+
+    def _record_cs_obj(cs_obj: Any) -> None:
+        if isinstance(cs_obj, pikepdf.Array) and len(cs_obj) > 0:
+            color_spaces.add(str(cs_obj[0]).lstrip("/"))
+        elif cs_obj is not None:
+            color_spaces.add(str(cs_obj).lstrip("/"))
+
+    with pikepdf.open(io.BytesIO(pdf_bytes)) as doc:
+        n_pages = len(doc.pages)
+
+        def _walk_stream(
+            stream_obj: pikepdf.Object,
+            resources: pikepdf.Object | None,
+            init_ctm: tuple[float, float, float, float, float, float],
+            page_idx: int,
+            depth: int,
+        ) -> None:
+            nonlocal min_stroke_pt, hairline_count
+            if depth > 6:
+                return
+            if resources is not None:
+                if "/Font" in resources:
+                    _inspect_font_dict(resources["/Font"], page_idx)
+                if "/ColorSpace" in resources and hasattr(resources["/ColorSpace"], "keys"):
+                    cs_map = resources["/ColorSpace"]
+                    for ck in cs_map.keys():
+                        _record_cs_obj(cs_map[ck])
+            try:
+                ops = pikepdf.parse_content_stream(stream_obj)
+            except Exception:
+                return
+
+            ctm = init_ctm
+            line_w = 1.0
+            stack: list[tuple[tuple[float, float, float, float, float, float], float]] = []
+            xobjs = resources.get("/XObject") if resources else None
+            has_path = False
+
+            for operands, operator in ops:
+                op = str(operator)
+                if op == "q":
+                    stack.append((ctm, line_w))
+                elif op == "Q":
+                    if stack:
+                        ctm, line_w = stack.pop()
+                elif op == "cm" and len(operands) >= 6:
+                    mat = tuple(float(x) for x in operands[:6])
+                    ctm = _mm2d_oracle(ctm, mat)  # type: ignore[arg-type]
+                elif op == "w" and len(operands) >= 1:
+                    line_w = abs(float(operands[0]))
+                elif op in ("rg", "RG"):
+                    color_spaces.add("DeviceRGB")
+                elif op in ("g", "G"):
+                    color_spaces.add("DeviceGray")
+                elif op in ("k", "K"):
+                    color_spaces.add("DeviceCMYK")
+                elif op in ("cs", "CS") and len(operands) >= 1:
+                    color_spaces.add(str(operands[0]).lstrip("/"))
+                elif op in ("m", "re"):
+                    has_path = True
+                elif op == "n":
+                    has_path = False
+                elif op in ("S", "s", "B", "b", "B*", "b*"):
+                    if has_path:
+                        sx = math.hypot(ctm[0], ctm[1])
+                        sy = math.hypot(ctm[2], ctm[3])
+                        scale = 0.5 * (sx + sy)
+                        eff_w = line_w * scale
+                        if eff_w > 0.0:
+                            if min_stroke_pt is None or eff_w < min_stroke_pt:
+                                min_stroke_pt = eff_w
+                            if eff_w < 0.25:
+                                hairline_count += 1
+                    has_path = False
+                elif op in ("f", "F", "f*"):
+                    has_path = False
+                elif op == "Do" and len(operands) >= 1 and xobjs is not None:
+                    xn = str(operands[0])
+                    if xn in xobjs:
+                        xo = xobjs[xn]
+                        st = str(xo.get("/Subtype", ""))
+                        if st == "/Form":
+                            f_res = xo.get("/Resources") or resources
+                            f_mat = tuple(float(v) for v in xo.Matrix) if "/Matrix" in xo else (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+                            _walk_stream(xo, f_res, _mm2d_oracle(ctm, f_mat), page_idx, depth + 1)  # type: ignore[arg-type]
+                        elif st == "/Image" and "/ColorSpace" in xo:
+                            _record_cs_obj(xo["/ColorSpace"])
+
+        for p_idx, pg in enumerate(doc.pages):
+            _walk_stream(pg, pg.get("/Resources"), (1.0, 0.0, 0.0, 1.0, 0.0, 0.0), p_idx, 0)
+
+    verapdf_bin = shutil.which("verapdf")
+    verapdf_status = "ADAPTER_MISSING"
+    verapdf_compliant: bool | None = None
+    if verapdf_bin:
+        tmp_f: str | None = None
+        try:
+            if disk_path is None:
+                with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as tf:
+                    tf.write(pdf_bytes)
+                    tmp_f = tf.name
+                tgt_p = tmp_f
+            else:
+                tgt_p = str(disk_path)
+            proc = subprocess.run(
+                [verapdf_bin, "--format", "json", tgt_p],
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+            if proc.returncode == 0:
+                verapdf_status = "COMPLIANT"
+                verapdf_compliant = True
+            else:
+                verapdf_status = "NON_COMPLIANT"
+                verapdf_compliant = False
+        except Exception:
+            verapdf_status = "ADAPTER_ERROR"
+            verapdf_compliant = None
+        finally:
+            if tmp_f and os.path.isfile(tmp_f):
+                os.unlink(tmp_f)
+
+    unembedded = [f["font_name"] for f in fonts if not f["is_embedded"]]
+    all_fonts_embedded = len(unembedded) == 0
+    return {
+        "pdf_path": disp_path,
+        "page_count": n_pages,
+        "fonts": fonts,
+        "font_count": len(fonts),
+        "all_fonts_embedded": all_fonts_embedded,
+        "unembedded_fonts": unembedded,
+        "min_stroke_pt": round(min_stroke_pt, 4) if min_stroke_pt is not None else None,
+        "hairline_stroke_count": hairline_count,
+        "has_hairlines_lt_025pt": hairline_count > 0,
+        "color_spaces": sorted(color_spaces),
+        "verapdf_status": verapdf_status,
+        "verapdf_compliant": verapdf_compliant,
+        "preflight_clean": bool(all_fonts_embedded and hairline_count == 0),
+    }
+
+
+def _typst_escape(text: str) -> str:
+    return (
+        str(text)
+        .replace("\\", "\\\\")
+        .replace('"', '\\"')
+        .replace("#", "\\#")
+        .replace("$", "\\$")
+    )
+
+
+def compile_layout_typst_adapter(
+    compiled_scene: Any,
+    output_path: str | Path,
+    *,
+    panel_paths: Sequence[str | Path] = (),
+) -> dict[str, Any]:
+    """Generate a valid `.typ` multi-panel Bento/Grid specification and optionally compile via `typst` CLI."""
+    out_p = Path(output_path).expanduser().resolve()
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    typ_path = out_p if out_p.suffix.lower() == ".typ" else out_p.with_suffix(".typ")
+
+    w_mm = round(float(getattr(compiled_scene, "width_mm", 180.0)), 3)
+    h_mm = round(float(getattr(compiled_scene, "height_mm", 120.0)), 3)
+    font_fam = _typst_escape(str(getattr(compiled_scene, "font_family", "Arial")))
+    journal_id = str(getattr(compiled_scene, "journal_id", "nature_double"))
+
+    lines: list[str] = [
+        f"// Auto-generated by Danqing Typst Layout Adapter (preset={journal_id})",
+        f"#set page(width: {w_mm}mm, height: {h_mm}mm, margin: 0mm)",
+        f'#set text(font: "{font_fam}", size: 7pt, fill: rgb("#000000"))',
+        "",
+    ]
+
+    slots = list(getattr(compiled_scene, "slots", []) or [])
+    for idx, sl in enumerate(slots):
+        ox0, oy0, ox1, oy1 = getattr(sl, "outer_box_mm", (0.0, 0.0, 40.0, 40.0))
+        sx0, sy0, sx1, sy1 = getattr(sl, "spine_box_mm", (ox0, oy0, ox1, oy1))
+        sw = max(1.0, round(sx1 - sx0, 3))
+        sh = max(1.0, round(sy1 - sy0, 3))
+        tag = _typst_escape(str(getattr(sl, "tag_label", "") or f"{chr(97 + (idx % 26))}"))
+        lines.append(
+            f'#place(top + left, dx: {round(sx0, 3)}mm, dy: {round(sy0, 3)}mm, '
+            f'rect(width: {sw}mm, height: {sh}mm, stroke: 0.5pt + rgb("#000000")))'
+        )
+        if tag:
+            lines.append(
+                f'#place(top + left, dx: {round(ox0, 3)}mm, dy: {round(oy0, 3)}mm, '
+                f'text(size: 8pt, weight: "bold")[{tag}])'
+            )
+
+    for t in list(getattr(compiled_scene, "texts", []) or []):
+        txt = _typst_escape(str(getattr(t, "text", "") or "").strip())
+        if not txt:
+            continue
+        bx0, by0, _, _ = getattr(t, "bbox_mm", (0.0, 0.0, 10.0, 5.0))
+        pt = round(float(getattr(t, "font_pt", 7.0)), 2)
+        wt = "bold" if getattr(t, "bold", False) else "regular"
+        lines.append(
+            f'#place(top + left, dx: {round(bx0, 3)}mm, dy: {round(by0, 3)}mm, '
+            f'text(size: {pt}pt, weight: "{wt}")[{txt}])'
+        )
+
+    if panel_paths:
+        lines.append(f"// Source panels: {', '.join(Path(p).name for p in panel_paths)}")
+
+    typ_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    typst_bin = shutil.which("typst")
+    if not typst_bin:
+        return {
+            "status": "ADAPTER_MISSING",
+            "backend": "typst",
+            "typst_binary": None,
+            "typ_preview_path": str(typ_path),
+            "output_path": str(out_p),
+            "compiled": False,
+        }
+
+    if out_p == typ_path:
+        return {
+            "status": "COMPILED",
+            "backend": "typst",
+            "typst_binary": typst_bin,
+            "typ_preview_path": str(typ_path),
+            "output_path": str(out_p),
+            "compiled": True,
+        }
+
+    proc = subprocess.run(
+        [typst_bin, "compile", str(typ_path), str(out_p)],
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    return {
+        "status": "COMPILED" if proc.returncode == 0 and out_p.is_file() else "ADAPTER_ERROR",
+        "backend": "typst",
+        "typst_binary": typst_bin,
+        "typ_preview_path": str(typ_path),
+        "output_path": str(out_p),
+        "compiled": bool(proc.returncode == 0 and out_p.is_file()),
+        "stderr": proc.stderr.strip() if proc.returncode != 0 else "",
+    }
+
