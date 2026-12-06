@@ -18,6 +18,7 @@ from .mcp_server import execute_tool
 from .table_gates import audit_source_free_published_table
 from .table_studio import parse_tabular_bytes
 from .visual_hygiene import audit_visual_bundle
+from .visual_kb import load_domain_knowledge_context
 
 
 def _maybe_emit_defect_tickets(
@@ -130,6 +131,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_vis.add_argument("--min-l", type=float, default=95.0, help="Minimum brightfield foreground luminance (default: 95.0)")
     p_vis.add_argument("--max-delta-l", type=float, default=22.0, help="Maximum adjacent luminance jump (default: 22.0)")
     p_vis.add_argument("--max-blank-frac", type=float, default=0.35, help="Maximum lateral blank margin fraction (default: 0.35)")
+    p_vis.add_argument("--evidence-bundle", default="", dest="evidence_bundle", help="Optional read-only gewu evidence_bundle.json or domain_knowledge_context.json to verify grounding integrity")
     p_vis.add_argument("-o", "--output", default="", dest="output_path", help="Optional JSON report destination path")
     p_vis.add_argument("--emit-defect-tickets", default="", dest="emit_defect_tickets", help="Write Contract E suite.defect_ticket.v1.1 JSON")
     p_vis.add_argument("--fail-on-anomaly", action="store_true", help="Exit non-zero when verdict is VISUAL-REJECTED")
@@ -323,11 +325,38 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_delta_l=ns.max_delta_l,
             max_blank_frac=ns.max_blank_frac,
         )
+        if ns.evidence_bundle:
+            kb_res = load_domain_knowledge_context(ns.evidence_bundle)
+            ctx_obj = kb_res.get("context") or {}
+            res["domain_knowledge_grounding"] = {
+                "verified": kb_res["verified"],
+                "source_schema": kb_res["source_schema"],
+                "errors": kb_res["errors"],
+                "domains_covered": list(ctx_obj.get("domains_covered") or []),
+                "falsified_priors_count": len(ctx_obj.get("falsified_priors") or []),
+            }
+            if not kb_res["verified"]:
+                res["findings"].append(
+                    {
+                        "rule_code": "DOMAIN_KB_CONTEXT_TAMPERED",
+                        "severity": "HIGH",
+                        "line": 1,
+                        "file": Path(ns.evidence_bundle).name,
+                        "detail": "; ".join(kb_res["errors"]),
+                    }
+                )
+                res["total_findings"] = len(res["findings"])
+                res["passed"] = False
+                res["verdict"] = "VISUAL-REJECTED"
         if ns.output_path:
             out_p = Path(ns.output_path).expanduser().resolve()
             out_p.parent.mkdir(parents=True, exist_ok=True)
             out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        ev_src = (ns.scripts[0] if ns.scripts else (ns.images[0] if ns.images else "visual_audit_bundle"))
+        ev_src = (
+            ns.scripts[0]
+            if ns.scripts
+            else (ns.images[0] if ns.images else (ns.evidence_bundle or "visual_audit_bundle"))
+        )
         _maybe_emit_defect_tickets(
             ns.emit_defect_tickets,
             command="audit-visual",
