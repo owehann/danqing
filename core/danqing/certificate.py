@@ -486,5 +486,23 @@ def extract_defect_findings_from_report(
                         "detail": f"M5 {c.get('rule', 'CM')}:{c.get('kind')} in {pr.get('figure_name')}",
                     }
                 )
+    elif command == "audit-visual":
+        for f in report.get("findings") or []:
+            sev = str(f.get("severity") or "HIGH").upper()
+            if sev not in ALLOWED_SEVERITIES:
+                sev = "HIGH"
+            rule_code = str(f.get("rule_code") or "EXECUTION_DRIFT")
+            line_no = f.get("line")
+            loc_suffix = f" (line {line_no})" if line_no else ""
+            findings.append(
+                {
+                    "category": "EXECUTION_DRIFT",
+                    "severity": sev,
+                    "target_pillar": "danqing",
+                    "evidence_path": str(f.get("file") or ev_name),
+                    "blocking": sev in ("CRITICAL", "HIGH"),
+                    "detail": f"{rule_code}{loc_suffix}: {f.get('detail', '')}",
+                }
+            )
     return findings
 

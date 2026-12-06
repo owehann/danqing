@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from .palettes import get_palette
+from .visual_hygiene import check_figure_collisions
 
 _COLUMN_WIDTH_MM: dict[str, float] = {
     "single": 88.0,
@@ -36,6 +37,7 @@ def get_rcparams(
     column: Literal["single", "one_half", "double", "slide"] = "single",
     aspect: float = 0.72,
     min_font_pt: float = 6.5,
+    math_unicode: bool = False,
 ) -> dict[str, Any]:
     """Return deterministic publication-ready `matplotlib.rcParams` sized natively to target journal column width."""
     pal_id = _PRESET_PALETTES.get(preset, preset)
@@ -69,7 +71,9 @@ def get_rcparams(
         "ps.fonttype": 42,
         "svg.fonttype": "none",
         "font.family": "sans-serif",
-        "font.sans-serif": ["Arial", "Helvetica", "DejaVu Sans"],
+        "font.sans-serif": (
+            ["DejaVu Sans", "Arial", "Helvetica"] if math_unicode else ["Arial", "Helvetica", "DejaVu Sans"]
+        ),
         "font.size": tick_pt + 1.0,
         "axes.titlesize": tick_pt + 2.0,
         "axes.titleweight": "bold",
@@ -95,13 +99,28 @@ def use(
     column: Literal["single", "one_half", "double", "slide"] = "single",
     aspect: float = 0.72,
     min_font_pt: float = 6.5,
+    math_unicode: bool = False,
 ) -> dict[str, Any]:
     """Apply Danqing APCA >= 45 & Stage-2-immune native column sizing directly to `matplotlib.rcParams`."""
     import matplotlib  # noqa: PLC0415
 
-    rc = get_rcparams(preset=preset, column=column, aspect=aspect, min_font_pt=min_font_pt)
+    rc = get_rcparams(
+        preset=preset,
+        column=column,
+        aspect=aspect,
+        min_font_pt=min_font_pt,
+        math_unicode=math_unicode,
+    )
     matplotlib.rcParams.update(rc)
     return rc
+
+
+__all__ = [
+    "check_figure_collisions",
+    "export_r_ggplot_hook",
+    "get_rcparams",
+    "use",
+]
 
 
 def export_r_ggplot_hook(out_path: str | Path | None = None, *, preset: str = "cns_clean") -> str:

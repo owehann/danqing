@@ -2,67 +2,53 @@
 name: danqing
 description: >-
   Losslessly recolor finished scientific vector figures (.pdf or .svg from R/ggplot2,
-  Python/matplotlib/scanpy, GraphPad Prism, or Illustrator) and match whole manuscript
-  figure sets to comfortable, reviewer-safe palettes without re-running plotting scripts
-  or altering raw experimental images (Western blots, H&E, microscopy). Includes 3,434
-  verified palettes (with homologous paired sequential/diverging ramps), Manuscript Match
-  (Gemini + perceptual comfort ranker), MCP server (`danqing_mcp`), and interactive Web Studio.
+  Python/matplotlib/scanpy, GraphPad Prism, or Illustrator), audit visual/typography
+  hygiene (`audit-visual`), detect micrograph duplications, verify tables/Source Data
+  (SPRITE, GRIM, CM1-CM4), and compile publication-ready manuscript bundles. Includes
+  3,434 verified palettes, OKLCH Style Engine, Manuscript Match, 16-tool MCP server
+  (`danqing_mcp`), 9-subcommand CLI, and interactive Web Studio.
 ---
 
-# Danqing (丹青) — Scientific Figure & Manuscript Recoloring Skill
+# Danqing (丹青) — Scientific Figure, Forensics & Visual Hygiene Skill
 
 **Author**: Xinyin Han (`@owehann`) · **License**: Apache-2.0
 
-Use this skill whenever a researcher wants to stop wasting time tweaking hex codes and:
-1. **Match a manuscript's tone (`Manuscript Match` / `论文配色定调`)**: Recommend 3 visually comfortable, eye-friendly, reviewer-safe palettes tailored to a target journal (*Nature / Science / Cell*, *NEJM / Lancet / JAMA*, single-cell omics, or museum mineral glazes).
-2. **Recolor finished PDF or SVG figures losslessly**: Replace colors across multi-panel vector figures without re-running upstream R/Python code while keeping raw experimental images (Western blots, H&E, immunofluorescence) bit-identical.
-3. **Unify multi-figure manuscripts**: Enforce `same_name` color consistency across Panels A–F or across Figure 1–Figure 6, and export ready-to-paste `ggplot2` (`.R`) and `matplotlib` (`.py`) code snippets.
+Use this skill whenever a researcher wants to:
+1. **Match & unify manuscript palettes (`Manuscript Match`)**: Recommend 3 eye-friendly, reviewer-safe palettes tailored to a target journal, enforce `same_name` color homology across figures, and export `.R` / `.py` code.
+2. **Recolor finished PDF or SVG figures losslessly**: Replace vector colors across multi-panel figures while keeping raw experimental rasters (Western blots, H&E, microscopy) bit-identical (`G0` + `G6`).
+3. **Audit publication visuals, tables & cross-modal evidence**: Catch projected font collapse, artist collisions, deceptive bars, micrograph duplications, `SPRITE`/`GRIM` anomalies, and `CM4` Source Data drift before submission.
 
-## 1. MCP Tools (`danqing_mcp`)
+## 1. MCP Tools (`danqing_mcp`, 16 Tools)
 
-When the `danqing_mcp` MCP server is enabled (`danqing-mcp` or `python -m danqing.mcp_server`), prefer calling its deterministic tools directly:
-- `danqing_inspect_figure`: Inspect discrete groups, panels, continuous scales, protected raw images, and deuteranopia diagnostics on any `.pdf` or `.svg`.
-- `danqing_match_manuscript_palettes`: Get the top 3 comfortable palette matches for a figure + journal/topic brief (`preset`: `"cns_clean"`, `"clinical"`, `"omics"`, `"museum"`).
-- `danqing_recolor_figure`: Write a byte-verified recolored `.pdf`/`.svg` alongside `.palette.R`, `.palette.py`, and `.changes.csv`.
-- `danqing_list_palettes`: Search the 3,434 verified palettes by collection, group count, or color-blind safety.
+When `danqing_mcp` is enabled (`danqing-mcp` or `python -m danqing.mcp_server`), prefer its deterministic tools:
+- **Figure & Style Engine**: `danqing_open_studio`, `danqing_inspect_figure`, `danqing_match_manuscript_palettes`, `danqing_recolor_figure` (`APCA >= 45`, `/DqPT*`/`/DqDS*`/`4 x 4 pt` scatter micro-apertures, gated Rank-2 `O7` fluorescence LUT, `aesthetic_style`), `danqing_list_palettes`, `danqing_list_styles`, `danqing_app_preview`, `danqing_app_export`.
+- **Layout & Table Forensics**: `danqing_compile_layout`, `danqing_audit_layout`, `danqing_compile_table`, `danqing_audit_table` (`GRIM`, `k`-item `Analytic-GRIMMER`, `SPRITE`, `Bhatia-Davis`, `statcheck`).
+- **Cross-Modal & Manuscript Gatekeeper**: `danqing_audit_cross_modal`, `danqing_audit_manuscript` (`M1` homology, `M2` typography shrinkage, `M3` `G0–G6`/5-axis + `image_forensics`, `M4` table/prose forensics, `M5` `CM1–CM4`), `danqing_compile_manuscript`, `danqing_verify_certificate`.
 
-## 2. Interactive Web Studio
+## 2. CLI (`9` Subcommands) & P3/P5 Forensics
 
-- **24/7 Cloud Studio**: `https://danqing.onrender.com`
-- **Local Studio**:
+- **Subcommands**: `danqing {inspect, recolor, compile-layout, audit-table, audit-cross-modal, audit-manuscript, compile-manuscript, verify-cert, audit-visual}`
+- **Image Duplication Gate (`P3-1`)**: `danqing inspect FIG.pdf --audit-images --all-pages` runs offline `8x8` DCT `pHash` + 8-dihedral `ZNCC` + gradient-structure splice forensics (`image_forensics`).
+- **CM4 Source Data Round-Trip (`P3-2`)**: `danqing audit-cross-modal FIG.pdf SOURCE.xlsx --source-data-mode --all-pages` verifies multi-sheet `.xlsx`/`.zip` Source Data against rendered boxplots/bars.
+- **Table & Typst/VeraPDF Preflight (`P3-3/P3-4`)**: `audit-table` runs `SPRITE` + `GRIM` + `Analytic-GRIMMER` + `Bhatia-Davis` + `statcheck`; `compile-layout --backend typst` emits Typst layouts; `verify_pdf_preflight_oracle` checks embedded fonts, hairlines (`< 0.25 pt`), and optional `verapdf` PDF/A compliance.
+- **Contract E Defect Tickets**: Pass `--emit-defect-tickets tickets.json` on `inspect`, `audit-table`, `audit-cross-modal`, `audit-manuscript`, or `audit-visual` to emit signed `suite.defect_ticket.v1.1` JSON bundles.
+- **P5 Publication Visual & Typography Hygiene (`audit-visual`)**:
   ```bash
-  ./scripts/start_studio.sh
+  danqing audit-visual --scripts plot_fig1.py --images roi_a.png roi_b.png --target-width-in 9.2 --emit-defect-tickets tickets.json --fail-on-anomaly
   ```
-  Then open `http://127.0.0.1:8765` (use **Manuscript Match / 论文配色定调** in the right sidebar to pick a comfortable tone in one click).
+  Returns tiered verdict `VISUAL-CLEAN` or `VISUAL-REJECTED`. See [skills/danqing/references/publication_visual_gates.md](skills/danqing/references/publication_visual_gates.md) for all P5 rules (`eff_pt`, `bold_ratio`, statistical graphics honesty, `DejaVu Sans` math fallback, `IQR >= 12` microscopy guard, and blank-margin crop limits).
 
-## 3. Programmatic Python API
+## 3. Native Python Hooks & Pre-`savefig` Collision Gate
 
 ```python
-from pathlib import Path
-from danqing.manuscript_matcher import match_manuscript_palettes
-from danqing.pdf_engine import parse_pdf_scene, export_recolored_pdf
-from danqing.solver import solve_scene_colors
+import danqing.mpl as dqmpl
 
-scene = parse_pdf_scene(Path("figure.pdf").read_bytes(), "figure.pdf", "fig1", page_index=0)
-
-# 1. Recommend 3 comfortable palettes for the manuscript
-recs = match_manuscript_palettes(
-    required_k=len(scene.entities),
-    has_continuous=bool(scene.continuous_scales),
-    preset="cns_clean",
-    brief="Nature Medicine tumor immunology",
-)
-best_palette_id = recs["recommendations"][0]["palette_id"]
-
-# 2. Recolor losslessly with geometry & raw-image verification
-solved = solve_scene_colors(
-    scene.entities,
-    scene.continuous_scales,
-    scene.evidence_regions,
-    style_id=best_palette_id,
-    collision_scope="panel_scoped",
-)
-out_pdf, audit = export_recolored_pdf(scene, solved.group_hex, solved.scale_stops, verify=True)
-assert audit["g6_geometry_identical"] and audit["g0_evidence_bit_identical"]
-Path("figure_danqing.pdf").write_bytes(out_pdf)
+dqmpl.use(preset="cns_clean", column="single", min_font_pt=7.0, math_unicode=True)
+# ... build figure ...
+report = dqmpl.check_figure_collisions(fig, min_pad_px=2.0)
+assert report["passed"], report["collisions"]
+dqmpl.export_r_ggplot_hook("danqing_theme_hook.R")
 ```
+
+- **Studio**: Cloud `https://danqing.onrender.com` · Local `./scripts/start_studio.sh --restart` (`lsof -tiTCP:8765 -sTCP:LISTEN` safe cleanup only).
+- **CI Action**: `uses: owehann/danqing@v1` (`action.yml`).

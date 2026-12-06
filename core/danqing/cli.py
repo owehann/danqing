@@ -1,4 +1,4 @@
-"""Command-line interface for Danqing (`verify-cert`, `inspect`, `recolor`, `compile-layout`, `audit-table`, `audit-cross-modal`, `audit-manuscript`, `compile-manuscript`)."""
+"""Command-line interface for Danqing (`verify-cert`, `inspect`, `recolor`, `compile-layout`, `audit-table`, `audit-cross-modal`, `audit-manuscript`, `compile-manuscript`, `audit-visual`)."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from .certificate import (
 from .mcp_server import execute_tool
 from .table_gates import audit_source_free_published_table
 from .table_studio import parse_tabular_bytes
+from .visual_hygiene import audit_visual_bundle
 
 
 def _maybe_emit_defect_tickets(
@@ -121,6 +122,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_msc.add_argument("--palette", default="cns_harmony_lineage")
     p_msc.add_argument("--allow-fluorescence-lut", action="store_true")
     p_msc.add_argument("--fail-on-anomaly", action="store_true", help="Exit non-zero if any gate M1-M5 fails")
+
+    p_vis = sub.add_parser("audit-visual", help="Run P5 publication visual & projected typography hygiene gates")
+    p_vis.add_argument("--scripts", nargs="*", default=[], help="Plotting scripts (.py) to audit")
+    p_vis.add_argument("--images", nargs="*", default=[], help="Raster images (.png, .tif, .jpg) to audit")
+    p_vis.add_argument("--target-width-in", type=float, default=9.2, help="Target layout width in inches (default: 9.2)")
+    p_vis.add_argument("--min-l", type=float, default=95.0, help="Minimum brightfield foreground luminance (default: 95.0)")
+    p_vis.add_argument("--max-delta-l", type=float, default=22.0, help="Maximum adjacent luminance jump (default: 22.0)")
+    p_vis.add_argument("--max-blank-frac", type=float, default=0.35, help="Maximum lateral blank margin fraction (default: 0.35)")
+    p_vis.add_argument("-o", "--output", default="", dest="output_path", help="Optional JSON report destination path")
+    p_vis.add_argument("--emit-defect-tickets", default="", dest="emit_defect_tickets", help="Write Contract E suite.defect_ticket.v1.1 JSON")
+    p_vis.add_argument("--fail-on-anomaly", action="store_true", help="Exit non-zero when verdict is VISUAL-REJECTED")
     return parser
 
 
@@ -299,6 +311,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         if ns.fail_on_anomaly and not res.get("all_passes_clean", False):
+            return 1
+        return 0
+
+    if ns.command == "audit-visual":
+        res = audit_visual_bundle(
+            scripts=ns.scripts,
+            images=ns.images,
+            target_width_in=ns.target_width_in,
+            min_l=ns.min_l,
+            max_delta_l=ns.max_delta_l,
+            max_blank_frac=ns.max_blank_frac,
+        )
+        if ns.output_path:
+            out_p = Path(ns.output_path).expanduser().resolve()
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        ev_src = (ns.scripts[0] if ns.scripts else (ns.images[0] if ns.images else "visual_audit_bundle"))
+        _maybe_emit_defect_tickets(
+            ns.emit_defect_tickets,
+            command="audit-visual",
+            report=res,
+            evidence_path=ev_src,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        if ns.fail_on_anomaly and not res.get("passed", False):
             return 1
         return 0
 

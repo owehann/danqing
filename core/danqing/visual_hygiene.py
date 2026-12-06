@@ -1,0 +1,1381 @@
+"""P5 Deterministic Visual, Statistical Graphics & Projected Typography Forensics (`danqing.visual_hygiene`).
+
+Offline deterministic gates complementing Danqing's vector/table/image forensics:
+  1. `audit_plotting_script(path, target_width_in=9.2)`: AST + source audit for
+     projected font floor (`eff_pt >= 7.0 pt`), selective bold hierarchy
+     (`bold_ratio <= 0.75`), non-zero bar baselines, impossible `%` / `[0, 1]` bounds,
+     polar radial limits, `Arial`-first math Unicode tofu traps, and internal audit
+     vocabulary leakage into rendered plotting strings.
+  2. `check_figure_collisions(fig, min_pad_px=2.0)`: Pre-`savefig` live Matplotlib
+     `get_window_extent(renderer)` collision audit across `Text`, `Legend`,
+     `FancyBboxPatch` card borders (including text overflow), `PathCollection` dots,
+     `BarContainer` bars, `LineCollection` errorbars, `Colorbar`, and `PolarAxes`
+     titles / tick labels.
+  3. `audit_microscopy_luminance(image_paths, min_l=95.0, max_delta_l=22.0)`:
+     Brightfield microscopy foreground luminance continuity gated by `IQR >= 12.0`
+     photographic texture guard so flat solid vector fills never false-trigger.
+  4. `check_uncropped_multipanel_raster(image_path, max_blank_frac=0.35)`:
+     Detects uncropped multi-panel or shrink-pasted raster crops with excessive
+     lateral near-white margins.
+"""
+
+from __future__ import annotations
+
+import ast
+import re
+import statistics
+from pathlib import Path
+from typing import Any, Sequence
+
+import numpy as np
+from PIL import Image
+
+_COLUMN_WIDTH_IN: dict[str, float] = {
+    "single": 88.0 / 25.4,
+    "one_half": 120.0 / 25.4,
+    "double": 183.0 / 25.4,
+    "slide": 254.0 / 25.4,
+}
+
+_MATH_UNICODE_GLYPHS: tuple[str, ...] = ("∥", "⊕", "⇒", "⊥")
+
+_BOLD_WEIGHT_NAMES = {
+    "bold",
+    "semibold",
+    "demibold",
+    "demi",
+    "heavy",
+    "black",
+    "extrabold",
+    "ultrabold",
+}
+_REGULAR_WEIGHT_NAMES = {
+    "normal",
+    "regular",
+    "medium",
+    "light",
+    "book",
+    "ultralight",
+}
+
+_HEADER_CALL_NAMES = {
+    "set_title",
+    "suptitle",
+    "set_xlabel",
+    "set_ylabel",
+    "title",
+    "xlabel",
+    "ylabel",
+}
+_BODY_CALL_NAMES = {
+    "text",
+    "figtext",
+    "annotate",
+    "legend",
+    "table",
+    "tick_params",
+    "set_xticklabels",
+    "set_yticklabels",
+}
+_TEXT_PLOTTING_CALLS = _HEADER_CALL_NAMES | _BODY_CALL_NAMES | {
+    "set",
+    "bar",
+    "barh",
+    "plot",
+    "scatter",
+    "pie",
+    "boxplot",
+    "violinplot",
+}
+
+_INTERNAL_AUDIT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("(Honest)", re.compile(r"\(honest\)", re.IGNORECASE)),
+    ("Honest Limitations", re.compile(r"\bhonest\s+limitations?\b", re.IGNORECASE)),
+    ("slide-floor honesty", re.compile(r"\bslide[- ]floor\s+honesty\b", re.IGNORECASE)),
+    ("Kill-Shot", re.compile(r"\bkill[- ]shot\b", re.IGNORECASE)),
+    ("Prosecutor", re.compile(r"\bprosecutor\b", re.IGNORECASE)),
+    ("Anti-Leniency", re.compile(r"\banti[- ]leniency\b", re.IGNORECASE)),
+    ("Clean7", re.compile(r"\bclean7\b", re.IGNORECASE)),
+    ("Admissible", re.compile(r"\badmissible\b", re.IGNORECASE)),
+)
+
+
+def _eval_num(node: ast.AST | None) -> float | None:
+    """Safely evaluate a constant numeric AST expression without executing code."""
+    if node is None:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return float(node.value)
+    if isinstance(node, ast.UnaryOp):
+        v = _eval_num(node.operand)
+        if v is None:
+            return None
+        if isinstance(node.op, ast.USub):
+            return -v
+        if isinstance(node.op, ast.UAdd):
+            return +v
+        return None
+    if isinstance(node, ast.BinOp):
+        a = _eval_num(node.left)
+        b = _eval_num(node.right)
+        if a is None or b is None:
+            return None
+        if isinstance(node.op, ast.Add):
+            return a + b
+        if isinstance(node.op, ast.Sub):
+            return a - b
+        if isinstance(node.op, ast.Mult):
+            return a * b
+        if isinstance(node.op, ast.Div) and abs(b) > 1e-12:
+            return a / b
+    return None
+
+
+def _eval_str(node: ast.AST | None) -> str | None:
+    """Extract constant string content from a string literal or f-string AST node."""
+    if node is None:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    if isinstance(node, ast.JoinedStr):
+        parts = [v.value for v in node.values if isinstance(v, ast.Constant) and isinstance(v.value, str)]
+        return "".join(parts) if parts else None
+    return None
+
+
+def _eval_str_seq(node: ast.AST | None) -> list[str] | None:
+    """Extract a list/tuple of string literals from an AST node."""
+    if not isinstance(node, (ast.List, ast.Tuple)):
+        return None
+    out: list[str] = []
+    for el in node.elts:
+        s = _eval_str(el)
+        if s is None:
+            return None
+        out.append(s)
+    return out
+
+
+def _eval_num_seq(node: ast.AST | None) -> list[float] | None:
+    """Extract numeric sequences from list/tuple literals or range/np.arange/np.linspace calls."""
+    if isinstance(node, (ast.List, ast.Tuple)):
+        vals: list[float] = []
+        for el in node.elts:
+            v = _eval_num(el)
+            if v is None:
+                return None
+            vals.append(v)
+        return vals
+    if isinstance(node, ast.Call):
+        fn = _call_name(node)
+        if fn in ("range", "arange"):
+            nums = [_eval_num(a) for a in node.args]
+            if any(v is None for v in nums) or not nums:
+                return None
+            if len(nums) == 1:
+                start, stop, step = 0.0, float(nums[0]), 1.0
+            elif len(nums) == 2:
+                start, stop, step = float(nums[0]), float(nums[1]), 1.0
+            else:
+                start, stop, step = float(nums[0]), float(nums[1]), float(nums[2])
+            if abs(step) < 1e-12:
+                return None
+            out: list[float] = []
+            cur = start
+            for _ in range(512):
+                if (step > 0 and cur >= stop - 1e-12) or (step < 0 and cur <= stop + 1e-12):
+                    break
+                out.append(cur)
+                cur += step
+            return out
+        if fn == "linspace" and len(node.args) >= 2:
+            s0 = _eval_num(node.args[0])
+            s1 = _eval_num(node.args[1])
+            n_val = _eval_num(node.args[2]) if len(node.args) >= 3 else 50.0
+            if s0 is None or s1 is None or n_val is None or n_val < 1:
+                return None
+            return list(np.linspace(s0, s1, min(int(n_val), 512)))
+    return None
+
+
+def _call_name(call: ast.Call) -> str:
+    if isinstance(call.func, ast.Attribute):
+        return call.func.attr
+    if isinstance(call.func, ast.Name):
+        return call.func.id
+    return ""
+
+
+def _receiver_key(call: ast.Call) -> str:
+    if isinstance(call.func, ast.Attribute):
+        try:
+            return ast.unparse(call.func.value)
+        except Exception:
+            return "ax"
+    return "plt"
+
+
+def _kwarg_map(call: ast.Call) -> dict[str, ast.AST]:
+    return {kw.arg: kw.value for kw in call.keywords if kw.arg is not None}
+
+
+def _is_bold_weight(node: ast.AST | None) -> bool | None:
+    """Return True if bold, False if regular, None if indeterminate."""
+    s = _eval_str(node)
+    if s is not None:
+        sl = s.strip().lower()
+        if sl in _BOLD_WEIGHT_NAMES:
+            return True
+        if sl in _REGULAR_WEIGHT_NAMES:
+            return False
+        return None
+    n = _eval_num(node)
+    if n is not None:
+        return n >= 600.0
+    return None
+
+
+def _extract_lim_pair(call: ast.Call, is_y: bool) -> tuple[float | None, float | None]:
+    """Parse set_ylim/ylim or set_xlim/xlim arguments into (low, high)."""
+    kw = _kwarg_map(call)
+    low: float | None = None
+    high: float | None = None
+    if len(call.args) == 1:
+        seq = _eval_num_seq(call.args[0])
+        if seq is not None and len(seq) >= 2:
+            low, high = seq[0], seq[1]
+        else:
+            low = _eval_num(call.args[0])
+    elif len(call.args) >= 2:
+        low = _eval_num(call.args[0])
+        high = _eval_num(call.args[1])
+
+    lo_keys = ("bottom", "ymin") if is_y else ("left", "xmin")
+    hi_keys = ("top", "ymax") if is_y else ("right", "xmax")
+    for k in lo_keys:
+        if k in kw:
+            v = _eval_num(kw[k])
+            if v is not None:
+                low = v
+    for k in hi_keys:
+        if k in kw:
+            v = _eval_num(kw[k])
+            if v is not None:
+                high = v
+    return low, high
+
+
+def _extract_pair_from_node(node: ast.AST | None) -> tuple[float | None, float | None]:
+    if isinstance(node, (ast.List, ast.Tuple)) and len(node.elts) >= 2:
+        return _eval_num(node.elts[0]), _eval_num(node.elts[1])
+    return None, None
+
+
+def _collect_strings(node: ast.AST) -> list[tuple[int, str]]:
+    out: list[tuple[int, str]] = []
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+            out.append((getattr(sub, "lineno", 1), sub.value))
+    return out
+
+
+def _dict_pairs(node: ast.Dict) -> list[tuple[str, ast.AST]]:
+    pairs: list[tuple[str, ast.AST]] = []
+    for k, v in zip(node.keys, node.values):
+        ks = _eval_str(k)
+        if ks is not None:
+            pairs.append((ks, v))
+    return pairs
+
+
+def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dict[str, Any]:
+    """Static AST + source inspection for publication visual & projected typography hygiene.
+
+    Checks:
+      - `PROJECTED_FONT_FLOOR` (`eff_pt = raw_pt * (target_w_in / fig_w_in) < 7.0`)
+      - `PROJECTED_MEDIAN_BODY_FONT` (median body `eff_pt < 7.6`)
+      - `BOLD_OVERLOAD` (`bold_ratio > 0.75` across fontweights/text calls)
+      - `NONZERO_BAR_BASELINE_TRAP` (`bar`/`barh` paired with positive non-zero baseline)
+      - `IMPOSSIBLE_PERCENT_AXIS_BOUND` (`%` axis `> 100` or `[0, 1]` axis `> 1.0` without capped ticks)
+      - `POLAR_SIGNED_RADIUS_INVERSION` (`projection="polar"` missing `set_rlim`)
+      - `ARIAL_FIRST_MATH_TOFU_TRAP` (`Arial`/`Helvetica`-first `font.sans-serif` + math Unicode `∥, ⊕, ⇒, ⊥`)
+      - `INTERNAL_AUDIT_VOCABULARY_IN_PLOT` (internal QA tokens in rendered plot strings)
+    """
+    p = Path(path)
+    target_w = float(target_width_in)
+    findings: list[dict[str, Any]] = []
+
+    if not p.is_file():
+        findings.append(
+            {
+                "rule_code": "SCRIPT_NOT_FOUND",
+                "severity": "CRITICAL",
+                "line": 0,
+                "file": str(p.name),
+                "detail": f"Plotting script not found: {p.name}",
+            }
+        )
+        return {
+            "path": str(p.name),
+            "target_width_in": target_w,
+            "fig_width_in": target_w,
+            "scale_factor": 1.0,
+            "min_effective_font_pt": None,
+            "median_body_effective_font_pt": None,
+            "bold_ratio": None,
+            "verdict": "VISUAL-REJECTED",
+            "passed": False,
+            "findings": findings,
+        }
+
+    src = p.read_text(encoding="utf-8", errors="replace")
+    try:
+        tree = ast.parse(src, filename=str(p))
+    except SyntaxError as exc:
+        findings.append(
+            {
+                "rule_code": "SCRIPT_SYNTAX_ERROR",
+                "severity": "CRITICAL",
+                "line": int(exc.lineno or 0),
+                "file": p.name,
+                "detail": f"SyntaxError parsing {p.name}: {exc.msg}",
+            }
+        )
+        return {
+            "path": p.name,
+            "target_width_in": target_w,
+            "fig_width_in": target_w,
+            "scale_factor": 1.0,
+            "min_effective_font_pt": None,
+            "median_body_effective_font_pt": None,
+            "bold_ratio": None,
+            "verdict": "VISUAL-REJECTED",
+            "passed": False,
+            "findings": findings,
+        }
+
+    # First pass: collect explicit figure widths in source order so scale factor is accurate.
+    fig_widths: list[tuple[int, float]] = []
+    arial_first_sans: tuple[int, list[str]] | None = None
+    rc_font_weight: tuple[int, bool] | None = None
+    polar_calls: list[tuple[int, str]] = []
+    has_rlim = False
+    rlim_receivers: set[str] = set()
+    rmin_receivers: set[str] = set()
+    rmax_receivers: set[str] = set()
+
+    # Track per-axes state
+    axes_state: dict[str, dict[str, Any]] = {}
+
+    def _get_ax(key: str) -> dict[str, Any]:
+        return axes_state.setdefault(
+            key,
+            {
+                "bar_line": None,
+                "barh_line": None,
+                "y_log": False,
+                "x_log": False,
+                "ylim": None,
+                "xlim": None,
+                "y_pct_line": None,
+                "x_pct_line": None,
+                "y_unit01_line": None,
+                "x_unit01_line": None,
+                "yticks": None,
+                "xticks": None,
+            },
+        )
+
+    def _inspect_sans_serif_list(val_node: ast.AST, lineno: int) -> None:
+        nonlocal arial_first_sans
+        seq = _eval_str_seq(val_node)
+        if not seq:
+            return
+        low = [s.strip().lower() for s in seq]
+        has_arial_like = any(x in ("arial", "helvetica") for x in low)
+        if not has_arial_like:
+            return
+        idx_arial = min(i for i, x in enumerate(low) if x in ("arial", "helvetica"))
+        idx_dejavu = low.index("dejavu sans") if "dejavu sans" in low else 999
+        if idx_arial < idx_dejavu:
+            arial_first_sans = (lineno, seq)
+
+    raw_fonts: list[tuple[int, float, bool]] = []  # (line, raw_pt, is_body)
+    text_call_weights: list[tuple[int, bool, bool]] = []  # (line, is_bold, is_explicit)
+    explicit_weight_dicts: list[tuple[int, bool]] = []
+    plot_strings: list[tuple[int, str]] = []
+    all_math_glyphs: list[tuple[int, str]] = []
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            for ch in _MATH_UNICODE_GLYPHS:
+                if ch in node.value:
+                    all_math_glyphs.append((getattr(node, "lineno", 1), ch))
+
+        if isinstance(node, ast.Assign):
+            for tgt in node.targets:
+                if isinstance(tgt, ast.Subscript):
+                    key_s = _eval_str(tgt.slice)
+                    ln = getattr(node, "lineno", 1)
+                    if key_s == "figure.figsize":
+                        fw, _ = _extract_pair_from_node(node.value)
+                        if fw is not None and fw > 0:
+                            fig_widths.append((ln, fw))
+                    elif key_s == "font.sans-serif":
+                        _inspect_sans_serif_list(node.value, ln)
+                    elif key_s == "font.weight":
+                        b = _is_bold_weight(node.value)
+                        if b is not None:
+                            rc_font_weight = (ln, b)
+                    elif key_s in (
+                        "font.size",
+                        "axes.titlesize",
+                        "axes.labelsize",
+                        "xtick.labelsize",
+                        "ytick.labelsize",
+                        "legend.fontsize",
+                    ):
+                        sz = _eval_num(node.value)
+                        if sz is not None and sz > 0:
+                            is_body = key_s in (
+                                "font.size",
+                                "xtick.labelsize",
+                                "ytick.labelsize",
+                                "legend.fontsize",
+                            )
+                            raw_fonts.append((ln, sz, is_body))
+                    elif key_s in ("axes.titleweight", "axes.labelweight"):
+                        b = _is_bold_weight(node.value)
+                        if b is not None:
+                            explicit_weight_dicts.append((ln, b))
+
+        if isinstance(node, ast.Dict):
+            ln = getattr(node, "lineno", 1)
+            for dk, dv in _dict_pairs(node):
+                if dk == "figure.figsize":
+                    fw, _ = _extract_pair_from_node(dv)
+                    if fw is not None and fw > 0:
+                        fig_widths.append((ln, fw))
+                elif dk == "font.sans-serif":
+                    _inspect_sans_serif_list(dv, ln)
+                elif dk == "font.weight":
+                    b = _is_bold_weight(dv)
+                    if b is not None:
+                        rc_font_weight = (ln, b)
+                elif dk in (
+                    "font.size",
+                    "axes.titlesize",
+                    "axes.labelsize",
+                    "xtick.labelsize",
+                    "ytick.labelsize",
+                    "legend.fontsize",
+                ):
+                    sz = _eval_num(dv)
+                    if sz is not None and sz > 0:
+                        is_body = dk in (
+                            "font.size",
+                            "xtick.labelsize",
+                            "ytick.labelsize",
+                            "legend.fontsize",
+                        )
+                        raw_fonts.append((ln, sz, is_body))
+                elif dk in ("axes.titleweight", "axes.labelweight", "fontweight", "weight"):
+                    b = _is_bold_weight(dv)
+                    if b is not None:
+                        explicit_weight_dicts.append((ln, b))
+
+        if not isinstance(node, ast.Call):
+            continue
+
+        ln = getattr(node, "lineno", 1)
+        fn = _call_name(node)
+        recv = _receiver_key(node)
+        kw = _kwarg_map(node)
+
+        # Figsize extraction
+        if fn in ("subplots", "subplot_mosaic", "figure", "Figure") and "figsize" in kw:
+            fw, _ = _extract_pair_from_node(kw["figsize"])
+            if fw is not None and fw > 0:
+                fig_widths.append((ln, fw))
+        elif fn == "use" and "column" in kw:
+            col_s = _eval_str(kw["column"])
+            if col_s in _COLUMN_WIDTH_IN:
+                fig_widths.append((ln, _COLUMN_WIDTH_IN[col_s]))
+
+        # Font sans-serif via plt.rc("font", sans_serif=[...])
+        if fn == "rc" and node.args and _eval_str(node.args[0]) == "font":
+            if "sans_serif" in kw:
+                _inspect_sans_serif_list(kw["sans_serif"], ln)
+            if "weight" in kw:
+                b = _is_bold_weight(kw["weight"])
+                if b is not None:
+                    rc_font_weight = (ln, b)
+
+        # Polar detection
+        if fn in ("subplots", "add_subplot", "subplot", "axes"):
+            proj = _eval_str(kw.get("projection"))
+            pol = kw.get("polar")
+            is_polar = (proj == "polar") or (isinstance(pol, ast.Constant) and pol.value is True)
+            if not is_polar and isinstance(kw.get("subplot_kw"), ast.Dict):
+                for sk, sv in _dict_pairs(kw["subplot_kw"]):  # type: ignore[arg-type]
+                    if sk == "projection" and _eval_str(sv) == "polar":
+                        is_polar = True
+            if is_polar:
+                polar_calls.append((ln, recv))
+
+        if fn == "set_rlim":
+            has_rlim = True
+            rlim_receivers.add(recv)
+        elif fn == "set_rmin":
+            rmin_receivers.add(recv)
+        elif fn == "set_rmax":
+            rmax_receivers.add(recv)
+        elif fn == "set" and "rlim" in kw:
+            has_rlim = True
+            rlim_receivers.add(recv)
+
+        # Fontsize + fontweight on calls
+        for fkey in ("fontsize", "size", "labelsize"):
+            if fkey in kw:
+                sz = _eval_num(kw[fkey])
+                if sz is not None and sz > 0:
+                    is_body = fn in _BODY_CALL_NAMES or fkey == "labelsize"
+                    raw_fonts.append((ln, sz, is_body))
+        if fn == "set_fontsize" and node.args:
+            sz = _eval_num(node.args[0])
+            if sz is not None and sz > 0:
+                raw_fonts.append((ln, sz, True))
+
+        if fn in _HEADER_CALL_NAMES or fn in _BODY_CALL_NAMES:
+            w_node = kw.get("fontweight") or kw.get("weight")
+            if w_node is not None:
+                b = _is_bold_weight(w_node)
+                if b is not None:
+                    text_call_weights.append((ln, b, True))
+            elif "fontdict" not in kw and fn not in ("tick_params", "set_xticklabels", "set_yticklabels"):
+                text_call_weights.append((ln, False, False))
+
+        # Statistical graphics state per axis
+        st = _get_ax(recv)
+        if fn == "bar":
+            st["bar_line"] = ln
+            if isinstance(kw.get("log"), ast.Constant) and kw["log"].value is True:
+                st["y_log"] = True
+        elif fn == "barh":
+            st["barh_line"] = ln
+            if isinstance(kw.get("log"), ast.Constant) and kw["log"].value is True:
+                st["x_log"] = True
+        elif fn in ("set_yscale", "yscale") and node.args:
+            if _eval_str(node.args[0]) == "log":
+                st["y_log"] = True
+        elif fn in ("set_xscale", "xscale") and node.args:
+            if _eval_str(node.args[0]) == "log":
+                st["x_log"] = True
+        elif fn in ("set_ylim", "ylim"):
+            lo, hi = _extract_lim_pair(node, is_y=True)
+            st["ylim"] = (lo, hi, ln)
+        elif fn in ("set_xlim", "xlim"):
+            lo, hi = _extract_lim_pair(node, is_y=False)
+            st["xlim"] = (lo, hi, ln)
+        elif fn == "set":
+            if "ylim" in kw:
+                lo, hi = _extract_pair_from_node(kw["ylim"])
+                st["ylim"] = (lo, hi, ln)
+            if "xlim" in kw:
+                lo, hi = _extract_pair_from_node(kw["xlim"])
+                st["xlim"] = (lo, hi, ln)
+            if "ylabel" in kw:
+                ys = _eval_str(kw["ylabel"]) or ""
+                if "%" in ys or "percent" in ys.lower():
+                    st["y_pct_line"] = ln
+                if "[0, 1]" in ys or "[0,1]" in ys:
+                    st["y_unit01_line"] = ln
+            if "xlabel" in kw:
+                xs = _eval_str(kw["xlabel"]) or ""
+                if "%" in xs or "percent" in xs.lower():
+                    st["x_pct_line"] = ln
+                if "[0, 1]" in xs or "[0,1]" in xs:
+                    st["x_unit01_line"] = ln
+        elif fn in ("set_ylabel", "ylabel") and node.args:
+            ys = _eval_str(node.args[0]) or ""
+            if "%" in ys or "percent" in ys.lower():
+                st["y_pct_line"] = ln
+            if "[0, 1]" in ys or "[0,1]" in ys:
+                st["y_unit01_line"] = ln
+        elif fn in ("set_xlabel", "xlabel") and node.args:
+            xs = _eval_str(node.args[0]) or ""
+            if "%" in xs or "percent" in xs.lower():
+                st["x_pct_line"] = ln
+            if "[0, 1]" in xs or "[0,1]" in xs:
+                st["x_unit01_line"] = ln
+        elif fn == "set_major_formatter" and node.args:
+            fmt_s = ast.unparse(node.args[0])
+            if "PercentFormatter" in fmt_s:
+                if ".yaxis" in recv:
+                    _get_ax(recv.rsplit(".yaxis", 1)[0])["y_pct_line"] = ln
+                elif ".xaxis" in recv:
+                    _get_ax(recv.rsplit(".xaxis", 1)[0])["x_pct_line"] = ln
+        elif fn in ("set_yticks", "yticks") and node.args:
+            seq = _eval_num_seq(node.args[0])
+            if seq is not None:
+                st["yticks"] = seq
+        elif fn in ("set_xticks", "xticks") and node.args:
+            seq = _eval_num_seq(node.args[0])
+            if seq is not None:
+                st["xticks"] = seq
+
+        if fn in _TEXT_PLOTTING_CALLS:
+            for s_ln, s_val in _collect_strings(node):
+                plot_strings.append((s_ln, s_val))
+
+    # Also capture module-level string constants assigned to label/title variables
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Assign):
+            tgt_names = " ".join(ast.unparse(t).lower() for t in node.targets)
+            if any(k in tgt_names for k in ("label", "title", "legend", "caption", "text")):
+                plot_strings.extend(_collect_strings(node.value))
+
+    # Resolve active figure width for each line
+    fig_widths.sort(key=lambda t: t[0])
+    default_fig_w = fig_widths[0][1] if fig_widths else target_w
+
+    def _fig_w_at(lineno: int) -> float:
+        w = default_fig_w
+        for fw_line, fw_val in fig_widths:
+            if fw_line <= lineno:
+                w = fw_val
+            else:
+                break
+        return w
+
+    # 1. Projected typography floor
+    eff_pts: list[float] = []
+    body_eff_pts: list[float] = []
+    for ln, raw_pt, is_body in raw_fonts:
+        fw = _fig_w_at(ln)
+        eff = raw_pt * (target_w / max(0.5, fw))
+        eff_pts.append(eff)
+        if is_body:
+            body_eff_pts.append(eff)
+        if eff < 7.0:
+            findings.append(
+                {
+                    "rule_code": "PROJECTED_FONT_FLOOR",
+                    "severity": "CRITICAL" if eff < 5.5 else "HIGH",
+                    "line": ln,
+                    "file": p.name,
+                    "detail": (
+                        f"Projected font size eff_pt={eff:.2f} pt < 7.0 pt "
+                        f"(raw={raw_pt:.2f} pt, fig_w={fw:.2f} in, target_w={target_w:.2f} in)"
+                    ),
+                }
+            )
+
+    min_eff = round(min(eff_pts), 3) if eff_pts else None
+    med_body_eff = round(statistics.median(body_eff_pts), 3) if body_eff_pts else None
+    if len(body_eff_pts) >= 3 and med_body_eff is not None and med_body_eff < 7.6:
+        findings.append(
+            {
+                "rule_code": "PROJECTED_MEDIAN_BODY_FONT",
+                "severity": "HIGH",
+                "line": 1,
+                "file": p.name,
+                "detail": f"Median body projected font size eff_pt={med_body_eff:.2f} pt < 7.6 pt",
+            }
+        )
+
+    # 2. Bold overload check
+    bold_ratio: float | None = None
+    if rc_font_weight is not None and rc_font_weight[1]:
+        bold_ratio = 1.0
+        findings.append(
+            {
+                "rule_code": "BOLD_OVERLOAD",
+                "severity": "HIGH",
+                "line": rc_font_weight[0],
+                "file": p.name,
+                "detail": "Global font.weight set to bold; violates selective Nature hierarchy (bold_ratio <= 75%)",
+            }
+        )
+    else:
+        combined_weights = [(ln, b) for ln, b, _ in text_call_weights] + explicit_weight_dicts
+        explicit_bolds = [ln for ln, b, exp in text_call_weights if exp and b] + [
+            ln for ln, b in explicit_weight_dicts if b
+        ]
+        if combined_weights and len(explicit_bolds) >= 3:
+            b_cnt = sum(1 for _, b in combined_weights if b)
+            bold_ratio = round(b_cnt / len(combined_weights), 4)
+            if bold_ratio > 0.75:
+                findings.append(
+                    {
+                        "rule_code": "BOLD_OVERLOAD",
+                        "severity": "HIGH",
+                        "line": explicit_bolds[0],
+                        "file": p.name,
+                        "detail": f"Selective bold hierarchy violated: bold_ratio={bold_ratio:.2f} > 0.75 ({b_cnt}/{len(combined_weights)})",
+                    }
+                )
+        elif combined_weights:
+            b_cnt = sum(1 for _, b in combined_weights if b)
+            bold_ratio = round(b_cnt / len(combined_weights), 4)
+
+    # 3. Statistical graphics honesty per axes
+    for recv, st in axes_state.items():
+        if st["bar_line"] is not None and not st["y_log"] and st["ylim"] is not None:
+            y0, y1, lim_ln = st["ylim"]
+            if y0 is not None and y0 > 0.0 and (y1 is None or y1 > y0):
+                findings.append(
+                    {
+                        "rule_code": "NONZERO_BAR_BASELINE_TRAP",
+                        "severity": "HIGH",
+                        "line": lim_ln,
+                        "file": p.name,
+                        "detail": f"{recv}.bar paired with truncated positive baseline ylim=({y0}, {y1}); use dot/point-interval plot",
+                    }
+                )
+        if st["barh_line"] is not None and not st["x_log"] and st["xlim"] is not None:
+            x0, x1, lim_ln = st["xlim"]
+            if x0 is not None and x0 > 0.0 and (x1 is None or x1 > x0):
+                findings.append(
+                    {
+                        "rule_code": "NONZERO_BAR_BASELINE_TRAP",
+                        "severity": "HIGH",
+                        "line": lim_ln,
+                        "file": p.name,
+                        "detail": f"{recv}.barh paired with truncated positive baseline xlim=({x0}, {x1}); use dot/point-interval plot",
+                    }
+                )
+
+        if st["y_pct_line"] is not None and st["ylim"] is not None:
+            _, y1, lim_ln = st["ylim"]
+            yticks = st["yticks"]
+            capped = yticks is not None and len(yticks) > 0 and max(yticks) <= 100.0
+            if y1 is not None and y1 > 100.0 and not capped:
+                findings.append(
+                    {
+                        "rule_code": "IMPOSSIBLE_PERCENT_AXIS_BOUND",
+                        "severity": "HIGH",
+                        "line": lim_ln,
+                        "file": p.name,
+                        "detail": f"Percentage y-axis on {recv} has upper limit {y1} > 100 without capped ticks <= 100",
+                    }
+                )
+        if st["x_pct_line"] is not None and st["xlim"] is not None:
+            _, x1, lim_ln = st["xlim"]
+            xticks = st["xticks"]
+            capped = xticks is not None and len(xticks) > 0 and max(xticks) <= 100.0
+            if x1 is not None and x1 > 100.0 and not capped:
+                findings.append(
+                    {
+                        "rule_code": "IMPOSSIBLE_PERCENT_AXIS_BOUND",
+                        "severity": "HIGH",
+                        "line": lim_ln,
+                        "file": p.name,
+                        "detail": f"Percentage x-axis on {recv} has upper limit {x1} > 100 without capped ticks <= 100",
+                    }
+                )
+
+        if st["y_unit01_line"] is not None and st["ylim"] is not None:
+            _, y1, lim_ln = st["ylim"]
+            yticks = st["yticks"]
+            capped = yticks is not None and len(yticks) > 0 and max(yticks) <= 1.0
+            if y1 is not None and y1 > 1.0 and not capped:
+                findings.append(
+                    {
+                        "rule_code": "IMPOSSIBLE_PERCENT_AXIS_BOUND",
+                        "severity": "HIGH",
+                        "line": lim_ln,
+                        "file": p.name,
+                        "detail": f"Unit [0, 1] y-axis on {recv} has upper limit {y1} > 1.0 without capped ticks <= 1.0",
+                    }
+                )
+        if st["x_unit01_line"] is not None and st["xlim"] is not None:
+            _, x1, lim_ln = st["xlim"]
+            xticks = st["xticks"]
+            capped = xticks is not None and len(xticks) > 0 and max(xticks) <= 1.0
+            if x1 is not None and x1 > 1.0 and not capped:
+                findings.append(
+                    {
+                        "rule_code": "IMPOSSIBLE_PERCENT_AXIS_BOUND",
+                        "severity": "HIGH",
+                        "line": lim_ln,
+                        "file": p.name,
+                        "detail": f"Unit [0, 1] x-axis on {recv} has upper limit {x1} > 1.0 without capped ticks <= 1.0",
+                    }
+                )
+
+    # 4. Polar projection without set_rlim
+    if polar_calls:
+        paired_rlim = has_rlim or (bool(rmin_receivers & rmax_receivers))
+        if not paired_rlim:
+            findings.append(
+                {
+                    "rule_code": "POLAR_SIGNED_RADIUS_INVERSION",
+                    "severity": "HIGH",
+                    "line": polar_calls[0][0],
+                    "file": p.name,
+                    "detail": "Polar plot lacks explicit set_rlim(...) (required to prevent negative radial inversion)",
+                }
+            )
+
+    # 5. Arial-first math Unicode tofu trap
+    if arial_first_sans is not None and all_math_glyphs:
+        glyphs = sorted({g for _, g in all_math_glyphs})
+        findings.append(
+            {
+                "rule_code": "ARIAL_FIRST_MATH_TOFU_TRAP",
+                "severity": "CRITICAL",
+                "line": arial_first_sans[0],
+                "file": p.name,
+                "detail": (
+                    f"Arial/Helvetica-first font.sans-serif={arial_first_sans[1]} combined with math Unicode "
+                    f"glyphs {glyphs}; place 'DejaVu Sans' first to avoid tofu boxes"
+                ),
+            }
+        )
+
+    # 6. Internal audit vocabulary leakage in rendered plot strings
+    seen_vocab: set[tuple[int, str]] = set()
+    for s_ln, s_val in plot_strings:
+        for tok_name, pat in _INTERNAL_AUDIT_PATTERNS:
+            if pat.search(s_val) and (s_ln, tok_name) not in seen_vocab:
+                seen_vocab.add((s_ln, tok_name))
+                findings.append(
+                    {
+                        "rule_code": "INTERNAL_AUDIT_VOCABULARY_IN_PLOT",
+                        "severity": "HIGH",
+                        "line": s_ln,
+                        "file": p.name,
+                        "detail": f"Internal audit token {tok_name!r} leaked into rendered plot string",
+                    }
+                )
+
+    passed = len(findings) == 0
+    return {
+        "path": p.name,
+        "target_width_in": target_w,
+        "fig_width_in": round(default_fig_w, 4),
+        "scale_factor": round(target_w / max(0.5, default_fig_w), 4),
+        "min_effective_font_pt": min_eff,
+        "median_body_effective_font_pt": med_body_eff,
+        "bold_ratio": bold_ratio,
+        "verdict": "VISUAL-CLEAN" if passed else "VISUAL-REJECTED",
+        "passed": passed,
+        "findings": findings,
+    }
+
+
+def _bbox_tuple(bbox: Any) -> tuple[float, float, float, float]:
+    return (float(bbox.x0), float(bbox.y0), float(bbox.x1), float(bbox.y1))
+
+
+def _bbox_valid(b: tuple[float, float, float, float]) -> bool:
+    return (b[2] - b[0]) > 0.5 and (b[3] - b[1]) > 0.5
+
+
+def _boxes_collide(
+    a: tuple[float, float, float, float],
+    b: tuple[float, float, float, float],
+    pad_px: float = 0.0,
+) -> bool:
+    """Return True if two screen bboxes overlap or come within `< pad_px` on both axes."""
+    ox = min(a[2], b[2]) - max(a[0], b[0])
+    oy = min(a[3], b[3]) - max(a[1], b[1])
+    return (ox > -pad_px) and (oy > -pad_px)
+
+
+def _intersection_area(a: tuple[float, float, float, float], b: tuple[float, float, float, float]) -> float:
+    ox = max(0.0, min(a[2], b[2]) - max(a[0], b[0]))
+    oy = max(0.0, min(a[3], b[3]) - max(a[1], b[1]))
+    return ox * oy
+
+
+def _box_area(b: tuple[float, float, float, float]) -> float:
+    return max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
+
+
+def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]:
+    """Deterministically detect artist overlaps and card overflows on a live Matplotlib Figure.
+
+    Draws the canvas (`fig.canvas.draw()`) and inspects `get_window_extent(renderer)` across:
+      - `Text` artists (`ax.texts`, `fig.texts`, `ax.title`, axes labels)
+      - `Legend` boxes (`ax.get_legend()`, `fig.legends`)
+      - `FancyBboxPatch` borders (text overflowing enclosing card border + patch overlaps)
+      - `PathCollection` individual scatter dots (per-offset bounding boxes)
+      - `BarContainer` individual bar rectangles
+      - `LineCollection` segments (e.g., error bars)
+      - `Colorbar` axes extents
+      - Adjacent tick labels and `PolarAxes` title vs. angular tick labels
+    """
+    try:
+        from matplotlib.collections import LineCollection, PathCollection  # noqa: PLC0415
+        from matplotlib.container import BarContainer  # noqa: PLC0415
+        from matplotlib.patches import FancyBboxPatch  # noqa: PLC0415
+    except ImportError as exc:  # pragma: no cover
+        raise ImportError("matplotlib is required for check_figure_collisions") from exc
+
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    pad = max(0.0, float(min_pad_px))
+    collisions: list[dict[str, Any]] = []
+
+    def _add(rule: str, kind_a: str, kind_b: str, detail: str) -> None:
+        collisions.append(
+            {
+                "rule_code": rule,
+                "severity": "HIGH",
+                "artist_a": kind_a,
+                "artist_b": kind_b,
+                "detail": detail,
+            }
+        )
+
+    free_texts: list[tuple[str, tuple[float, float, float, float]]] = []
+    all_titles_labels: list[tuple[str, tuple[float, float, float, float], Any]] = []
+    legends: list[tuple[str, tuple[float, float, float, float], Any]] = []
+    cards: list[tuple[str, tuple[float, float, float, float]]] = []
+    colorbars: list[tuple[str, tuple[float, float, float, float], Any]] = []
+    data_boxes: list[tuple[str, tuple[float, float, float, float], Any]] = []
+
+    # Figure-level texts, legends, and card patches
+    for idx, t in enumerate(getattr(fig, "texts", []) or []):
+        if t.get_visible() and str(t.get_text() or "").strip():
+            bb = _bbox_tuple(t.get_window_extent(renderer))
+            if _bbox_valid(bb):
+                free_texts.append((f"fig.text[{idx}]:{t.get_text()[:24]!r}", bb))
+
+    for idx, leg in enumerate(getattr(fig, "legends", []) or []):
+        if leg.get_visible():
+            bb = _bbox_tuple(leg.get_window_extent(renderer))
+            if _bbox_valid(bb):
+                legends.append((f"fig.legend[{idx}]", bb, None))
+
+    for idx, patch in enumerate(getattr(fig, "patches", []) or []):
+        if isinstance(patch, FancyBboxPatch) and patch.get_visible():
+            bb = _bbox_tuple(patch.get_window_extent(renderer))
+            if _bbox_valid(bb):
+                cards.append((f"fig.card[{idx}]", bb))
+
+    for ax_idx, ax in enumerate(fig.axes):
+        if not ax.get_visible():
+            continue
+        is_cbar = getattr(ax, "_colorbar", None) is not None or ax.get_label() == "<colorbar>"
+        if is_cbar:
+            cbb = _bbox_tuple(ax.get_tightbbox(renderer) or ax.get_window_extent(renderer))
+            if _bbox_valid(cbb):
+                colorbars.append((f"colorbar[{ax_idx}]", cbb, ax))
+            continue
+
+        # Titles & axis labels
+        for t_role, t_art in (
+            ("title", ax.title),
+            ("left_title", getattr(ax, "_left_title", None)),
+            ("right_title", getattr(ax, "_right_title", None)),
+            ("xlabel", ax.xaxis.label),
+            ("ylabel", ax.yaxis.label),
+        ):
+            if t_art is not None and t_art.get_visible() and str(t_art.get_text() or "").strip():
+                bb = _bbox_tuple(t_art.get_window_extent(renderer))
+                if _bbox_valid(bb):
+                    all_titles_labels.append((f"ax[{ax_idx}].{t_role}:{t_art.get_text()[:24]!r}", bb, ax))
+
+        # Annotation / free texts
+        for t_idx, t in enumerate(ax.texts):
+            if t.get_visible() and str(t.get_text() or "").strip():
+                bb = _bbox_tuple(t.get_window_extent(renderer))
+                if _bbox_valid(bb):
+                    free_texts.append((f"ax[{ax_idx}].text[{t_idx}]:{t.get_text()[:24]!r}", bb))
+
+        # Legend
+        leg = ax.get_legend()
+        if leg is not None and leg.get_visible():
+            bb = _bbox_tuple(leg.get_window_extent(renderer))
+            if _bbox_valid(bb):
+                legends.append((f"ax[{ax_idx}].legend", bb, ax))
+
+        # Card patches (FancyBboxPatch)
+        for p_idx, patch in enumerate(ax.patches):
+            if isinstance(patch, FancyBboxPatch) and patch.get_visible():
+                bb = _bbox_tuple(patch.get_window_extent(renderer))
+                if _bbox_valid(bb):
+                    cards.append((f"ax[{ax_idx}].card[{p_idx}]", bb))
+
+        # BarContainer individual bar rects
+        for c_idx, cont in enumerate(ax.containers):
+            if isinstance(cont, BarContainer):
+                for b_idx, rect in enumerate(cont.patches):
+                    if rect.get_visible():
+                        bb = _bbox_tuple(rect.get_window_extent(renderer))
+                        if _bbox_valid(bb):
+                            data_boxes.append((f"ax[{ax_idx}].bar[{c_idx}:{b_idx}]", bb, ax))
+
+        # PathCollection (scatter dots) & LineCollection (errorbars)
+        for col_idx, col in enumerate(ax.collections):
+            if not col.get_visible():
+                continue
+            if isinstance(col, PathCollection):
+                offsets = col.get_offsets()
+                if offsets is not None and len(offsets) > 0:
+                    disp = col.get_offset_transform().transform(np.asarray(offsets, dtype=np.float64))
+                    sizes = col.get_sizes()
+                    if sizes is None or len(sizes) == 0:
+                        radii = np.full(len(disp), 3.0)
+                    else:
+                        s_arr = np.asarray(sizes, dtype=np.float64)
+                        r_arr = np.sqrt(np.maximum(s_arr, 1.0) / np.pi) * (float(fig.dpi) / 72.0)
+                        radii = np.resize(r_arr, len(disp))
+                    for d_idx, ((cx, cy), rr) in enumerate(zip(disp, radii)):
+                        if np.isfinite(cx) and np.isfinite(cy):
+                            bb = (float(cx - rr), float(cy - rr), float(cx + rr), float(cy + rr))
+                            data_boxes.append((f"ax[{ax_idx}].dot[{col_idx}:{d_idx}]", bb, ax))
+                else:
+                    bb = _bbox_tuple(col.get_window_extent(renderer))
+                    if _bbox_valid(bb):
+                        data_boxes.append((f"ax[{ax_idx}].pathcol[{col_idx}]", bb, ax))
+            elif isinstance(col, LineCollection):
+                segs = col.get_segments()
+                if segs:
+                    tr = col.get_transform()
+                    for s_idx, seg in enumerate(segs):
+                        if len(seg) < 2:
+                            continue
+                        pts = tr.transform(np.asarray(seg, dtype=np.float64))
+                        if not np.all(np.isfinite(pts)):
+                            continue
+                        x0, y0 = float(np.min(pts[:, 0])), float(np.min(pts[:, 1]))
+                        x1, y1 = float(np.max(pts[:, 0])), float(np.max(pts[:, 1]))
+                        bb = (x0 - 0.5, y0 - 0.5, x1 + 0.5, y1 + 0.5)
+                        data_boxes.append((f"ax[{ax_idx}].errbar[{col_idx}:{s_idx}]", bb, ax))
+
+        # Adjacent ticklabel overlaps + PolarAxes title vs theta ticklabels
+        for axis_name, axis_obj in (("x", ax.xaxis), ("y", ax.yaxis)):
+            ticks = [
+                (tk_i, _bbox_tuple(tk.get_window_extent(renderer)), str(tk.get_text() or ""))
+                for tk_i, tk in enumerate(axis_obj.get_ticklabels())
+                if tk.get_visible() and str(tk.get_text() or "").strip()
+            ]
+            ticks = [(i, b, txt) for i, b, txt in ticks if _bbox_valid(b)]
+            for k in range(len(ticks) - 1):
+                i1, b1, t1 = ticks[k]
+                i2, b2, t2 = ticks[k + 1]
+                if _boxes_collide(b1, b2, pad_px=0.0):
+                    _add(
+                        "TICKLABEL_COLLISION",
+                        f"ax[{ax_idx}].{axis_name}tick[{i1}]:{t1!r}",
+                        f"ax[{ax_idx}].{axis_name}tick[{i2}]:{t2!r}",
+                        f"Adjacent {axis_name}-tick labels {t1!r} and {t2!r} overlap",
+                    )
+            if ax.name == "polar" and axis_name == "x" and ax.title.get_visible() and str(ax.title.get_text() or "").strip():
+                tbb = _bbox_tuple(ax.title.get_window_extent(renderer))
+                if _bbox_valid(tbb):
+                    for _, kb, ktxt in ticks:
+                        if _boxes_collide(tbb, kb, pad_px=pad):
+                            _add(
+                                "POLAR_TITLE_COLLISION",
+                                f"ax[{ax_idx}].polar_title:{ax.title.get_text()[:24]!r}",
+                                f"ax[{ax_idx}].theta_tick:{ktxt!r}",
+                                f"PolarAxes title collides with angular tick label {ktxt!r}",
+                            )
+
+    # Pairwise free Text vs Text
+    for i in range(len(free_texts)):
+        na, ba = free_texts[i]
+        for j in range(i + 1, len(free_texts)):
+            nb, bb = free_texts[j]
+            if _boxes_collide(ba, bb, pad_px=pad):
+                _add("TEXT_COLLISION", na, nb, f"Overlapping text labels: {na} vs {nb}")
+
+    # Free Text vs Title/Axis labels
+    for na, ba in free_texts:
+        for nb, bb, _ in all_titles_labels:
+            if _boxes_collide(ba, bb, pad_px=pad):
+                _add("TEXT_TITLE_COLLISION", na, nb, f"Text overlaps title/axis label: {na} vs {nb}")
+
+    # Title vs Title/Axis labels across subplots
+    for i in range(len(all_titles_labels)):
+        na, ba, _ = all_titles_labels[i]
+        for j in range(i + 1, len(all_titles_labels)):
+            nb, bb, _ = all_titles_labels[j]
+            if _boxes_collide(ba, bb, pad_px=0.0):
+                _add("TITLE_LABEL_COLLISION", na, nb, f"Title/label collision: {na} vs {nb}")
+
+    # Card patch containment (text overflow) + card vs card overlap
+    for na, ba in free_texts:
+        area_t = max(1e-6, _box_area(ba))
+        cx = 0.5 * (ba[0] + ba[2])
+        cy = 0.5 * (ba[1] + ba[3])
+        for nc, bc in cards:
+            center_inside = (bc[0] <= cx <= bc[2]) and (bc[1] <= cy <= bc[3])
+            inter = _intersection_area(ba, bc)
+            if center_inside or (inter / area_t > 0.20):
+                if ba[0] < bc[0] - 0.5 or ba[2] > bc[2] + 0.5 or ba[1] < bc[1] - 0.5 or ba[3] > bc[3] + 0.5:
+                    _add(
+                        "CARD_TEXT_OVERFLOW",
+                        na,
+                        nc,
+                        f"Text {na} overflows enclosing FancyBboxPatch border {nc}",
+                    )
+
+    for i in range(len(cards)):
+        na, ba = cards[i]
+        for j in range(i + 1, len(cards)):
+            nb, bb = cards[j]
+            inter = _intersection_area(ba, bb)
+            min_area = max(1e-6, min(_box_area(ba), _box_area(bb)))
+            # Ignore deliberate nested card containers (>85% inside another card)
+            if inter > 0 and (inter / min_area) < 0.85 and _boxes_collide(ba, bb, pad_px=0.0):
+                _add("PATCH_COLLISION", na, nb, f"Overlapping FancyBboxPatch borders: {na} vs {nb}")
+
+    # Legend vs Text, Titles, Colorbars, Data artists, other Legends
+    for i in range(len(legends)):
+        nl, bl, _ = legends[i]
+        for j in range(i + 1, len(legends)):
+            nl2, bl2, _ = legends[j]
+            if _boxes_collide(bl, bl2, pad_px=pad):
+                _add("LEGEND_COLLISION", nl, nl2, f"Legends overlap: {nl} vs {nl2}")
+        for nt, bt in free_texts:
+            if _boxes_collide(bl, bt, pad_px=pad):
+                _add("LEGEND_TEXT_COLLISION", nl, nt, f"Legend {nl} collides with {nt}")
+        for na, ba, _ in all_titles_labels:
+            if _boxes_collide(bl, ba, pad_px=pad):
+                _add("LEGEND_TITLE_COLLISION", nl, na, f"Legend {nl} collides with {na}")
+        for nc, bc, _ in colorbars:
+            if _boxes_collide(bl, bc, pad_px=pad):
+                _add("LEGEND_COLORBAR_COLLISION", nl, nc, f"Legend {nl} collides with {nc}")
+        for nd, bd, _ in data_boxes:
+            if _boxes_collide(bl, bd, pad_px=pad):
+                _add("LEGEND_DATA_COLLISION", nl, nd, f"Legend {nl} overlaps plotted data artist {nd}")
+                break
+
+    # Colorbar vs free texts and main titles/labels
+    for nc, bc, cbar_ax in colorbars:
+        for nt, bt in free_texts:
+            if _boxes_collide(bc, bt, pad_px=pad):
+                _add("COLORBAR_TEXT_COLLISION", nc, nt, f"Colorbar {nc} collides with {nt}")
+        for na, ba, owner_ax in all_titles_labels:
+            if owner_ax is not cbar_ax and _boxes_collide(bc, ba, pad_px=pad):
+                _add("COLORBAR_LABEL_COLLISION", nc, na, f"Colorbar {nc} collides with {na}")
+
+    # Free Text vs Data artists (PathCollection dots, BarContainer bars, LineCollection errorbars)
+    for nt, bt in free_texts:
+        for nd, bd, _ in data_boxes:
+            if _boxes_collide(bt, bd, pad_px=pad):
+                _add("TEXT_DATA_COLLISION", nt, nd, f"Text {nt} overlaps data artist {nd}")
+                break
+
+    return {
+        "passed": len(collisions) == 0,
+        "min_pad_px": pad,
+        "collision_count": len(collisions),
+        "collisions": collisions,
+    }
+
+
+def _load_luminance_0_255(image_path: str | Path) -> np.ndarray:
+    """Load an image composited onto opaque #FFFFFF and return [0, 255] ITU-R BT.709 luminance."""
+    p = Path(image_path)
+    with Image.open(p) as im:
+        rgba = im.convert("RGBA")
+        arr = np.asarray(rgba, dtype=np.float64)
+    alpha = arr[..., 3:4] / 255.0
+    rgb = arr[..., :3] * alpha + 255.0 * (1.0 - alpha)
+    return 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
+
+
+def audit_microscopy_luminance(
+    image_paths: Sequence[str | Path],
+    min_l: float = 95.0,
+    max_delta_l: float = 22.0,
+) -> dict[str, Any]:
+    """Audit brightfield microscopy foreground luminance continuity across panels.
+
+    Photographic Texture Guard:
+      Images with luminance `IQR < 12.0` (e.g. flat solid vector color fills like `#8F72B5`
+      or solid legend patches) are skipped so they never trigger false microscopy alarms.
+    """
+    evaluated: list[dict[str, Any]] = []
+    findings: list[dict[str, Any]] = []
+    prev_photo: dict[str, Any] | None = None
+
+    for raw_p in image_paths:
+        p = Path(raw_p)
+        if not p.is_file():
+            findings.append(
+                {
+                    "rule_code": "IMAGE_NOT_FOUND",
+                    "severity": "CRITICAL",
+                    "file": p.name,
+                    "detail": f"Image file not found: {p.name}",
+                }
+            )
+            continue
+
+        lum = _load_luminance_0_255(p)
+        q25, q75 = np.percentile(lum, [25.0, 75.0])
+        iqr = float(q75 - q25)
+        if iqr < 12.0:
+            evaluated.append(
+                {
+                    "file": p.name,
+                    "iqr": round(iqr, 3),
+                    "foreground_l": None,
+                    "skipped_non_photographic": True,
+                    "reason": "luminance_iqr_lt_12",
+                }
+            )
+            continue
+
+        fg_mask = lum < 242.0
+        fg_l = float(np.mean(lum[fg_mask])) if float(np.mean(fg_mask)) >= 0.05 else float(np.mean(lum))
+        rec = {
+            "file": p.name,
+            "iqr": round(iqr, 3),
+            "foreground_l": round(fg_l, 3),
+            "skipped_non_photographic": False,
+        }
+        evaluated.append(rec)
+
+        if fg_l < float(min_l):
+            findings.append(
+                {
+                    "rule_code": "MICROSCOPY_LOW_LUMINANCE",
+                    "severity": "HIGH",
+                    "file": p.name,
+                    "detail": f"Brightfield foreground luminance L={fg_l:.2f} < {float(min_l):.1f}",
+                }
+            )
+
+        if prev_photo is not None:
+            delta = abs(fg_l - float(prev_photo["foreground_l"]))
+            if delta > float(max_delta_l):
+                findings.append(
+                    {
+                        "rule_code": "MICROSCOPY_LUMINANCE_DISCONTINUITY",
+                        "severity": "HIGH",
+                        "file": p.name,
+                        "detail": (
+                            f"Adjacent luminance jump |ΔL|={delta:.2f} > {float(max_delta_l):.1f} "
+                            f"between {prev_photo['file']} (L={prev_photo['foreground_l']:.1f}) and {p.name} (L={fg_l:.1f})"
+                        ),
+                    }
+                )
+        prev_photo = rec
+
+    return {
+        "passed": len(findings) == 0,
+        "min_l": float(min_l),
+        "max_delta_l": float(max_delta_l),
+        "evaluated_images": evaluated,
+        "findings": findings,
+    }
+
+
+def check_uncropped_multipanel_raster(
+    image_path: str | Path,
+    max_blank_frac: float = 0.35,
+) -> dict[str, Any]:
+    """Flag raster panel crops with excessive lateral near-white blank columns (> max_blank_frac)."""
+    p = Path(image_path)
+    if not p.is_file():
+        return {
+            "path": p.name,
+            "passed": False,
+            "lateral_blank_frac": 0.0,
+            "findings": [
+                {
+                    "rule_code": "IMAGE_NOT_FOUND",
+                    "severity": "CRITICAL",
+                    "file": p.name,
+                    "detail": f"Image file not found: {p.name}",
+                }
+            ],
+        }
+
+    lum = _load_luminance_0_255(p)
+    width = int(lum.shape[1])
+    blank_cols = np.mean(lum >= 245.0, axis=0) >= 0.985
+
+    left_cols = 0
+    for val in blank_cols:
+        if bool(val):
+            left_cols += 1
+        else:
+            break
+
+    right_cols = 0
+    if left_cols < width:
+        for val in blank_cols[::-1]:
+            if bool(val):
+                right_cols += 1
+            else:
+                break
+
+    lateral_blank_frac = float((left_cols + right_cols) / max(1, width))
+    total_blank_frac = float(np.mean(blank_cols))
+    findings: list[dict[str, Any]] = []
+    if lateral_blank_frac > float(max_blank_frac):
+        findings.append(
+            {
+                "rule_code": "UNCROPPED_MULTIPANEL_RASTER",
+                "severity": "HIGH",
+                "file": p.name,
+                "detail": (
+                    f"Excessive lateral near-white blank margin: {lateral_blank_frac * 100:.1f}% > "
+                    f"{float(max_blank_frac) * 100:.1f}% ({left_cols}+{right_cols} / {width} px)"
+                ),
+            }
+        )
+
+    return {
+        "path": p.name,
+        "width_px": width,
+        "left_blank_cols": left_cols,
+        "right_blank_cols": right_cols,
+        "lateral_blank_frac": round(lateral_blank_frac, 4),
+        "total_blank_frac": round(total_blank_frac, 4),
+        "max_blank_frac": float(max_blank_frac),
+        "passed": len(findings) == 0,
+        "findings": findings,
+    }
+
+
+def audit_visual_bundle(
+    *,
+    scripts: Sequence[str | Path] = (),
+    images: Sequence[str | Path] = (),
+    target_width_in: float = 9.2,
+    min_l: float = 95.0,
+    max_delta_l: float = 22.0,
+    max_blank_frac: float = 0.35,
+) -> dict[str, Any]:
+    """Run all P5 visual hygiene gates over plotting scripts and raster images."""
+    script_reports: list[dict[str, Any]] = []
+    all_findings: list[dict[str, Any]] = []
+
+    for sp in scripts:
+        rep = audit_plotting_script(sp, target_width_in=target_width_in)
+        script_reports.append(rep)
+        all_findings.extend(rep["findings"])
+
+    lum_report: dict[str, Any] | None = None
+    margin_reports: list[dict[str, Any]] = []
+    if images:
+        lum_report = audit_microscopy_luminance(images, min_l=min_l, max_delta_l=max_delta_l)
+        all_findings.extend(lum_report["findings"])
+        for ip in images:
+            mr = check_uncropped_multipanel_raster(ip, max_blank_frac=max_blank_frac)
+            margin_reports.append(mr)
+            all_findings.extend(mr["findings"])
+
+    passed = len(all_findings) == 0
+    return {
+        "verdict": "VISUAL-CLEAN" if passed else "VISUAL-REJECTED",
+        "passed": passed,
+        "target_width_in": float(target_width_in),
+        "scripts_audited": script_reports,
+        "images_audited": [Path(i).name for i in images],
+        "microscopy_luminance": lum_report,
+        "raster_margin_checks": margin_reports,
+        "total_findings": len(all_findings),
+        "findings": all_findings,
+    }
