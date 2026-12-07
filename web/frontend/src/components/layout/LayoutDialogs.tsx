@@ -17,7 +17,7 @@ export function LayoutDialogs(): React.ReactElement {
   const setStudioMode = useStudioStore((s) => s.setStudioMode);
   const uploadFile = useStudioStore((s) => s.uploadFile);
 
-  const [codeTab, setCodeTab] = useState<"r" | "py">("r");
+  const [codeTab, setCodeTab] = useState<"r" | "py" | "mpl_hook" | "r_hook">("r");
   const [copied, setCopied] = useState(false);
 
   const handleSendToFigureColor = async (): Promise<void> => {
@@ -36,7 +36,11 @@ export function LayoutDialogs(): React.ReactElement {
   const snippet = composed
     ? codeTab === "r"
       ? composed.mode_b_contract.r_snippet
-      : composed.mode_b_contract.python_snippet
+      : codeTab === "py"
+        ? composed.mode_b_contract.python_snippet
+        : codeTab === "mpl_hook"
+          ? composed.mode_b_contract.mpl_hook_snippet || composed.mode_b_contract.python_snippet
+          : composed.mode_b_contract.r_ggplot_hook_snippet || composed.mode_b_contract.r_snippet
     : "";
 
   return (
@@ -126,6 +130,14 @@ export function LayoutDialogs(): React.ReactElement {
           <button
             type="button"
             className="dq-btn"
+            onClick={() => void downloadExport("typst")}
+          >
+            <FileCode2 size={14} strokeWidth={1.6} aria-hidden="true" />
+            <span>{t("layoutStudio.dialog.dlTypst")}</span>
+          </button>
+          <button
+            type="button"
+            className="dq-btn"
             onClick={() => void downloadExport("png", 300)}
           >
             <Download size={14} strokeWidth={1.6} aria-hidden="true" />
@@ -177,6 +189,22 @@ export function LayoutDialogs(): React.ReactElement {
                 onClick={() => setCodeTab("py")}
               >
                 <span>{t("layoutStudio.dialog.tabPy")}</span>
+              </button>
+              <button
+                type="button"
+                className="dq-mode-switch__btn"
+                aria-pressed={codeTab === "mpl_hook"}
+                onClick={() => setCodeTab("mpl_hook")}
+              >
+                <span>{t("layoutStudio.dialog.tabMplHook")}</span>
+              </button>
+              <button
+                type="button"
+                className="dq-mode-switch__btn"
+                aria-pressed={codeTab === "r_hook"}
+                onClick={() => setCodeTab("r_hook")}
+              >
+                <span>{t("layoutStudio.dialog.tabRHook")}</span>
               </button>
             </div>
 

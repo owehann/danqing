@@ -314,6 +314,8 @@ export interface LayoutComposeResult {
   mode_b_contract: {
     r_snippet: string;
     python_snippet: string;
+    mpl_hook_snippet?: string;
+    r_ggplot_hook_snippet?: string;
   };
 }
 
@@ -425,7 +427,7 @@ interface LayoutStudioState {
   getComposePayload: () => Record<string, unknown>;
   refreshCompose: () => Promise<void>;
   exportHandoffSvgFile: () => Promise<File | null>;
-  downloadExport: (format: "pdf" | "svg" | "png" | "lockfile", dpi?: number) => Promise<void>;
+  downloadExport: (format: "pdf" | "svg" | "png" | "lockfile" | "typst", dpi?: number) => Promise<void>;
 }
 
 let composeAbort: AbortController | null = null;
@@ -1332,7 +1334,7 @@ export const useLayoutStudioStore = create<LayoutStudioState>((set, get) => ({
     }
   },
 
-  downloadExport: async (format: "pdf" | "svg" | "png" | "lockfile", dpi = 300) => {
+  downloadExport: async (format: "pdf" | "svg" | "png" | "lockfile" | "typst", dpi = 300) => {
     const s = get();
     const res = await fetch("/api/v2/layout/export", {
       method: "POST",
@@ -1344,7 +1346,7 @@ export const useLayoutStudioStore = create<LayoutStudioState>((set, get) => ({
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    const ext = format === "lockfile" ? "lock.json" : format;
+    const ext = format === "lockfile" ? "lock.json" : format === "typst" ? "typ" : format;
     a.download = `danqing_layout_${s.journalId}_${s.selectedIds.length}panels.${ext}`;
     document.body.appendChild(a);
     a.click();

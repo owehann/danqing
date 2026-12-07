@@ -20,6 +20,8 @@ export function FigureCanvas(): React.ReactElement | null {
   const hoveredStyleId = useStudioStore((s) => s.hoveredStyleId);
   const hoveredSwatch = useStudioStore((s) => s.hoveredSwatch);
   const hoveredAlpha = useStudioStore((s) => s.hoveredAlpha);
+  const forensicHighlightPair = useStudioStore((s) => s.forensicHighlightPair);
+  const setForensicHighlightPair = useStudioStore((s) => s.setForensicHighlightPair);
   const isComparingOriginal = useStudioStore((s) => s.isComparingOriginal);
   const splitCompareActive = useStudioStore((s) => s.splitCompareActive);
   const cvdMode = useStudioStore((s) => s.cvdMode);
@@ -647,6 +649,17 @@ export function FigureCanvas(): React.ReactElement | null {
           </div>
         ) : isUpdating ? (
           <div className="dq-status-pill">{t("canvas.updating")}</div>
+        ) : forensicHighlightPair ? (
+          <div className="dq-status-pill">
+            <span>{t("figureForensics.canvasBanner", { label: forensicHighlightPair.label })}</span>
+            <button
+              type="button"
+              className="dq-btn dq-btn--xs"
+              onClick={() => setForensicHighlightPair(null)}
+            >
+              {t("figureForensics.clearLocateBtn")}
+            </button>
+          </div>
         ) : null}
 
         <div
@@ -725,6 +738,31 @@ export function FigureCanvas(): React.ReactElement | null {
               />
             </>
           ) : null}
+
+          {forensicHighlightPair
+            ? ([forensicHighlightPair.bboxA, forensicHighlightPair.bboxB] as const).map(
+                (bx, idx) =>
+                  bx ? (
+                    <div
+                      key={idx}
+                      aria-hidden="true"
+                      style={{
+                        position: "absolute",
+                        left: `${bx[0] * 100}%`,
+                        top: `${bx[1] * 100}%`,
+                        width: `${bx[2] * 100}%`,
+                        height: `${bx[3] * 100}%`,
+                        border: "2px dashed #C85A53",
+                        background: "rgba(200, 90, 83, 0.12)",
+                        borderRadius: 4,
+                        boxShadow: "0 2px 8px rgba(17, 17, 19, 0.12)",
+                        pointerEvents: "none",
+                        zIndex: 6,
+                      }}
+                    />
+                  ) : null,
+              )
+            : null}
 
           <canvas ref={overlayCanvasRef} className="dq-overlay-canvas" aria-hidden="true" />
         </div>

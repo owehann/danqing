@@ -14,7 +14,9 @@ from fastapi import APIRouter, File, Form, HTTPException, Response, UploadFile
 from pydantic import BaseModel, Field
 from scipy.stats import binomtest
 
+from danqing.certificate import build_defect_ticket_bundle, extract_defect_findings_from_report
 from danqing.manuscript_gatekeeper import audit_manuscript_bundle
+from danqing.visual_kb import load_domain_knowledge_context
 
 manuscript_router = APIRouter(prefix="/api/v2", tags=["manuscript_v4"])
 
@@ -33,11 +35,12 @@ class PsychophysicsEvaluateRequest(BaseModel):
 @manuscript_router.post("/manuscript/audit")
 async def post_manuscript_audit(
     file: UploadFile | None = File(default=None),
+    evidence_file: UploadFile | None = File(default=None),
     sample: str = Form(default=""),
     compile_fixes: bool = Form(default=False),
     palette_id: str = Form(default="cns_harmony_lineage"),
 ) -> dict[str, Any]:
-    """Audit a manuscript .zip/.tar.gz archive or bundled sample across Gates M1-M5."""
+    """Audit a manuscript .zip/.tar.gz archive or bundled sample across Gates M1-M5 (+ optional Gewu grounding)."""
     with tempfile.TemporaryDirectory() as tmp_dir:
         tmp_p = Path(tmp_dir)
         out_dir = tmp_p / "audit_out"
@@ -67,11 +70,58 @@ async def post_manuscript_audit(
             compile_fixes=compile_fixes,
             palette_id=palette_id or "cns_harmony_lineage",
         )
+
+        grounding_info: dict[str, Any] | None = None
+        if evidence_file is not None and (evidence_file.filename or "").strip():
+            ev_bytes = await evidence_file.read(10 * 1024 * 1024 + 1)
+            if len(ev_bytes) > 10 * 1024 * 1024:
+                raise HTTPException(status_code=413, detail="Evidence bundle JSON exceeds 10 MB limit")
+            ev_p = tmp_p / Path(evidence_file.filename or "evidence_bundle.json").name
+            ev_p.write_bytes(ev_bytes)
+            kb_res = load_domain_knowledge_context(ev_p)
+            ctx_obj = kb_res.get("context") or {}
+            grounding_info = {
+                "filename": ev_p.name,
+                "verified": bool(kb_res.get("verified")),
+                "source_schema": str(kb_res.get("source_schema") or ""),
+                "errors": list(kb_res.get("errors") or []),
+                "domains_covered": list(ctx_obj.get("domains_covered") or []),
+                "open_problems_count": len(ctx_obj.get("open_problems") or []),
+                "falsified_priors_count": len(ctx_obj.get("falsified_priors") or []),
+                "verified_dois_count": len(ctx_obj.get("verified_dois") or []),
+            }
+            if not kb_res.get("verified"):
+                report["all_passes_clean"] = False
+
+        raw_findings = extract_defect_findings_from_report(
+            "audit-manuscript",
+            report,
+            target_p.name,
+        )
+        if grounding_info and not grounding_info["verified"]:
+            raw_findings.append(
+                {
+                    "category": "SOURCE_DATA_MISMATCH",
+                    "severity": "HIGH",
+                    "target_pillar": "gewu",
+                    "evidence_path": grounding_info["filename"],
+                    "blocking": True,
+                    "detail": "; ".join(grounding_info["errors"]),
+                }
+            )
+        defect_tickets = build_defect_ticket_bundle(
+            str(report.get("target_name") or "manuscript_bundle"),
+            raw_findings,
+            target_p.name,
+        )
+
         html_p = Path(report["referee_report_html_path"])
         cert_p = Path(report["passport_certificate_path"])
         patch_p = Path(report["pass_m2_typography"]["patch_path"])
         return {
             "report": report,
+            "domain_knowledge_grounding": grounding_info,
+            "defect_tickets": defect_tickets,
             "referee_report_html": html_p.read_text("utf-8") if html_p.is_file() else "",
             "patch_text": patch_p.read_text("utf-8") if patch_p.is_file() else "",
             "passport_certificate": json.loads(cert_p.read_text("utf-8")) if cert_p.is_file() else {},

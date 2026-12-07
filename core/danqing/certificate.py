@@ -112,7 +112,7 @@ def build_fidelity_certificate(
     metadata: dict[str, Any] | None = None,
     aesthetic_dna_manifest: dict[str, Any] | None = None,
     base_dir: str | Path | None = None,
-    danqing_version: str = "1.0.0",
+    danqing_version: str = "1.1.0",
 ) -> dict[str, Any]:
     """Build a self-verifying Danqing Fidelity Certificate across Figure, Layout, Table, or Bundle."""
     norm_inputs = _normalize_artifacts(inputs, default_role="input", base_dir=base_dir)

@@ -31,6 +31,13 @@ interface ErrorModalPayload {
   filename?: string;
 }
 
+export interface ForensicHighlightPair {
+  findingId: string;
+  label: string;
+  bboxA: [number, number, number, number] | null;
+  bboxB: [number, number, number, number] | null;
+}
+
 interface StudioStore {
   studioMode: StudioMode;
   pageMode: PageMode;
@@ -55,6 +62,7 @@ interface StudioStore {
   hoveredStyleId: string | null;
   hoveredSwatch: { entityId: string; hex: string } | null;
   hoveredAlpha: { entityId: string; alpha: number } | null;
+  forensicHighlightPair: ForensicHighlightPair | null;
 
   isComparingOriginal: boolean;
   splitCompareActive: boolean;
@@ -123,6 +131,7 @@ interface StudioStore {
   setHoveredStyle: (styleId: string | null) => void;
   setHoveredSwatch: (swatch: { entityId: string; hex: string } | null) => void;
   setHoveredAlpha: (item: { entityId: string; alpha: number } | null) => void;
+  setForensicHighlightPair: (pair: ForensicHighlightPair | null) => void;
   setComparingOriginal: (comparing: boolean) => void;
   toggleSplitCompare: () => void;
   setCvdMode: (mode: CvdMode) => void;
@@ -180,6 +189,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   hoveredStyleId: null,
   hoveredSwatch: null,
   hoveredAlpha: null,
+  forensicHighlightPair: null,
 
   isComparingOriginal: false,
   splitCompareActive: false,
@@ -342,6 +352,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
       hoveredPaletteId: null,
       hoveredStyleId: null,
       hoveredSwatch: null,
+      forensicHighlightPair: null,
       openedFigureIds: nextOpened,
       slowWarning: Boolean(data.slow_warning),
     });
@@ -359,6 +370,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
       hoveredPaletteId: null,
       hoveredStyleId: null,
       hoveredSwatch: null,
+      forensicHighlightPair: null,
     });
   },
 
@@ -669,6 +681,9 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
   },
   setHoveredAlpha: (item) => {
     set({ hoveredAlpha: item });
+  },
+  setForensicHighlightPair: (pair) => {
+    set({ forensicHighlightPair: pair });
   },
   setComparingOriginal: (comparing: boolean) => {
     set({ isComparingOriginal: comparing });

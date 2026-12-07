@@ -1,8 +1,9 @@
-import React, { useId, useMemo } from "react";
+import React, { useEffect, useId, useMemo, useState } from "react";
 import {
   ArrowLeft,
   Check,
   ChevronDown,
+  Download,
   FileCode2,
   PanelRightClose,
   Plus,
@@ -123,6 +124,67 @@ export function LayoutRightSidebar(): React.ReactElement {
   const composed = useLayoutStudioStore((s) => s.composed);
 
   const setInspectorTab = useLayoutStudioStore((s) => s.setInspectorTab);
+  const getComposePayload = useLayoutStudioStore((s) => s.getComposePayload);
+
+  const [hygieneBusy, setHygieneBusy] = useState(false);
+  const [hygieneReport, setHygieneReport] = useState<{
+    passed: boolean;
+    raster_panel_count: number;
+    luminance: {
+      passed: boolean;
+      evaluated_images: Array<{
+        panel_id: string;
+        tag_label: string;
+        foreground_l?: number | null;
+        iqr_l?: number;
+        is_photographic?: boolean;
+      }>;
+    };
+    findings: Array<{
+      rule_code: string;
+      severity: string;
+      panel_id: string;
+      tag_label: string;
+      detail: string;
+    }>;
+    defect_tickets: {
+      tickets: Array<Record<string, unknown>>;
+    } & Record<string, unknown>;
+  } | null>(null);
+
+  useEffect(() => {
+    setHygieneReport(null);
+  }, [selectedIds.join(",")]);
+
+  const runLayoutHygiene = async (): Promise<void> => {
+    if (hygieneBusy || selectedIds.length === 0) return;
+    setHygieneBusy(true);
+    try {
+      const res = await fetch("/api/v2/layout/visual-hygiene", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(getComposePayload()),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setHygieneReport(data);
+      }
+    } finally {
+      setHygieneBusy(false);
+    }
+  };
+
+  const downloadLayoutTickets = (tickets: unknown): void => {
+    const blob = new Blob([JSON.stringify(tickets, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `layout_${journalId}_defect_tickets.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
   const applyJournalPreset = useLayoutStudioStore((s) => s.applyJournalPreset);
   const setCustomDimensions = useLayoutStudioStore((s) => s.setCustomDimensions);
   const setTagCaseOverride = useLayoutStudioStore((s) => s.setTagCaseOverride);
@@ -662,6 +724,125 @@ export function LayoutRightSidebar(): React.ReactElement {
               </div>
             </section>
           ) : null}
+
+          <section className="dq-layout-block">
+            <div className="dq-layout-panel-head">
+              <h3 className="dq-layout-block__title">{t("layoutStudio.right.hygieneHeading")}</h3>
+              {hygieneReport ? (
+                <span
+                  className={`dq-style-pill${
+                    hygieneReport.passed ? " dq-style-pill--pass" : ""
+                  }`}
+                >
+                  {hygieneReport.passed
+                    ? t("figureForensics.cleanBadge")
+                    : t("figureForensics.issueBadge", {
+                        count: hygieneReport.findings.length,
+                      })}
+                </span>
+              ) : null}
+            </div>
+            <p className="dq-radio-help" style={{ margin: "4px 0 8px" }}>
+              {t("layoutStudio.right.hygieneHint")}
+            </p>
+            <button
+              type="button"
+              className="dq-btn dq-btn--xs"
+              style={{ width: "100%", justifyContent: "center" }}
+              disabled={hygieneBusy || selectedIds.length === 0}
+              onClick={() => void runLayoutHygiene()}
+            >
+              <ScanSearch size={13} strokeWidth={1.6} aria-hidden="true" />
+              <span>
+                {hygieneBusy
+                  ? t("layoutStudio.right.hygieneRunning")
+                  : t("layoutStudio.right.hygieneRunBtn")}
+              </span>
+            </button>
+
+            {hygieneReport ? (
+              <div
+                style={{
+                  marginTop: 8,
+                  display: "flex",
+                  flexDirection: "column",
+                  gap: 6,
+                  fontSize: 11.5,
+                  color: "var(--text-2)",
+                  fontVariantNumeric: "tabular-nums",
+                }}
+              >
+                <strong>
+                  {hygieneReport.raster_panel_count === 0
+                    ? t("layoutStudio.right.hygieneNoRasters")
+                    : hygieneReport.passed
+                      ? t("layoutStudio.right.hygieneClean", {
+                          count: hygieneReport.raster_panel_count,
+                        })
+                      : t("layoutStudio.right.hygieneIssues", {
+                          total: hygieneReport.raster_panel_count,
+                          issues: hygieneReport.findings.length,
+                        })}
+                </strong>
+
+                {hygieneReport.luminance.evaluated_images.length > 0 ? (
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 5 }}>
+                    {hygieneReport.luminance.evaluated_images.map((ev, idx) =>
+                      typeof ev.foreground_l === "number" ? (
+                        <span key={`${ev.panel_id}_${idx}`} className="dq-style-pill">
+                          {t("layoutStudio.right.hygieneLumChip", {
+                            tag: ev.tag_label || ev.panel_id,
+                            l: Math.round(ev.foreground_l),
+                          })}
+                        </span>
+                      ) : null,
+                    )}
+                  </div>
+                ) : null}
+
+                {hygieneReport.findings.slice(0, 6).map((fd, idx) => (
+                  <div
+                    key={`${fd.rule_code}_${idx}`}
+                    style={{
+                      padding: "6px 8px",
+                      borderRadius: 6,
+                      border: "1px solid var(--border)",
+                      background: "var(--bg-subtle)",
+                      display: "flex",
+                      flexDirection: "column",
+                      gap: 4,
+                    }}
+                  >
+                    <span style={{ fontSize: 11 }}>{fd.detail}</span>
+                    {fd.panel_id ? (
+                      <button
+                        type="button"
+                        className="dq-btn dq-btn--xs"
+                        style={{ alignSelf: "flex-start" }}
+                        onClick={() => setFocusedPanelId(fd.panel_id, true)}
+                      >
+                        {t("layoutStudio.right.hygieneFocusPanel", {
+                          tag: fd.tag_label || fd.panel_id,
+                        })}
+                      </button>
+                    ) : null}
+                  </div>
+                ))}
+
+                {hygieneReport.defect_tickets.tickets.length > 0 ? (
+                  <button
+                    type="button"
+                    className="dq-btn dq-btn--xs"
+                    style={{ alignSelf: "flex-start" }}
+                    onClick={() => downloadLayoutTickets(hygieneReport.defect_tickets)}
+                  >
+                    <Download size={12} strokeWidth={1.6} aria-hidden="true" />
+                    <span>{t("figureForensics.dlTicketsBtn")}</span>
+                  </button>
+                ) : null}
+              </div>
+            ) : null}
+          </section>
 
           <div className="dq-audit-quick-actions">
             <button

@@ -2905,11 +2905,13 @@ def legacy_download(scene_id: str) -> Response:
 
 
 from web.backend.aesthetic_routes import aesthetic_router
+from web.backend.forensic_routes import forensic_router
 from web.backend.layout_routes import layout_router
 from web.backend.manuscript_routes import manuscript_router
 from web.backend.table_routes import table_router
 
 app.include_router(aesthetic_router)
+app.include_router(forensic_router)
 app.include_router(layout_router)
 app.include_router(table_router)
 app.include_router(manuscript_router)

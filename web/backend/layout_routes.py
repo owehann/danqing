@@ -2,20 +2,30 @@
 
 from __future__ import annotations
 
+import base64
 from collections import OrderedDict
+import io
 import json
 import os
 from pathlib import Path
+import re
+import tempfile
 from typing import Any, Literal
 from urllib.parse import quote
 import uuid
 
 from fastapi import APIRouter, File, HTTPException, Response, UploadFile
+from PIL import Image
 from pydantic import BaseModel, Field
 
+from danqing.certificate import build_defect_ticket_bundle, extract_defect_findings_from_report
+from danqing.external_oracles import compile_layout_typst_adapter
+from danqing.image_forensics import audit_image_duplications
 from danqing.layout.compiler import TypographyConfig, compile_modular_scene, render_naive_uniform_svg
 from danqing.layout.exporter import build_mode_b_slot_contract, render_scene_pdf, render_scene_svg, render_svg_to_png
 from danqing.layout.gates import run_layout_gates
+from danqing.mpl import export_r_ggplot_hook, get_rcparams
+from danqing.visual_hygiene import audit_microscopy_luminance, check_uncropped_multipanel_raster
 from danqing.layout.ir import (
     BentoBlock,
     BentoRow,
@@ -474,6 +484,24 @@ def api_layout_compose(req: ComposeRequest) -> dict[str, Any]:
     eff_max_h = req.custom_max_height_mm or JOURNAL_SPECS.get(req.journal_id, JOURNAL_SPECS["nature_double"]).max_height_mm
     audit = run_layout_gates(scene, selected, max_height_mm=eff_max_h)
     contract = build_mode_b_slot_contract(scene)
+    col_tier: Literal["single", "one_half", "double", "slide"] = (
+        "single"
+        if scene.width_mm <= 100.0
+        else ("one_half" if scene.width_mm <= 140.0 else ("double" if scene.width_mm <= 210.0 else "slide"))
+    )
+    rc_preview = get_rcparams(preset="cns_clean", column=col_tier, min_font_pt=max(6.0, float(req.tick_pt)))
+    w_in_rc, h_in_rc = rc_preview["figure.figsize"]
+    contract["mpl_hook_snippet"] = (
+        f"# Danqing Upstream Python Hook synced to {req.journal_id} ({round(scene.width_mm, 1)} mm)\n"
+        f"import danqing.mpl as dqmpl\n"
+        f"import matplotlib.pyplot as plt\n\n"
+        f"dqmpl.use(preset='cns_clean', column={col_tier!r}, min_font_pt={max(6.0, float(req.tick_pt)):.1f})\n"
+        f"fig, ax = plt.subplots(figsize=({w_in_rc}, {h_in_rc}))\n"
+        f"# ... build panel graphics ...\n"
+        f"assert dqmpl.check_figure_collisions(fig)['passed']\n"
+        f"fig.savefig('panel_ready.pdf')\n"
+    )
+    contract["r_ggplot_hook_snippet"] = export_r_ggplot_hook(None, preset="cns_clean")
 
     txts_by_panel: dict[str, list[dict[str, Any]]] = {}
     for ct in scene.texts:
@@ -601,6 +629,24 @@ def api_layout_export(req: ExportRequest) -> Response:
             media_type="application/json",
             headers={"Content-Disposition": f'attachment; filename="{quote("figure_layout.lock.json")}"'},
         )
+    if fmt in ("typst", "typ"):
+        meta_fname = {m["panel_id"]: str(m.get("filename") or m["panel_id"]) for m in _CATALOG_META}
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            typ_out = Path(tmp_dir) / f"{stem}.typ"
+            compile_layout_typst_adapter(
+                scene,
+                typ_out,
+                panel_paths=[
+                    str(getattr(p, "filename", "") or meta_fname.get(p.panel_id, p.panel_id))
+                    for p in selected
+                ],
+            )
+            typ_bytes = typ_out.read_bytes()
+        return Response(
+            content=typ_bytes,
+            media_type="text/plain; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="{stem}.typ"'},
+        )
 
     pdf_bytes = render_scene_pdf(scene)
     return Response(
@@ -608,3 +654,201 @@ def api_layout_export(req: ExportRequest) -> Response:
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{stem}.pdf"'},
     )
+
+
+_B64_IMG_RE = re.compile(r'data:image/(?:png|jpeg|jpg|webp);base64,([A-Za-z0-9+/=\s]+)', re.I)
+
+
+def _save_bounded_png(raw_img_bytes: bytes, dest_path: Path, max_dim: int = 1600) -> bool:
+    try:
+        with Image.open(io.BytesIO(raw_img_bytes)) as im:
+            im_rgb = im.convert("RGB")
+            w, h = im_rgb.size
+            if min(w, h) < 24:
+                return False
+            if max(w, h) > max_dim:
+                scale = max_dim / float(max(w, h))
+                im_rgb = im_rgb.resize(
+                    (max(24, int(round(w * scale))), max(24, int(round(h * scale)))),
+                    Image.Resampling.BILINEAR,
+                )
+            im_rgb.save(dest_path, format="PNG")
+        return True
+    except Exception:
+        return False
+
+
+@layout_router.post("/visual-hygiene")
+def api_layout_visual_hygiene(req: ComposeRequest) -> dict[str, Any]:
+    """Run P5 brightfield luminance continuity, lateral blank-margin crop checks & P3-1 cross-panel duplication scan."""
+    selected, cfg, rois, povs, rows = _resolve_request(req)
+    scene = compile_modular_scene(
+        selected,
+        cfg,
+        span_overrides=req.span_overrides,
+        locked_overrides=req.locked_overrides,
+        roi_overrides=rois,
+        panel_overrides=povs,
+        bento_rows=rows,
+        source_lookup=dict(_PANEL_STORE),
+    )
+
+    meta_fname = {m["panel_id"]: str(m.get("filename") or m["panel_id"]) for m in _CATALOG_META}
+    tag_by_pid = {sl.panel_id: sl.tag_label for sl in scene.slots}
+    fname_by_pid = {
+        p.panel_id: str(getattr(p, "filename", "") or meta_fname.get(p.panel_id, p.panel_id))
+        for p in selected
+    }
+    linked_roi_pairs: set[frozenset[str]] = set()
+    for p in selected:
+        ov_roi = rois.get(p.panel_id)
+        src_id = (
+            (ov_roi.linked_source_id if ov_roi else None)
+            or getattr(getattr(p, "default_roi", None), "linked_source_id", None)
+        )
+        if src_id:
+            linked_roi_pairs.add(frozenset((p.panel_id, str(src_id))))
+
+    # Collect primary non-overlay raster per panel in slot order (up to 24 panels)
+    panel_raw_bytes: list[tuple[str, str, bytes]] = []
+    seen_pids: set[str] = set()
+
+    by_pid_raster: dict[str, bytes] = {}
+    for cr in scene.rasters:
+        if not cr.is_overlay and cr.panel_id and cr.panel_id not in by_pid_raster:
+            by_pid_raster[cr.panel_id] = cr.png_bytes
+
+    for rl in scene.locked_svgs:
+        if not rl.is_overlay and rl.panel_id and rl.panel_id not in by_pid_raster:
+            m = _B64_IMG_RE.search(rl.svg_inner_xml or "")
+            if m:
+                try:
+                    by_pid_raster[rl.panel_id] = base64.b64decode(re.sub(r"\s+", "", m.group(1)))
+                except Exception:
+                    pass
+
+    for sl in scene.slots:
+        pid = sl.panel_id
+        if pid in seen_pids or pid not in by_pid_raster:
+            continue
+        seen_pids.add(pid)
+        panel_raw_bytes.append((pid, sl.tag_label or pid, by_pid_raster[pid]))
+        if len(panel_raw_bytes) >= 24:
+            break
+
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        tp = Path(tmp_dir)
+        saved_paths: list[Path] = []
+        file_meta: dict[str, dict[str, str]] = {}
+        for idx, (pid, tag_lbl, img_b) in enumerate(panel_raw_bytes):
+            safe_tag = re.sub(r"[^A-Za-z0-9_-]+", "", tag_lbl) or f"p{idx + 1}"
+            fname = f"panel_{safe_tag}_{pid}.png"
+            dest = tp / fname
+            if _save_bounded_png(img_b, dest):
+                saved_paths.append(dest)
+                file_meta[fname] = {
+                    "panel_id": pid,
+                    "tag_label": tag_lbl,
+                    "source_filename": fname_by_pid.get(pid, fname),
+                }
+
+        if not saved_paths:
+            empty_tickets = build_defect_ticket_bundle("layout_hygiene", [], "layout_composition")
+            return {
+                "passed": True,
+                "raster_panel_count": 0,
+                "luminance": {"passed": True, "evaluated_images": [], "findings": []},
+                "margins": [],
+                "duplications": {"clean": True, "n_findings": 0, "findings": []},
+                "findings": [],
+                "defect_tickets": empty_tickets,
+            }
+
+        lum_rep = audit_microscopy_luminance(saved_paths, min_l=95.0, max_delta_l=22.0)
+        for ev in lum_rep.get("evaluated_images") or []:
+            meta = file_meta.get(str(ev.get("file") or ""), {})
+            ev["panel_id"] = meta.get("panel_id", "")
+            ev["tag_label"] = meta.get("tag_label", "")
+            ev["source_filename"] = meta.get("source_filename", "")
+
+        margin_reps: list[dict[str, Any]] = []
+        combined_findings: list[dict[str, Any]] = []
+
+        for f in lum_rep.get("findings") or []:
+            meta = file_meta.get(str(f.get("file") or ""), {})
+            rec = {
+                **f,
+                "panel_id": meta.get("panel_id", ""),
+                "tag_label": meta.get("tag_label", ""),
+                "source_filename": meta.get("source_filename", ""),
+            }
+            combined_findings.append(rec)
+
+        for sp in saved_paths:
+            mr = check_uncropped_multipanel_raster(sp, max_blank_frac=0.35)
+            meta = file_meta.get(sp.name, {})
+            mr["panel_id"] = meta.get("panel_id", "")
+            mr["tag_label"] = meta.get("tag_label", "")
+            mr["source_filename"] = meta.get("source_filename", "")
+            margin_reps.append(mr)
+            for mf in mr.get("findings") or []:
+                combined_findings.append(
+                    {
+                        **mf,
+                        "panel_id": meta.get("panel_id", ""),
+                        "tag_label": meta.get("tag_label", ""),
+                        "source_filename": meta.get("source_filename", ""),
+                    }
+                )
+
+        dup_rep = audit_image_duplications(saved_paths)
+        enriched_dups: list[dict[str, Any]] = []
+        for df in dup_rep.get("findings") or []:
+            oa = Path(str(df.get("object_a") or "")).name
+            ob = Path(str(df.get("object_b") or "")).name
+            ma = file_meta.get(oa, {})
+            mb = file_meta.get(ob, {})
+            pid_a = ma.get("panel_id", "")
+            pid_b = mb.get("panel_id", "")
+            if pid_a and pid_b and frozenset((pid_a, pid_b)) in linked_roi_pairs:
+                continue
+            d_rec = {
+                **df,
+                "panel_id_a": pid_a,
+                "tag_a": ma.get("tag_label", ""),
+                "panel_id_b": pid_b,
+                "tag_b": mb.get("tag_label", ""),
+            }
+            enriched_dups.append(d_rec)
+            combined_findings.append(
+                {
+                    "rule_code": str(df.get("rule_code") or "IMAGE_DUPLICATION"),
+                    "severity": "CRITICAL",
+                    "file": oa,
+                    "panel_id": ma.get("panel_id", ""),
+                    "tag_label": f"{ma.get('tag_label', '?')} ↔ {mb.get('tag_label', '?')}",
+                    "detail": (
+                        f"Panel {ma.get('tag_label', oa)} and Panel {mb.get('tag_label', ob)} share "
+                        f"high raster similarity (transform={df.get('transform')}, ZNCC={df.get('zncc')})"
+                    ),
+                }
+            )
+        dup_rep["findings"] = enriched_dups
+        dup_rep["n_findings"] = len(enriched_dups)
+        dup_rep["clean"] = len(enriched_dups) == 0
+
+    raw_tkt = extract_defect_findings_from_report(
+        "audit-visual",
+        {"findings": combined_findings},
+        "layout_composition",
+    )
+    tickets = build_defect_ticket_bundle("layout_hygiene", raw_tkt, "layout_composition")
+    return {
+        "passed": len(combined_findings) == 0,
+        "raster_panel_count": len(saved_paths),
+        "luminance": lum_rep,
+        "margins": margin_reps,
+        "duplications": dup_rep,
+        "findings": combined_findings,
+        "defect_tickets": tickets,
+    }

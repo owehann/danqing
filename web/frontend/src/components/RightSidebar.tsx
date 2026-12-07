@@ -2,6 +2,7 @@ import React, { useEffect, useId, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   ChevronDown,
+  Download,
   ExternalLink,
   Eye,
   Info,
@@ -9,6 +10,7 @@ import {
   Lock,
   PanelRightClose,
   RotateCcw,
+  ScanSearch,
   Search,
   ShieldCheck,
   SlidersHorizontal,
@@ -548,6 +550,75 @@ export function RightSidebar(): React.ReactElement | null {
   const setFigureInspectorTab = useStudioStore((s) => s.setFigureInspectorTab);
   const openDialog = useStudioStore((s) => s.openDialog);
   const selectEntity = useStudioStore((s) => s.selectEntity);
+  const forensicHighlightPair = useStudioStore((s) => s.forensicHighlightPair);
+  const setForensicHighlightPair = useStudioStore((s) => s.setForensicHighlightPair);
+
+  const [figForensicAllPages, setFigForensicAllPages] = useState(false);
+  const [figForensicBusy, setFigForensicBusy] = useState(false);
+  const [figForensicData, setFigForensicData] = useState<{
+    image_forensics: {
+      status: string;
+      clean: boolean;
+      rasters_eligible: number;
+      pages_scanned: number;
+      n_findings: number;
+      findings: Array<{
+        finding_id: string;
+        short_a: string;
+        short_b: string;
+        transform: string;
+        zncc: number;
+        can_highlight_on_canvas: boolean;
+        bbox_a_norm: [number, number, number, number] | null;
+        bbox_b_norm: [number, number, number, number] | null;
+      }>;
+    };
+    preflight: {
+      all_fonts_embedded: boolean;
+      unembedded_fonts: string[];
+      min_stroke_pt: number | null;
+      hairline_stroke_count: number;
+      has_hairlines_lt_025pt: boolean;
+      preflight_clean: boolean;
+    };
+    defect_tickets: {
+      tickets: Array<Record<string, unknown>>;
+    } & Record<string, unknown>;
+  } | null>(null);
+
+  useEffect(() => {
+    setFigForensicData(null);
+  }, [figure?.figure_id]);
+
+  const runFigureForensics = async (): Promise<void> => {
+    if (!figure || figForensicBusy) return;
+    setFigForensicBusy(true);
+    try {
+      const res = await fetch(`/api/v2/figures/${encodeURIComponent(figure.figure_id)}/forensics`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ all_pages: figForensicAllPages }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setFigForensicData(data);
+      }
+    } finally {
+      setFigForensicBusy(false);
+    }
+  };
+
+  const downloadJsonObject = (obj: unknown, filename: string): void => {
+    const blob = new Blob([JSON.stringify(obj, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
 
   const [activeTab, setActiveTab] = useState<TabCategory>("all");
   const [query, setQuery] = useState("");
@@ -1111,6 +1182,183 @@ export function RightSidebar(): React.ReactElement | null {
                         count: figure.diagnostics.dual_channel_patterned_groups,
                       })}
                     </span>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
+
+            <div className="dq-rule-block">
+              <div
+                style={{
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 6,
+                }}
+              >
+                <div className="dq-rule-label" style={{ marginBottom: 0 }}>
+                  {t("figureForensics.heading")}
+                </div>
+                {figForensicData ? (
+                  <span
+                    className={`dq-style-pill${
+                      figForensicData.image_forensics.clean &&
+                      figForensicData.preflight.preflight_clean
+                        ? " dq-style-pill--pass"
+                        : ""
+                    }`}
+                  >
+                    {figForensicData.image_forensics.clean &&
+                    figForensicData.preflight.preflight_clean
+                      ? t("figureForensics.cleanBadge")
+                      : t("figureForensics.issueBadge", {
+                          count: figForensicData.defect_tickets.tickets.length,
+                        })}
+                  </span>
+                ) : null}
+              </div>
+              <div className="dq-radio-help" style={{ marginTop: 4, marginBottom: 8 }}>
+                {t("figureForensics.hint")}
+              </div>
+
+              {figure.kind === "pdf" && figure.page_count > 1 ? (
+                <label className="dq-radio-option" style={{ marginBottom: 8 }}>
+                  <input
+                    type="checkbox"
+                    checked={figForensicAllPages}
+                    onChange={(e) => setFigForensicAllPages(e.target.checked)}
+                  />
+                  <span>{t("figureForensics.allPagesToggle")}</span>
+                </label>
+              ) : null}
+
+              <button
+                type="button"
+                className="dq-btn dq-btn--xs"
+                style={{ width: "100%", justifyContent: "center" }}
+                disabled={figForensicBusy}
+                onClick={() => void runFigureForensics()}
+              >
+                <ScanSearch size={13} strokeWidth={1.6} aria-hidden="true" />
+                <span>
+                  {figForensicBusy
+                    ? t("figureForensics.running")
+                    : t("figureForensics.runBtn")}
+                </span>
+              </button>
+
+              {figForensicData ? (
+                <div
+                  style={{
+                    marginTop: 8,
+                    display: "flex",
+                    flexDirection: "column",
+                    gap: 6,
+                    fontSize: 11.5,
+                    color: "var(--text-2)",
+                    fontVariantNumeric: "tabular-nums",
+                  }}
+                >
+                  <div>
+                    <strong>
+                      {figForensicData.image_forensics.status === "NO_ELIGIBLE_RASTERS"
+                        ? t("figureForensics.summaryNoRasters")
+                        : figForensicData.image_forensics.clean
+                          ? t("figureForensics.summaryClean", {
+                              rasters: figForensicData.image_forensics.rasters_eligible,
+                              pages: figForensicData.image_forensics.pages_scanned,
+                            })
+                          : t("figureForensics.summaryIssues", {
+                              count: figForensicData.image_forensics.n_findings,
+                              rasters: figForensicData.image_forensics.rasters_eligible,
+                            })}
+                    </strong>
+                  </div>
+
+                  {figForensicData.image_forensics.findings.slice(0, 6).map((fd) => {
+                    const isActive = forensicHighlightPair?.findingId === fd.finding_id;
+                    const pairLbl = `${fd.short_a} ↔ ${fd.short_b}`;
+                    return (
+                      <div
+                        key={fd.finding_id}
+                        style={{
+                          padding: "6px 8px",
+                          borderRadius: 6,
+                          border: "1px solid var(--border)",
+                          background: isActive ? "var(--bg-hover)" : "var(--bg-subtle)",
+                          display: "flex",
+                          alignItems: "center",
+                          justifyContent: "space-between",
+                          gap: 6,
+                        }}
+                      >
+                        <span style={{ fontSize: 11 }}>
+                          {t("figureForensics.pairMeta", {
+                            a: fd.short_a,
+                            b: fd.short_b,
+                            transform: fd.transform,
+                            zncc: fd.zncc.toFixed(2),
+                          })}
+                        </span>
+                        {fd.can_highlight_on_canvas ? (
+                          <button
+                            type="button"
+                            className="dq-btn dq-btn--xs"
+                            onClick={() => {
+                              if (isActive) {
+                                setForensicHighlightPair(null);
+                              } else {
+                                setForensicHighlightPair({
+                                  findingId: fd.finding_id,
+                                  label: pairLbl,
+                                  bboxA: fd.bbox_a_norm,
+                                  bboxB: fd.bbox_b_norm,
+                                });
+                              }
+                            }}
+                          >
+                            {isActive
+                              ? t("figureForensics.clearLocateBtn")
+                              : t("figureForensics.locateBtn")}
+                          </button>
+                        ) : null}
+                      </div>
+                    );
+                  })}
+
+                  <div style={{ fontSize: 11, color: "var(--text-2)" }}>
+                    {!figForensicData.preflight.all_fonts_embedded
+                      ? t("figureForensics.preflightUnembedded", {
+                          count: figForensicData.preflight.unembedded_fonts.length,
+                          fonts: figForensicData.preflight.unembedded_fonts.slice(0, 3).join(", "),
+                        })
+                      : figForensicData.preflight.has_hairlines_lt_025pt
+                        ? t("figureForensics.preflightHairline", {
+                            count: figForensicData.preflight.hairline_stroke_count,
+                            minPt: (figForensicData.preflight.min_stroke_pt ?? 0).toFixed(2),
+                          })
+                        : figForensicData.preflight.min_stroke_pt !== null
+                          ? t("figureForensics.preflightClean", {
+                              minPt: figForensicData.preflight.min_stroke_pt.toFixed(2),
+                            })
+                          : t("figureForensics.preflightCleanNoStroke")}
+                  </div>
+
+                  {figForensicData.defect_tickets.tickets.length > 0 ? (
+                    <button
+                      type="button"
+                      className="dq-btn dq-btn--xs"
+                      style={{ alignSelf: "flex-start" }}
+                      onClick={() =>
+                        downloadJsonObject(
+                          figForensicData.defect_tickets,
+                          `${figure.filename.replace(/\.[^.]+$/, "")}_defect_tickets.json`,
+                        )
+                      }
+                    >
+                      <Download size={12} strokeWidth={1.6} aria-hidden="true" />
+                      <span>{t("figureForensics.dlTicketsBtn")}</span>
+                    </button>
                   ) : null}
                 </div>
               ) : null}

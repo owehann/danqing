@@ -46,7 +46,7 @@ from .table_studio import export_styled_docx, export_styled_xlsx, parse_tabular_
 
 SERVER_INFO = {
     "name": "danqing_mcp",
-    "version": "1.0.0",
+    "version": "1.1.0",
 }
 
 APP_RESOURCE_URI = "ui://danqing/studio.html"

@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import re
 from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
 
+import pikepdf
 from fastapi import APIRouter, File, Form, Response, UploadFile
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
-from danqing.cross_modal_forensics import audit_cross_modal_bundle
+from danqing.certificate import build_defect_ticket_bundle, extract_defect_findings_from_report
+from danqing.cross_modal_forensics import audit_cross_modal_bundle, audit_source_data_figure_roundtrip
 from danqing.table_compute import compute_statistical_table
 from danqing.table_gates import audit_source_free_published_table, run_table_gates
 from danqing.table_studio import (
@@ -236,6 +240,12 @@ def forensic_audit_v2_published_table(payload: TableForensicPayload) -> Response
         payload.body,
         payload.footnotes_text,
     )
+    findings = extract_defect_findings_from_report("audit-table", report, "published_table.csv")
+    report["defect_tickets"] = build_defect_ticket_bundle(
+        "table_forensics",
+        findings,
+        "published_table.csv",
+    )
     return JSONResponse(content=report)
 
 
@@ -246,27 +256,132 @@ async def cross_modal_audit_v2_bundle(
     body_json: str = Form("[]"),
     caption_text: str = Form(""),
     footnotes_text: str = Form(""),
+    all_pages: bool = Form(False),
 ) -> Response:
     raw = await figure_file.read()
     if len(raw) > MAX_TABLE_UPLOAD_BYTES:
         return JSONResponse(
             status_code=413,
-            content={"error_key": "tableStudio.errors.fileTooLarge"},
+            content={"error_key": "tableStudio.errors.tooLarge"},
         )
     try:
         headers = json.loads(headers_json or "[]")
         body = json.loads(body_json or "[]")
     except Exception:
         return JSONResponse(status_code=400, content={"error": "invalid_table_json"})
-    cm = audit_cross_modal_bundle(
-        raw,
-        figure_file.filename or "figure.pdf",
-        headers,
-        body,
-        caption_or_text=caption_text,
-    )
+
+    fig_name = figure_file.filename or "figure.pdf"
+    if all_pages and fig_name.lower().endswith(".pdf"):
+        try:
+            with pikepdf.open(io.BytesIO(raw)) as doc:
+                n_pages = min(len(doc.pages), 24)
+        except Exception:
+            n_pages = 1
+        page_reports = [
+            audit_cross_modal_bundle(
+                raw,
+                fig_name,
+                headers,
+                body,
+                caption_or_text=caption_text,
+                page_index=p_i,
+            )
+            for p_i in range(max(1, n_pages))
+        ]
+        all_contras: list[dict[str, Any]] = []
+        tot_checks = 0
+        for p_i, pr in enumerate(page_reports):
+            tot_checks += int(pr.get("n_checks_executed", 0))
+            for c in pr.get("contradictions") or []:
+                all_contras.append({**c, "page_index": p_i})
+        cm = {
+            **(page_reports[0] if page_reports else {}),
+            "pages_scanned": max(1, n_pages),
+            "n_checks_executed": tot_checks,
+            "n_contradictions": len(all_contras),
+            "contradictions": all_contras,
+            "cross_modal_clean": len(all_contras) == 0,
+        }
+    else:
+        cm = audit_cross_modal_bundle(
+            raw,
+            fig_name,
+            headers,
+            body,
+            caption_or_text=caption_text,
+        )
+        cm["pages_scanned"] = 1
+
     sf = audit_source_free_published_table(headers, body, footnotes_text)
-    return JSONResponse(content={"cross_modal": cm, "source_free_forensics": sf})
+    cm_findings = extract_defect_findings_from_report("audit-cross-modal", cm, fig_name)
+    defect_tickets = build_defect_ticket_bundle("cross_modal_audit", cm_findings, fig_name)
+    return JSONResponse(
+        content={
+            "cross_modal": cm,
+            "source_free_forensics": sf,
+            "defect_tickets": defect_tickets,
+        }
+    )
+
+
+@table_router.post("/source-data-audit")
+async def source_data_roundtrip_audit_v2(
+    figure_file: UploadFile = File(...),
+    source_data_file: UploadFile | None = File(default=None),
+    fallback_headers_json: str = Form("[]"),
+    fallback_body_json: str = Form("[]"),
+    all_pages: bool = Form(True),
+) -> Response:
+    """Run P3-2 CM4 multi-sheet Source Data (.xlsx/.csv/.tsv/.zip) <-> multi-page PDF/SVG verification."""
+    fig_bytes = await figure_file.read(MAX_TABLE_UPLOAD_BYTES + 1)
+    if len(fig_bytes) > MAX_TABLE_UPLOAD_BYTES:
+        return JSONResponse(
+            status_code=413,
+            content={"error_key": "tableStudio.errors.tooLarge"},
+        )
+    fig_name = figure_file.filename or "figure.pdf"
+
+    if source_data_file is not None and (source_data_file.filename or "").strip():
+        sd_bytes = await source_data_file.read(MAX_TABLE_UPLOAD_BYTES + 1)
+        if len(sd_bytes) > MAX_TABLE_UPLOAD_BYTES:
+            return JSONResponse(
+                status_code=413,
+                content={"error_key": "tableStudio.errors.tooLarge"},
+            )
+        sd_name = source_data_file.filename or "source_data.xlsx"
+    else:
+        try:
+            fb_headers = json.loads(fallback_headers_json or "[]")
+            fb_body = json.loads(fallback_body_json or "[]")
+        except Exception:
+            return JSONResponse(status_code=400, content={"error": "invalid_table_json"})
+        sio = io.StringIO()
+        writer = csv.writer(sio)
+        if fb_headers:
+            writer.writerow([str(h) for h in fb_headers])
+        for r in fb_body:
+            if isinstance(r, list):
+                writer.writerow([str(c) for c in r])
+        sd_bytes = sio.getvalue().encode("utf-8")
+        sd_name = "active_studio_table.csv"
+
+    try:
+        cm4 = audit_source_data_figure_roundtrip(
+            fig_bytes,
+            sd_bytes,
+            filename=fig_name,
+            source_filename=sd_name,
+            page_index=(-1 if all_pages else 0),
+        )
+    except Exception as exc:
+        return JSONResponse(
+            status_code=422,
+            content={"error_key": "tableStudio.errors.decodeFailed", "detail": str(exc)},
+        )
+
+    findings = extract_defect_findings_from_report("audit-cross-modal", cm4, fig_name)
+    tickets = build_defect_ticket_bundle("source_data_cm4", findings, fig_name)
+    return JSONResponse(content={"cm4_report": cm4, "defect_tickets": tickets})
 
 
 @table_router.post("/export/xlsx")

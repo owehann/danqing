@@ -1,5 +1,5 @@
 import React, { useId, useMemo, useState } from "react";
-import { ChevronDown, PanelRightClose, Search, Sparkles } from "lucide-react";
+import { ChevronDown, Download, PanelRightClose, Search, Sparkles } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { useStudioStore } from "../../store";
 import {
@@ -61,15 +61,20 @@ export function TableStylePanel(): React.ReactElement | null {
     total_anomalies: number;
     grim_checked: number;
     agrimmer_checked?: number;
+    sprite_checked?: number;
     bhatia_davis_checked?: number;
     count_pct_checked: number;
     statcheck_checked: number;
     grim_inconsistencies: Array<Record<string, unknown>>;
     agrimmer_inconsistencies?: Array<Record<string, unknown>>;
+    sprite_inconsistencies?: Array<Record<string, unknown>>;
     bhatia_davis_inconsistencies?: Array<Record<string, unknown>>;
     count_pct_inconsistencies: Array<Record<string, unknown>>;
     statcheck_inconsistencies: Array<Record<string, unknown>>;
+    defect_tickets?: { tickets: Array<Record<string, unknown>> } & Record<string, unknown>;
   } | null>(null);
+  const [cmMode, setCmMode] = useState<"table" | "cm4">("table");
+  const [cmAllPages, setCmAllPages] = useState(true);
   const [cmCaption, setCmCaption] = useState("");
   const [cmLoading, setCmLoading] = useState(false);
   const [cmResult, setCmResult] = useState<{
@@ -78,7 +83,32 @@ export function TableStylePanel(): React.ReactElement | null {
     n_contradictions: number;
     axis_calibration_r2: number | null;
     contradictions: Array<Record<string, unknown>>;
+    defect_tickets?: { tickets: Array<Record<string, unknown>> } & Record<string, unknown>;
   } | null>(null);
+  const [cm4SourceFile, setCm4SourceFile] = useState<File | null>(null);
+  const [cm4Result, setCm4Result] = useState<{
+    cm4_report: {
+      cross_modal_clean: boolean;
+      pages_scanned: number;
+      panels_calibrated?: number;
+      n_checks_executed: number;
+      n_contradictions: number;
+      contradictions: Array<Record<string, unknown>>;
+    };
+    defect_tickets?: { tickets: Array<Record<string, unknown>> } & Record<string, unknown>;
+  } | null>(null);
+
+  const downloadTableTickets = (tickets: unknown, stem: string): void => {
+    const blob = new Blob([JSON.stringify(tickets, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${stem}_defect_tickets.json`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
 
   const continuousCatalog = useMemo(
     () => filterContinuousCatalogPalettes(catalogPalettes),
@@ -708,12 +738,15 @@ export function TableStylePanel(): React.ReactElement | null {
                 : t("tableStudio.style.forensicsRunBtn")}
             </button>
             {forensicResult ? (
-              <div style={{ marginTop: 8, fontSize: 11.5, color: "var(--text-2)" }}>
+              <div style={{ marginTop: 8, fontSize: 11.5, color: "var(--text-2)", fontVariantNumeric: "tabular-nums" }}>
                 <strong>
                   {forensicResult.source_free_clean
                     ? t("tableStudio.style.forensicsClean", {
                         checked:
                           forensicResult.grim_checked +
+                          (forensicResult.agrimmer_checked ?? 0) +
+                          (forensicResult.sprite_checked ?? 0) +
+                          (forensicResult.bhatia_davis_checked ?? 0) +
                           forensicResult.count_pct_checked +
                           forensicResult.statcheck_checked,
                       })
@@ -721,111 +754,305 @@ export function TableStylePanel(): React.ReactElement | null {
                         count: forensicResult.total_anomalies,
                         checked:
                           forensicResult.grim_checked +
+                          (forensicResult.agrimmer_checked ?? 0) +
+                          (forensicResult.sprite_checked ?? 0) +
+                          (forensicResult.bhatia_davis_checked ?? 0) +
                           forensicResult.count_pct_checked +
                           forensicResult.statcheck_checked,
                       })}
                 </strong>
                 {forensicResult.grim_inconsistencies
                   .concat(forensicResult.agrimmer_inconsistencies ?? [])
+                  .concat(forensicResult.sprite_inconsistencies ?? [])
                   .concat(forensicResult.bhatia_davis_inconsistencies ?? [])
                   .concat(forensicResult.count_pct_inconsistencies)
                   .concat(forensicResult.statcheck_inconsistencies)
-                  .slice(0, 6)
+                  .slice(0, 8)
                   .map((item, idx) => (
                     <div key={idx} style={{ marginTop: 4, fontSize: 11 }}>
-                      {String(item.cell ?? item.kind ?? "Check")}{" "}
+                      {String(item.cell ?? item.row_label ?? item.kind ?? "Check")}{" "}
                       {item.expected_pct !== undefined
                         ? `→ ${String(item.expected_pct)}%`
                         : item.recomputed_p !== undefined
                           ? `→ P=${String(item.recomputed_p)}`
                           : item.reason === "agrimmer_parity_granularity_infeasible"
                             ? "→ GRIMMER parity fail"
-                            : item.max_possible_sd !== undefined
-                              ? `→ max SD=${String(item.max_possible_sd)}`
-                              : item.nearest_integer_sum !== undefined
-                                ? `→ sum=${String(item.nearest_integer_sum)}`
-                                : ""}
+                            : String(item.reason ?? "").includes("sprite")
+                              ? t("tableStudio.style.spriteFailSuffix")
+                              : item.max_possible_sd !== undefined
+                                ? `→ max SD=${String(item.max_possible_sd)}`
+                                : item.nearest_integer_sum !== undefined
+                                  ? `→ sum=${String(item.nearest_integer_sum)}`
+                                  : ""}
                     </div>
                   ))}
+                {!forensicResult.source_free_clean && forensicResult.defect_tickets ? (
+                  <button
+                    type="button"
+                    className="dq-btn dq-btn--xs"
+                    style={{ marginTop: 6 }}
+                    onClick={() => downloadTableTickets(forensicResult.defect_tickets, "table_forensics")}
+                  >
+                    <Download size={12} strokeWidth={1.6} aria-hidden="true" />
+                    <span>{t("tableStudio.style.dlTicketsBtn")}</span>
+                  </button>
+                ) : null}
               </div>
             ) : null}
 
             <div style={{ marginTop: 12, paddingTop: 10, borderTop: "1px solid var(--border)" }}>
-              <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-1)", marginBottom: 4 }}>
+              <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-1)", marginBottom: 6 }}>
                 {t("tableStudio.style.crossModalTitle")}
               </div>
-              <p className="dq-style-disabled-note" style={{ marginBottom: 6 }}>
-                {t("tableStudio.style.crossModalHint")}
-              </p>
-              <input
-                type="text"
-                className="dq-input"
-                style={{ width: "100%", fontSize: 11, marginBottom: 6 }}
-                placeholder={t("tableStudio.style.crossModalCaptionPlaceholder")}
-                value={cmCaption}
-                onChange={(e) => setCmCaption(e.target.value)}
-              />
-              <label className="dq-btn dq-btn--xs" style={{ display: "inline-flex", cursor: "pointer" }}>
-                <input
-                  type="file"
-                  accept=".pdf,.svg"
-                  style={{ display: "none" }}
-                  disabled={cmLoading}
-                  onChange={async (e) => {
-                    const file = e.target.files?.[0];
-                    e.target.value = "";
-                    if (!file) return;
-                    setCmLoading(true);
-                    try {
-                      const fd = new FormData();
-                      fd.append("figure_file", file);
-                      fd.append("headers_json", JSON.stringify(model.headers.map((h) => h.rawLabel || h.label)));
-                      fd.append(
-                        "body_json",
-                        JSON.stringify(
-                          model.blocks.flatMap((blk) =>
-                            blk.rows.map((row) => row.map((c) => c.display || c.raw)),
-                          ),
-                        ),
-                      );
-                      fd.append("caption_text", cmCaption);
-                      fd.append("footnotes_text", model.footnotes.map((fn) => fn.text).join("\n"));
-                      const res = await fetch("/api/v2/tables/cross-modal-audit", {
-                        method: "POST",
-                        body: fd,
-                      });
-                      if (res.ok) {
-                        const data = await res.json();
-                        setCmResult(data.cross_modal);
-                      }
-                    } finally {
-                      setCmLoading(false);
-                    }
+
+              <div className="dq-segmented" role="group" style={{ marginBottom: 8, width: "100%" }}>
+                <button
+                  type="button"
+                  className="dq-btn dq-btn--xs"
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    justifyContent: "center",
+                    whiteSpace: "nowrap",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
                   }}
+                  aria-pressed={cmMode === "table"}
+                  onClick={() => setCmMode("table")}
+                >
+                  {t("tableStudio.style.cmModeTable")}
+                </button>
+                <button
+                  type="button"
+                  className="dq-btn dq-btn--xs"
+                  style={{
+                    flex: 1,
+                    minWidth: 0,
+                    justifyContent: "center",
+                    whiteSpace: "nowrap",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                  }}
+                  aria-pressed={cmMode === "cm4"}
+                  onClick={() => setCmMode("cm4")}
+                >
+                  {t("tableStudio.style.cmModeSourceData")}
+                </button>
+              </div>
+
+              <label className="dq-check-row dq-check-row--xs" style={{ marginBottom: 6 }}>
+                <input
+                  type="checkbox"
+                  checked={cmAllPages}
+                  onChange={(e) => setCmAllPages(e.target.checked)}
                 />
-                {cmLoading ? t("tableStudio.style.forensicsRunning") : t("tableStudio.style.crossModalUploadBtn")}
+                <span>{t("tableStudio.style.cmAllPagesToggle")}</span>
               </label>
-              {cmResult ? (
-                <div style={{ marginTop: 8, fontSize: 11.5, color: "var(--text-2)" }}>
-                  <strong>
-                    {cmResult.cross_modal_clean
-                      ? t("tableStudio.style.crossModalClean", { checked: cmResult.n_checks_executed })
-                      : t("tableStudio.style.crossModalIssues", {
-                          count: cmResult.n_contradictions,
-                          checked: cmResult.n_checks_executed,
-                        })}
-                  </strong>
-                  {cmResult.contradictions.slice(0, 4).map((c, idx) => (
-                    <div key={idx} style={{ marginTop: 4, fontSize: 11 }}>
-                      {t("tableStudio.style.crossModalItem", {
-                        rule: String(c.rule ?? "CM"),
-                        kind: String(c.kind ?? "mismatch"),
-                        group: String(c.group ?? c.matched_key ?? ""),
-                      })}
+
+              {cmMode === "table" ? (
+                <>
+                  <p className="dq-style-disabled-note" style={{ marginBottom: 6 }}>
+                    {t("tableStudio.style.crossModalHint")}
+                  </p>
+                  <input
+                    type="text"
+                    className="dq-input"
+                    style={{ width: "100%", fontSize: 11, marginBottom: 6 }}
+                    placeholder={t("tableStudio.style.crossModalCaptionPlaceholder")}
+                    value={cmCaption}
+                    onChange={(e) => setCmCaption(e.target.value)}
+                  />
+                  <label className="dq-btn dq-btn--xs" style={{ display: "inline-flex", cursor: "pointer" }}>
+                    <input
+                      type="file"
+                      accept=".pdf,.svg"
+                      style={{ display: "none" }}
+                      disabled={cmLoading}
+                      onChange={async (e) => {
+                        const file = e.target.files?.[0];
+                        e.target.value = "";
+                        if (!file) return;
+                        setCmLoading(true);
+                        try {
+                          const fd = new FormData();
+                          fd.append("figure_file", file);
+                          fd.append("headers_json", JSON.stringify(model.headers.map((h) => h.rawLabel || h.label)));
+                          fd.append(
+                            "body_json",
+                            JSON.stringify(
+                              model.blocks.flatMap((blk) =>
+                                blk.rows.map((row) => row.map((c) => c.display || c.raw)),
+                              ),
+                            ),
+                          );
+                          fd.append("caption_text", cmCaption);
+                          fd.append("footnotes_text", model.footnotes.map((fn) => fn.text).join("\n"));
+                          fd.append("all_pages", String(cmAllPages));
+                          const res = await fetch("/api/v2/tables/cross-modal-audit", {
+                            method: "POST",
+                            body: fd,
+                          });
+                          if (res.ok) {
+                            const data = await res.json();
+                            setCmResult({
+                              ...data.cross_modal,
+                              defect_tickets: data.defect_tickets,
+                            });
+                          }
+                        } finally {
+                          setCmLoading(false);
+                        }
+                      }}
+                    />
+                    {cmLoading ? t("tableStudio.style.forensicsRunning") : t("tableStudio.style.crossModalUploadBtn")}
+                  </label>
+                  {cmResult ? (
+                    <div style={{ marginTop: 8, fontSize: 11.5, color: "var(--text-2)", fontVariantNumeric: "tabular-nums" }}>
+                      <strong>
+                        {cmResult.cross_modal_clean
+                          ? t("tableStudio.style.crossModalClean", { checked: cmResult.n_checks_executed })
+                          : t("tableStudio.style.crossModalIssues", {
+                              count: cmResult.n_contradictions,
+                              checked: cmResult.n_checks_executed,
+                            })}
+                      </strong>
+                      {cmResult.contradictions.slice(0, 5).map((c, idx) => (
+                        <div key={idx} style={{ marginTop: 4, fontSize: 11 }}>
+                          {t("tableStudio.style.crossModalItem", {
+                            rule: String(c.rule ?? "CM"),
+                            kind: String(c.kind ?? "mismatch"),
+                            group: String(c.group ?? c.matched_key ?? ""),
+                          })}
+                        </div>
+                      ))}
+                      {!cmResult.cross_modal_clean && cmResult.defect_tickets ? (
+                        <button
+                          type="button"
+                          className="dq-btn dq-btn--xs"
+                          style={{ marginTop: 6 }}
+                          onClick={() => downloadTableTickets(cmResult.defect_tickets, "cross_modal")}
+                        >
+                          <Download size={12} strokeWidth={1.6} aria-hidden="true" />
+                          <span>{t("tableStudio.style.dlTicketsBtn")}</span>
+                        </button>
+                      ) : null}
                     </div>
-                  ))}
-                </div>
-              ) : null}
+                  ) : null}
+                </>
+              ) : (
+                <>
+                  <p className="dq-style-disabled-note" style={{ marginBottom: 6 }}>
+                    {t("tableStudio.style.cm4Hint")}
+                  </p>
+                  <div style={{ display: "flex", flexWrap: "wrap", gap: 6, marginBottom: 6 }}>
+                    <label className="dq-btn dq-btn--xs" style={{ display: "inline-flex", cursor: "pointer" }}>
+                      <input
+                        type="file"
+                        accept=".xlsx,.csv,.tsv,.zip"
+                        style={{ display: "none" }}
+                        disabled={cmLoading}
+                        onChange={(e) => {
+                          const sf = e.target.files?.[0] ?? null;
+                          setCm4SourceFile(sf);
+                          e.target.value = "";
+                        }}
+                      />
+                      <span>
+                        {cm4SourceFile
+                          ? cm4SourceFile.name
+                          : t("tableStudio.style.cm4ChooseSourceFile")}
+                      </span>
+                    </label>
+                    {cm4SourceFile ? (
+                      <button
+                        type="button"
+                        className="dq-btn dq-btn--ghost dq-btn--xs"
+                        onClick={() => setCm4SourceFile(null)}
+                      >
+                        {t("tableStudio.style.cm4ClearSourceFile")}
+                      </button>
+                    ) : null}
+                  </div>
+
+                  <label className="dq-btn dq-btn--primary dq-btn--xs" style={{ display: "inline-flex", cursor: "pointer" }}>
+                    <input
+                      type="file"
+                      accept=".pdf,.svg"
+                      style={{ display: "none" }}
+                      disabled={cmLoading}
+                      onChange={async (e) => {
+                        const figFile = e.target.files?.[0];
+                        e.target.value = "";
+                        if (!figFile) return;
+                        setCmLoading(true);
+                        try {
+                          const fd = new FormData();
+                          fd.append("figure_file", figFile);
+                          fd.append("all_pages", String(cmAllPages));
+                          if (cm4SourceFile) {
+                            fd.append("source_data_file", cm4SourceFile);
+                          } else {
+                            const baseGrid = (doc.sourceRaw ?? doc.raw).grid;
+                            fd.append("fallback_headers_json", JSON.stringify(baseGrid[0] ?? []));
+                            fd.append("fallback_body_json", JSON.stringify(baseGrid.slice(1)));
+                          }
+                          const res = await fetch("/api/v2/tables/source-data-audit", {
+                            method: "POST",
+                            body: fd,
+                          });
+                          if (res.ok) {
+                            const data = await res.json();
+                            setCm4Result(data);
+                          }
+                        } finally {
+                          setCmLoading(false);
+                        }
+                      }}
+                    />
+                    <span>
+                      {cmLoading
+                        ? t("tableStudio.style.forensicsRunning")
+                        : t("tableStudio.style.cm4UploadFigureBtn")}
+                    </span>
+                  </label>
+
+                  {cm4Result ? (
+                    <div style={{ marginTop: 8, fontSize: 11.5, color: "var(--text-2)", fontVariantNumeric: "tabular-nums" }}>
+                      <strong>
+                        {cm4Result.cm4_report.cross_modal_clean
+                          ? t("tableStudio.style.cm4Clean", {
+                              pages: cm4Result.cm4_report.pages_scanned ?? 1,
+                              panels: cm4Result.cm4_report.panels_calibrated ?? cm4Result.cm4_report.n_checks_executed,
+                            })
+                          : t("tableStudio.style.cm4Issues", {
+                              count: cm4Result.cm4_report.n_contradictions,
+                              panels: cm4Result.cm4_report.panels_calibrated ?? cm4Result.cm4_report.n_checks_executed,
+                            })}
+                      </strong>
+                      {cm4Result.cm4_report.contradictions.slice(0, 6).map((c, idx) => (
+                        <div key={idx} style={{ marginTop: 4, fontSize: 11 }}>
+                          {t("tableStudio.style.crossModalItem", {
+                            rule: String(c.rule ?? "CM4"),
+                            kind: String(c.kind ?? "mismatch"),
+                            group: String(c.group ?? c.sheet ?? ""),
+                          })}
+                        </div>
+                      ))}
+                      {!cm4Result.cm4_report.cross_modal_clean && cm4Result.defect_tickets ? (
+                        <button
+                          type="button"
+                          className="dq-btn dq-btn--xs"
+                          style={{ marginTop: 6 }}
+                          onClick={() => downloadTableTickets(cm4Result.defect_tickets, "cm4_source_data")}
+                        >
+                          <Download size={12} strokeWidth={1.6} aria-hidden="true" />
+                          <span>{t("tableStudio.style.dlTicketsBtn")}</span>
+                        </button>
+                      ) : null}
+                    </div>
+                  ) : null}
+                </>
+              )}
             </div>
           </div>
         </details>
