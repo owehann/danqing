@@ -20,6 +20,7 @@ ALLOWED_DEFECT_CATEGORIES = (
     "STEALTH_FILLER",
     "OVERCLAIM",
     "RETRACTION_ALERT",
+    "REBUTTAL_EXPERIMENT_REQUIRED",
 )
 ALLOWED_PILLARS = ("gewu", "danqing", "wenshu", "steward", "research_world")
 ALLOWED_SEVERITIES = ("CRITICAL", "HIGH", "WARNING")
@@ -285,6 +286,8 @@ def _map_finding_category(raw_cat: str) -> str:
         return "STEALTH_FILLER"
     if "RETRACT" in uc:
         return "RETRACTION_ALERT"
+    if "REBUTTAL" in uc:
+        return "REBUTTAL_EXPERIMENT_REQUIRED"
     return "EXECUTION_DRIFT"
 
 

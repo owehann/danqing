@@ -37,7 +37,7 @@ When `danqing_mcp` is enabled (`danqing-mcp` or `python -m danqing.mcp_server`),
   danqing audit-visual --scripts plot_fig1.py --images roi_a.png roi_b.png --target-width-in 9.2 --emit-defect-tickets tickets.json --fail-on-anomaly
   ```
   Returns tiered verdict `VISUAL-CLEAN` or `VISUAL-REJECTED`. See [references/publication_visual_gates.md](references/publication_visual_gates.md) for all P5 rules (`eff_pt`, `bold_ratio`, statistical graphics honesty, `DejaVu Sans` math fallback, `IQR >= 12` microscopy guard, and blank-margin crop limits).
-- **Visual Insight KB & Read-Only Domain Grounding (`danqing.visual_kb`)**: Pass `--evidence-bundle evidence_bundle.json` (or `domain_knowledge_context.json`) to `audit-visual` to verify canonical `bundle_sha256` / `kb_sha256` integrity, and call `query_visual_insights()` / `build_figure_grounding_brief()` to map plotting challenges to CNS-grade visual solutions without mutating claims. See [references/visual_insight_kb.md](references/visual_insight_kb.md).
+- **Visual Insight KB & Read-Only Domain Grounding (`danqing.visual_kb`)**: Pass `--evidence-bundle evidence_bundle.json` (or `domain_knowledge_context.json`) to `audit-visual` to verify canonical `bundle_sha256` / `kb_sha256` integrity, and call `query_visual_insights()` / `build_figure_grounding_brief()` across the 11 curated cards (including CompBio/ML Pareto trade-offs, component ablations, and multi-dataset rank-stability benchmarks) to map plotting challenges to CNS-grade visual solutions without mutating claims. See [references/visual_insight_kb.md](references/visual_insight_kb.md).
 
 ## 3. Native Python Hooks & Pre-`savefig` Collision Gate
 

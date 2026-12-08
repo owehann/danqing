@@ -119,6 +119,49 @@ VISUAL_INSIGHT_CATALOG: tuple[dict[str, Any], ...] = (
         "linked_gate": "DOMAIN_KB_GROUNDING",
         "tags": ("figure1", "framework", "schematic", "gap", "mechanism", "knowledge", "overview"),
     },
+    {
+        "problem_id": "VP_PARETO_ACCURACY_RUNTIME",
+        "modality": "method_benchmark",
+        "visual_problem": (
+            "Disconnected accuracy-only bar charts and separate runtime tables obscure accuracy-vs-compute "
+            "trade-offs, dominated baselines, and scaling assumptions."
+        ),
+        "recommended_visual_insight": (
+            "Plot accuracy against a log10 wall-time or peak RAM x-axis, highlight the Pareto frontier hull, "
+            "recede dominated baselines in muted neutral slate (#9AA8B5), and annotate sample/cell count N "
+            "plus hardware tags."
+        ),
+        "linked_gate": "PARETO_FRONTIER_TRADEOFF",
+        "tags": ("pareto", "accuracy", "runtime", "memory", "ram", "log10", "benchmark", "frontier", "hardware", "tradeoff"),
+    },
+    {
+        "problem_id": "VP_ABLATION_COMPONENT_CONTRIBUTION",
+        "modality": "ablation_study",
+        "visual_problem": (
+            "Flat ablation tables or unanchored bar charts obscure each module's marginal contribution "
+            "relative to the full model and blur positive vs negligible or negative component deltas."
+        ),
+        "recommended_visual_insight": (
+            "Use a full-model anchored waterfall or signed lollipop delta plot for leave-one-component-out "
+            "ablations, distinguishing positive vs negligible/negative impact with a neutral 'Minimal effect band'."
+        ),
+        "linked_gate": "ABLATION_DELTA_CLARITY",
+        "tags": ("ablation", "component", "contribution", "waterfall", "lollipop", "delta", "minimal_effect_band"),
+    },
+    {
+        "problem_id": "VP_MULTIDATASET_RANK_STABILITY",
+        "modality": "method_benchmark",
+        "visual_problem": (
+            "Cherry-picked single-dataset bar charts mask rank reversals across cohorts and conflate "
+            "in-distribution cross-validation with out-of-distribution (OOD) generalization."
+        ),
+        "recommended_visual_insight": (
+            "Display a rank-stability summary matrix ordering methods by mean rank, separating columns into "
+            "grouped CV vs OOD cohorts, encoding cell metric values plus ranks, and pairing summary marginals."
+        ),
+        "linked_gate": "MULTIDATASET_RANK_STABILITY",
+        "tags": ("multidataset", "dataset", "ood", "generalization", "rank", "stability", "matrix", "cv", "benchmark"),
+    },
 )
 
 _TOKEN_RE = re.compile(r"[a-z0-9_]+|[\u4e00-\u9fff]+")
