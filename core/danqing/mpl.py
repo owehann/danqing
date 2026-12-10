@@ -7,11 +7,22 @@ Usage:
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
+import statistics
 from pathlib import Path
 from typing import Any, Literal
 
+from .auto_repair import repair_figure_layout
 from .palettes import get_palette
-from .visual_hygiene import check_figure_collisions
+from .visual_hygiene import (
+    _INTERNAL_AUDIT_PATTERNS,
+    check_figure_collisions,
+    check_species_symbol_coherence,
+)
+
+_CJK_CANVAS_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
 
 _COLUMN_WIDTH_MM: dict[str, float] = {
     "single": 88.0,
@@ -118,9 +129,189 @@ def use(
 __all__ = [
     "check_figure_collisions",
     "export_r_ggplot_hook",
+    "extract_figure_canvas_manifest",
     "get_rcparams",
+    "repair_figure_layout",
+    "savefig_verified",
     "use",
 ]
+
+
+def _canonical_manifest_sha256(payload: dict[str, Any]) -> str:
+    clean = {k: v for k, v in payload.items() if k != "manifest_sha256"}
+    encoded = json.dumps(clean, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def extract_figure_canvas_manifest(
+    fig: Any,
+    *,
+    target_width_in: float = 9.2,
+    slide_num: int | None = None,
+    min_pad_px: float = 2.0,
+) -> dict[str, Any]:
+    """Extract live rendered Matplotlib text, projected font metrics, collisions, and species/jargon audits."""
+    fig.canvas.draw()
+    fig_w_in = max(0.25, float(fig.get_size_inches()[0]))
+    fig_h_in = max(0.25, float(fig.get_size_inches()[1]))
+    scale = float(target_width_in) / fig_w_in
+
+    entries: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+
+    def _add_artist(role: str, artist: Any) -> None:
+        if artist is None or id(artist) in seen_ids:
+            return
+        seen_ids.add(id(artist))
+        if hasattr(artist, "get_visible") and not artist.get_visible():
+            return
+        txt = str(artist.get_text() if hasattr(artist, "get_text") else "").strip()
+        if not txt:
+            return
+        raw_pt = float(artist.get_fontsize()) if hasattr(artist, "get_fontsize") else 0.0
+        eff_pt = round(raw_pt * scale, 3) if raw_pt > 0 else 0.0
+        entries.append(
+            {
+                "role": role,
+                "text": txt,
+                "raw_pt": round(raw_pt, 3),
+                "eff_pt": eff_pt,
+            }
+        )
+
+    for ft in getattr(fig, "texts", []):
+        _add_artist("figure_text", ft)
+    if getattr(fig, "_suptitle", None) is not None:
+        _add_artist("suptitle", fig._suptitle)
+
+    for ax in fig.get_axes():
+        for role_attr, getter in (
+            ("ax_title", getattr(ax, "title", None)),
+            ("xlabel", ax.xaxis.get_label() if hasattr(ax, "xaxis") else None),
+            ("ylabel", ax.yaxis.get_label() if hasattr(ax, "yaxis") else None),
+        ):
+            _add_artist(role_attr, getter)
+        for t in getattr(ax, "texts", []):
+            _add_artist("ax_text", t)
+        for lbl in list(ax.get_xticklabels()) + list(ax.get_yticklabels()):
+            _add_artist("tick_label", lbl)
+        leg = ax.get_legend()
+        if leg is not None:
+            _add_artist("legend_title", leg.get_title())
+            for lt in leg.get_texts():
+                _add_artist("legend_text", lt)
+
+    for fl in getattr(fig, "legends", []):
+        _add_artist("legend_title", fl.get_title())
+        for lt in fl.get_texts():
+            _add_artist("legend_text", lt)
+
+    eff_pts = [e["eff_pt"] for e in entries if e["eff_pt"] > 0]
+    min_eff_pt = round(min(eff_pts), 3) if eff_pts else None
+    median_eff_pt = round(statistics.median(eff_pts), 3) if eff_pts else None
+
+    canvas_strings = [e["text"] for e in entries]
+    cjk_leaks = [
+        {"role": e["role"], "text": e["text"], "char": m.group(0)}
+        for e in entries
+        for m in [_CJK_CANVAS_RE.search(e["text"])]
+        if m is not None
+    ]
+    internal_jargon_hits = [
+        {"role": e["role"], "token": tok_name, "text": e["text"]}
+        for e in entries
+        for tok_name, pat in _INTERNAL_AUDIT_PATTERNS
+        if pat.search(e["text"])
+    ]
+    species_ortholog_hits = check_species_symbol_coherence(
+        [(e["role"], e["text"]) for e in entries],
+        combined_context=True,
+    )
+    collision_report = check_figure_collisions(fig, min_pad_px=min_pad_px)
+
+    manifest: dict[str, Any] = {
+        "schema_version": "danqing.canvas_manifest.v1.0",
+        "slide_num": slide_num,
+        "fig_width_in": round(fig_w_in, 4),
+        "fig_height_in": round(fig_h_in, 4),
+        "target_width_in": round(float(target_width_in), 4),
+        "scale_factor": round(scale, 4),
+        "min_eff_pt_observed": min_eff_pt,
+        "median_eff_pt_observed": median_eff_pt,
+        "text_artist_count": len(entries),
+        "canvas_strings": canvas_strings,
+        "text_entries": entries,
+        "cjk_leaks": cjk_leaks,
+        "internal_jargon_hits": internal_jargon_hits,
+        "species_ortholog_hits": species_ortholog_hits,
+        "collision_report": collision_report,
+    }
+    manifest["manifest_sha256"] = _canonical_manifest_sha256(manifest)
+    return manifest
+
+
+def savefig_verified(
+    fig: Any,
+    out_path: str | Path,
+    *,
+    target_width_in: float = 9.2,
+    min_eff_pt: float = 7.0,
+    min_pad_px: float = 2.0,
+    auto_repair: bool = False,
+    strict: bool = True,
+    write_manifest: bool = True,
+    slide_num: int | None = None,
+    **savefig_kwargs: Any,
+) -> dict[str, Any]:
+    """Audit live Matplotlib canvas before saving; optionally auto-repair layout & emit `<out>.canvas.json`."""
+    out_p = Path(out_path)
+    repair_report: dict[str, Any] | None = None
+    if auto_repair:
+        repair_report = repair_figure_layout(
+            fig,
+            target_width_in=target_width_in,
+            min_eff_pt=min_eff_pt,
+            min_pad_px=min_pad_px,
+        )
+    manifest = extract_figure_canvas_manifest(
+        fig,
+        target_width_in=target_width_in,
+        slide_num=slide_num,
+        min_pad_px=min_pad_px,
+    )
+    if repair_report is not None:
+        manifest["auto_repair_report"] = repair_report
+
+    blocking_errors: list[str] = []
+    if manifest["cjk_leaks"]:
+        blocking_errors.append(f"CJK characters on canvas: {manifest['cjk_leaks'][0]['char']!r}")
+    if manifest["internal_jargon_hits"]:
+        blocking_errors.append(f"Internal audit token leaked: {manifest['internal_jargon_hits'][0]['token']!r}")
+    if manifest["species_ortholog_hits"]:
+        blocking_errors.append(manifest["species_ortholog_hits"][0]["detail"])
+    if manifest["collision_report"].get("collision_count", 0) > 0:
+        first_c = manifest["collision_report"]["collisions"][0]
+        blocking_errors.append(f"Artist collision ({first_c.get('rule')}): {first_c.get('detail')}")
+    min_obs = manifest["min_eff_pt_observed"]
+    if min_obs is not None and min_obs < float(min_eff_pt) - 1e-6:
+        blocking_errors.append(
+            f"Projected font below floor: min_eff_pt={min_obs:.2f} < {float(min_eff_pt):.2f} pt"
+        )
+
+    manifest["strict_passed"] = len(blocking_errors) == 0
+    manifest["blocking_errors"] = blocking_errors
+    manifest["manifest_sha256"] = _canonical_manifest_sha256(manifest)
+
+    if strict and blocking_errors:
+        raise ValueError("savefig_verified blocked invalid figure: " + "; ".join(blocking_errors))
+
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(out_p, **savefig_kwargs)
+    if write_manifest:
+        manifest_path = Path(f"{out_p}.canvas.json")
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        manifest["manifest_path"] = str(manifest_path)
+    return manifest
 
 
 def export_r_ggplot_hook(out_path: str | Path | None = None, *, preset: str = "cns_clean") -> str:

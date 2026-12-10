@@ -1,0 +1,447 @@
+{
+  "schema_version": "danqing.gold_classic_20k_figure_norms.v1.0",
+  "generated_at_utc": "2026-12-10T01:41:56.755134+00:00",
+  "total_figures": 98606,
+  "tcga_figures": 15933,
+  "overall": {
+    "n_figures": 98606,
+    "panel_count": {
+      "n": 98606,
+      "min": 1.0,
+      "p25": 1.0,
+      "p50": 3.0,
+      "p75": 6.0,
+      "mean": 3.868
+    },
+    "caption_words": {
+      "n": 98606,
+      "min": 1.0,
+      "p25": 82.0,
+      "p50": 145.0,
+      "p75": 222.0,
+      "mean": 161.111
+    },
+    "scale_bar_mention_rate": 0.1791,
+    "pvalue_mention_rate": 0.1188,
+    "sample_n_mention_rate": 0.2664,
+    "mean_citations": 850.1
+  },
+  "tcga_subset": {
+    "n_figures": 15933,
+    "panel_count": {
+      "n": 15933,
+      "min": 1.0,
+      "p25": 1.0,
+      "p50": 3.0,
+      "p75": 6.0,
+      "mean": 3.807
+    },
+    "caption_words": {
+      "n": 15933,
+      "min": 1.0,
+      "p25": 78.0,
+      "p50": 141.0,
+      "p75": 223.0,
+      "mean": 159.31
+    },
+    "scale_bar_mention_rate": 0.172,
+    "pvalue_mention_rate": 0.1209,
+    "sample_n_mention_rate": 0.2607,
+    "mean_citations": 612.6
+  },
+  "by_modality": {
+    "spatial_tissue": {
+      "n_figures": 8477,
+      "panel_count": {
+        "n": 8477,
+        "min": 1.0,
+        "p25": 3.0,
+        "p50": 6.0,
+        "p75": 8.0,
+        "mean": 6.117
+      },
+      "caption_words": {
+        "n": 8477,
+        "min": 6.0,
+        "p25": 146.0,
+        "p50": 209.0,
+        "p75": 283.0,
+        "mean": 220.842
+      },
+      "scale_bar_mention_rate": 0.5941,
+      "pvalue_mention_rate": 0.1854,
+      "sample_n_mention_rate": 0.5045,
+      "mean_citations": 590.9
+    },
+    "heatmap": {
+      "n_figures": 4179,
+      "panel_count": {
+        "n": 4179,
+        "min": 1.0,
+        "p25": 3.0,
+        "p50": 5.0,
+        "p75": 7.0,
+        "mean": 5.441
+      },
+      "caption_words": {
+        "n": 4179,
+        "min": 10.0,
+        "p25": 142.0,
+        "p50": 203.0,
+        "p75": 276.0,
+        "mean": 215.748
+      },
+      "scale_bar_mention_rate": 0.1728,
+      "pvalue_mention_rate": 0.2458,
+      "sample_n_mention_rate": 0.3917,
+      "mean_citations": 663.2
+    },
+    "umap_tsne": {
+      "n_figures": 2667,
+      "panel_count": {
+        "n": 2667,
+        "min": 1.0,
+        "p25": 3.0,
+        "p50": 6.0,
+        "p75": 8.0,
+        "mean": 5.867
+      },
+      "caption_words": {
+        "n": 2667,
+        "min": 8.0,
+        "p25": 129.0,
+        "p50": 198.0,
+        "p75": 275.0,
+        "mean": 210.469
+      },
+      "scale_bar_mention_rate": 0.1421,
+      "pvalue_mention_rate": 0.1665,
+      "sample_n_mention_rate": 0.4188,
+      "mean_citations": 688.3
+    },
+    "volcano": {
+      "n_figures": 972,
+      "panel_count": {
+        "n": 972,
+        "min": 1.0,
+        "p25": 4.0,
+        "p50": 6.0,
+        "p75": 8.0,
+        "mean": 6.427
+      },
+      "caption_words": {
+        "n": 972,
+        "min": 8.0,
+        "p25": 162.0,
+        "p50": 227.0,
+        "p75": 304.0,
+        "mean": 238.569
+      },
+      "scale_bar_mention_rate": 0.1872,
+      "pvalue_mention_rate": 0.466,
+      "sample_n_mention_rate": 0.5226,
+      "mean_citations": 607.1
+    },
+    "kaplan_meier": {
+      "n_figures": 3550,
+      "panel_count": {
+        "n": 3550,
+        "min": 1.0,
+        "p25": 2.0,
+        "p50": 4.0,
+        "p75": 6.0,
+        "mean": 4.44
+      },
+      "caption_words": {
+        "n": 3550,
+        "min": 3.0,
+        "p25": 70.0,
+        "p50": 146.0,
+        "p75": 238.0,
+        "mean": 164.598
+      },
+      "scale_bar_mention_rate": 0.1569,
+      "pvalue_mention_rate": 0.158,
+      "sample_n_mention_rate": 0.3808,
+      "mean_citations": 708.8
+    },
+    "forest_plot": {
+      "n_figures": 1477,
+      "panel_count": {
+        "n": 1477,
+        "min": 1.0,
+        "p25": 1.0,
+        "p50": 2.0,
+        "p75": 4.0,
+        "mean": 2.82
+      },
+      "caption_words": {
+        "n": 1477,
+        "min": 3.0,
+        "p25": 50.0,
+        "p50": 101.0,
+        "p75": 182.0,
+        "mean": 128.703
+      },
+      "scale_bar_mention_rate": 0.0284,
+      "pvalue_mention_rate": 0.1029,
+      "sample_n_mention_rate": 0.1774,
+      "mean_citations": 739.2
+    },
+    "boxplot_violin": {
+      "n_figures": 1582,
+      "panel_count": {
+        "n": 1582,
+        "min": 1.0,
+        "p25": 2.0,
+        "p50": 5.0,
+        "p75": 7.0,
+        "mean": 5.329
+      },
+      "caption_words": {
+        "n": 1582,
+        "min": 10.0,
+        "p25": 151.0,
+        "p50": 228.5,
+        "p75": 303.0,
+        "mean": 234.357
+      },
+      "scale_bar_mention_rate": 0.1637,
+      "pvalue_mention_rate": 0.2016,
+      "sample_n_mention_rate": 0.4741,
+      "mean_citations": 663.9
+    },
+    "barplot": {
+      "n_figures": 2740,
+      "panel_count": {
+        "n": 2740,
+        "min": 1.0,
+        "p25": 3.0,
+        "p50": 5.0,
+        "p75": 8.0,
+        "mean": 5.488
+      },
+      "caption_words": {
+        "n": 2740,
+        "min": 7.0,
+        "p25": 144.0,
+        "p50": 213.0,
+        "p75": 293.0,
+        "mean": 229.672
+      },
+      "scale_bar_mention_rate": 0.2033,
+      "pvalue_mention_rate": 0.1697,
+      "sample_n_mention_rate": 0.3821,
+      "mean_citations": 1212.6
+    },
+    "scatter": {
+      "n_figures": 6667,
+      "panel_count": {
+        "n": 6667,
+        "min": 1.0,
+        "p25": 2.0,
+        "p50": 4.0,
+        "p75": 7.0,
+        "mean": 4.973
+      },
+      "caption_words": {
+        "n": 6667,
+        "min": 6.0,
+        "p25": 127.0,
+        "p50": 192.0,
+        "p75": 272.0,
+        "mean": 207.236
+      },
+      "scale_bar_mention_rate": 0.1486,
+      "pvalue_mention_rate": 0.1813,
+      "sample_n_mention_rate": 0.3627,
+      "mean_citations": 733.4
+    },
+    "schematic_workflow": {
+      "n_figures": 10758,
+      "panel_count": {
+        "n": 10758,
+        "min": 1.0,
+        "p25": 1.0,
+        "p50": 4.0,
+        "p75": 7.0,
+        "mean": 4.731
+      },
+      "caption_words": {
+        "n": 10758,
+        "min": 2.0,
+        "p25": 115.0,
+        "p50": 184.0,
+        "p75": 260.0,
+        "mean": 195.631
+      },
+      "scale_bar_mention_rate": 0.2172,
+      "pvalue_mention_rate": 0.108,
+      "sample_n_mention_rate": 0.3008,
+      "mean_citations": 749.2
+    },
+    "roc_pr": {
+      "n_figures": 464,
+      "panel_count": {
+        "n": 464,
+        "min": 1.0,
+        "p25": 1.0,
+        "p50": 3.0,
+        "p75": 5.0,
+        "mean": 3.69
+      },
+      "caption_words": {
+        "n": 464,
+        "min": 5.0,
+        "p25": 85.0,
+        "p50": 161.5,
+        "p75": 244.0,
+        "mean": 174.435
+      },
+      "scale_bar_mention_rate": 0.0302,
+      "pvalue_mention_rate": 0.0948,
+      "sample_n_mention_rate": 0.2759,
+      "mean_citations": 723.1
+    },
+    "network_pathway": {
+      "n_figures": 11088,
+      "panel_count": {
+        "n": 11088,
+        "min": 1.0,
+        "p25": 1.0,
+        "p50": 4.0,
+        "p75": 6.0,
+        "mean": 4.27
+      },
+      "caption_words": {
+        "n": 11088,
+        "min": 2.0,
+        "p25": 122.0,
+        "p50": 188.0,
+        "p75": 266.0,
+        "mean": 201.795
+      },
+      "scale_bar_mention_rate": 0.1415,
+      "pvalue_mention_rate": 0.1865,
+      "sample_n_mention_rate": 0.2663,
+      "mean_citations": 766.8
+    }
+  },
+  "by_archetype": {
+    "ARCH1_MECHANISTIC": {
+      "n_figures": 46135,
+      "panel_count": {
+        "n": 46135,
+        "min": 1.0,
+        "p25": 2.0,
+        "p50": 4.0,
+        "p75": 7.0,
+        "mean": 4.974
+      },
+      "caption_words": {
+        "n": 46135,
+        "min": 1.0,
+        "p25": 105.0,
+        "p50": 167.0,
+        "p75": 240.0,
+        "mean": 180.418
+      },
+      "scale_bar_mention_rate": 0.2774,
+      "pvalue_mention_rate": 0.1789,
+      "sample_n_mention_rate": 0.3763,
+      "mean_citations": 715.3
+    },
+    "ARCH2_METHOD": {
+      "n_figures": 13589,
+      "panel_count": {
+        "n": 13589,
+        "min": 1.0,
+        "p25": 1.0,
+        "p50": 3.0,
+        "p75": 5.0,
+        "mean": 3.378
+      },
+      "caption_words": {
+        "n": 13589,
+        "min": 2.0,
+        "p25": 70.0,
+        "p50": 122.0,
+        "p75": 195.0,
+        "mean": 142.769
+      },
+      "scale_bar_mention_rate": 0.1147,
+      "pvalue_mention_rate": 0.052,
+      "sample_n_mention_rate": 0.1626,
+      "mean_citations": 1101.9
+    },
+    "ARCH3_CLINICAL": {
+      "n_figures": 16432,
+      "panel_count": {
+        "n": 16432,
+        "min": 1.0,
+        "p25": 1.0,
+        "p50": 3.0,
+        "p75": 5.0,
+        "mean": 3.726
+      },
+      "caption_words": {
+        "n": 16432,
+        "min": 1.0,
+        "p25": 61.0,
+        "p50": 128.0,
+        "p75": 215.0,
+        "mean": 150.084
+      },
+      "scale_bar_mention_rate": 0.1562,
+      "pvalue_mention_rate": 0.1189,
+      "sample_n_mention_rate": 0.3246,
+      "mean_citations": 865.7
+    },
+    "ARCH4_ATLAS": {
+      "n_figures": 3943,
+      "panel_count": {
+        "n": 3943,
+        "min": 1.0,
+        "p25": 1.0,
+        "p50": 3.0,
+        "p75": 5.0,
+        "mean": 3.621
+      },
+      "caption_words": {
+        "n": 3943,
+        "min": 2.0,
+        "p25": 93.0,
+        "p50": 149.0,
+        "p75": 222.0,
+        "mean": 163.026
+      },
+      "scale_bar_mention_rate": 0.089,
+      "pvalue_mention_rate": 0.1517,
+      "sample_n_mention_rate": 0.2759,
+      "mean_citations": 665.9
+    },
+    "ARCH5_REVIEW": {
+      "n_figures": 18507,
+      "panel_count": {
+        "n": 18507,
+        "min": 1.0,
+        "p25": 1.0,
+        "p50": 1.0,
+        "p75": 2.0,
+        "mean": 1.653
+      },
+      "caption_words": {
+        "n": 18507,
+        "min": 1.0,
+        "p25": 60.0,
+        "p50": 116.0,
+        "p75": 191.0,
+        "mean": 135.831
+      },
+      "scale_bar_mention_rate": 0.0209,
+      "pvalue_mention_rate": 0.0107,
+      "sample_n_mention_rate": 0.0151,
+      "mean_citations": 1026.5
+    }
+  }
+}

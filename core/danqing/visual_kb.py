@@ -322,3 +322,84 @@ def build_figure_grounding_brief(
         "scientific_anchors": anchors,
         "visual_insights": matched_cards,
     }
+
+
+DEFAULT_GOLD_20K_FIGURE_NORMS_PATH = (
+    Path(__file__).resolve().parent / "data" / "gold_classic_20k_figure_norms.json"
+)
+
+
+def load_gold_20k_figure_norms(norms_path: str | Path | None = None) -> dict[str, Any]:
+    """Load modality-stratified empirical norms distilled from 98,606 GOLD_CLASSIC_20K figures."""
+    target = Path(norms_path) if norms_path is not None else DEFAULT_GOLD_20K_FIGURE_NORMS_PATH
+    if not target.exists():
+        return {}
+    return json.loads(target.read_text(encoding="utf-8"))
+
+
+def audit_figure_caption_norms_20k(
+    caption: str,
+    modality: str,
+    *,
+    panel_count: int = 1,
+    norms: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Audit a figure caption and panel count against GOLD_CLASSIC_20K empirical modality norms."""
+    loaded = norms if norms is not None else load_gold_20k_figure_norms()
+    mod_norms = (loaded.get("by_modality") or {}).get(modality) or loaded.get("overall") or {}
+    clean = re.sub(r"\s+", " ", (caption or "")).strip()
+    cap_words = len(clean.split()) if clean else 0
+    has_scale_bar = bool(re.search(r"scale\s+bar|\b(?:µm|um|mm|nm)\b", clean, re.I))
+    has_pvalue = bool(re.search(r"\b(?:p\s*[<=>]|fdr|q\s*[<=>]|adjusted\s+p|log-rank)\b", clean, re.I))
+    has_sample_n = bool(re.search(r"\bn\s*=\s*\d+", clean, re.I))
+
+    advisories: list[dict[str, str]] = []
+    cap_p25 = float((mod_norms.get("caption_words") or {}).get("p25") or 60.0)
+    if cap_words < 0.4 * cap_p25:
+        advisories.append({
+            "rule_code": "CAPTION_BELOW_P25_DEPTH",
+            "severity": "MEDIUM",
+            "detail": (
+                f"Figure caption ({cap_words} words) is shorter than GOLD_CLASSIC_20K P25 ({cap_p25:.0f} words) "
+                f"for modality '{modality}'."
+            ),
+        })
+    if modality == "spatial_tissue" and not has_scale_bar:
+        sb_rate = float(mod_norms.get("scale_bar_mention_rate") or 0.35)
+        advisories.append({
+            "rule_code": "SPATIAL_CAPTION_MISSING_SCALE_BAR",
+            "severity": "HIGH",
+            "detail": (
+                f"Spatial/microscopy figure caption lacks explicit micron/mm scale-bar disclosure "
+                f"(reported in {round(sb_rate * 100, 1)}% of comparable classic figures)."
+            ),
+        })
+    if modality in ("volcano", "kaplan_meier", "boxplot_violin", "forest_plot", "barplot"):
+        if not has_sample_n:
+            advisories.append({
+                "rule_code": "STAT_CAPTION_MISSING_SAMPLE_N",
+                "severity": "MEDIUM",
+                "detail": f"Quantitative '{modality}' figure caption lacks explicit experimental-unit sample size (n=...).",
+            })
+        if not has_pvalue:
+            advisories.append({
+                "rule_code": "STAT_CAPTION_MISSING_PVALUE",
+                "severity": "MEDIUM",
+                "detail": f"Quantitative '{modality}' figure caption lacks explicit statistical test/P-value or FDR disclosure.",
+            })
+
+    return {
+        "schema_version": "danqing.figure_norms_audit_20k.v1.0",
+        "norms_total_figures": int(loaded.get("total_figures") or 0),
+        "modality": modality,
+        "observed": {
+            "panel_count": int(panel_count),
+            "caption_words": cap_words,
+            "has_scale_bar": has_scale_bar,
+            "has_pvalue": has_pvalue,
+            "has_sample_n": has_sample_n,
+        },
+        "reference_envelope": mod_norms,
+        "advisories": advisories,
+        "status": "ADVISORIES_FOUND" if advisories else "NORMS-ALIGNED",
+    }

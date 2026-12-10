@@ -573,12 +573,12 @@ def test_p3_4_preflight_typst_defect_tickets_and_cli_parity(tmp_path: Path, caps
     assert j_ms_tkt["ticket_bundle_sha256"] == canonical_payload_sha256(j_ms_tkt)
     assert any(t["category"] == "IMAGE_DUPLICATION" for t in j_ms_tkt["tickets"])
 
-    # 4. Exact 9-subcommand CLI parity check (P3 8 + P5 audit-visual)
+    # 4. Exact 10-subcommand CLI parity check (P3 8 + P5 audit-visual + P5 audit-vlm)
     parser = _build_parser()
     subparsers_actions = [a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict)]
     assert len(subparsers_actions) == 1
     sub_names = list(subparsers_actions[0].choices.keys())
-    assert len(sub_names) == 9
+    assert len(sub_names) == 10
     assert sub_names == [
         "verify-cert",
         "inspect",
@@ -589,4 +589,5 @@ def test_p3_4_preflight_typst_defect_tickets_and_cli_parity(tmp_path: Path, caps
         "audit-manuscript",
         "compile-manuscript",
         "audit-visual",
+        "audit-vlm",
     ]

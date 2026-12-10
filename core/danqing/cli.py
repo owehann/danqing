@@ -1,4 +1,4 @@
-"""Command-line interface for Danqing (`verify-cert`, `inspect`, `recolor`, `compile-layout`, `audit-table`, `audit-cross-modal`, `audit-manuscript`, `compile-manuscript`, `audit-visual`)."""
+"""Command-line interface for Danqing (`verify-cert`, `inspect`, `recolor`, `compile-layout`, `audit-table`, `audit-cross-modal`, `audit-manuscript`, `compile-manuscript`, `audit-visual`, `audit-vlm`)."""
 
 from __future__ import annotations
 
@@ -19,6 +19,7 @@ from .table_gates import audit_source_free_published_table
 from .table_studio import parse_tabular_bytes
 from .visual_hygiene import audit_visual_bundle
 from .visual_kb import load_domain_knowledge_context
+from .vlm_forensics import audit_vlm_bundle
 
 
 def _maybe_emit_defect_tickets(
@@ -135,6 +136,18 @@ def _build_parser() -> argparse.ArgumentParser:
     p_vis.add_argument("-o", "--output", default="", dest="output_path", help="Optional JSON report destination path")
     p_vis.add_argument("--emit-defect-tickets", default="", dest="emit_defect_tickets", help="Write Contract E suite.defect_ticket.v1.1 JSON")
     p_vis.add_argument("--fail-on-anomaly", action="store_true", help="Exit non-zero when verdict is VISUAL-REJECTED")
+
+    p_vlm = sub.add_parser("audit-vlm", help="Audit rendered PNG/JPG figures via pixel geometry + Dual-Transport VLM")
+    p_vlm.add_argument("--images", nargs="+", required=True, help="Raster images (.png, .jpg) to audit")
+    p_vlm.add_argument("--caption", default="", help="Optional companion caption/text applied to all images")
+    p_vlm.add_argument("--notes-file", default="", dest="notes_file", help="Optional text file or JSON map ({filename: text})")
+    p_vlm.add_argument("--transport", default="auto", choices=["auto", "vertex", "gemini_api", "off"], help="VLM backend transport (default: auto)")
+    p_vlm.add_argument("--model", default="gemini-4-hydrogen", help="Gemini model ID (default: gemini-4-hydrogen)")
+    p_vlm.add_argument("--max-calls", type=int, default=120, dest="max_calls", help="Circuit breaker max VLM calls")
+    p_vlm.add_argument("--max-usd", type=float, default=2.0, dest="max_usd", help="Circuit breaker max estimated USD")
+    p_vlm.add_argument("-o", "--output", default="", dest="output_path", help="Optional JSON report path")
+    p_vlm.add_argument("--emit-defect-tickets", default="", dest="emit_defect_tickets", help="Write Contract E suite.defect_ticket.v1.1 JSON")
+    p_vlm.add_argument("--fail-on-anomaly", action="store_true", help="Exit non-zero when verdict is VISUAL-REJECTED")
     return parser
 
 
@@ -362,6 +375,45 @@ def main(argv: Sequence[str] | None = None) -> int:
             command="audit-visual",
             report=res,
             evidence_path=ev_src,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        if ns.fail_on_anomaly and not res.get("passed", False):
+            return 1
+        return 0
+
+    if ns.command == "audit-vlm":
+        comp_map: dict[str, str] = {}
+        if ns.notes_file:
+            np_path = Path(ns.notes_file).expanduser().resolve()
+            if np_path.is_file():
+                raw_txt = np_path.read_text(encoding="utf-8", errors="replace")
+                if np_path.suffix.lower() == ".json":
+                    loaded = json.loads(raw_txt)
+                    if isinstance(loaded, dict):
+                        comp_map = {str(k): str(v) for k, v in loaded.items()}
+                else:
+                    for im in ns.images:
+                        comp_map[Path(im).name] = raw_txt
+        if ns.caption:
+            for im in ns.images:
+                comp_map.setdefault(Path(im).name, ns.caption)
+        res = audit_vlm_bundle(
+            ns.images,
+            companion_text_by_name=comp_map,
+            transport=ns.transport,
+            model=ns.model,
+            max_calls=ns.max_calls,
+            max_est_usd=ns.max_usd,
+        )
+        if ns.output_path:
+            out_p = Path(ns.output_path).expanduser().resolve()
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _maybe_emit_defect_tickets(
+            ns.emit_defect_tickets,
+            command="audit-visual",
+            report=res,
+            evidence_path=ns.images[0],
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         if ns.fail_on_anomaly and not res.get("passed", False):

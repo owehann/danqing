@@ -99,6 +99,84 @@ _INTERNAL_AUDIT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Admissible", re.compile(r"\badmissible\b", re.IGNORECASE)),
 )
 
+_MOUSE_ONLY_UPPER_GENES: dict[str, str] = {
+    "FCGR4": "FCGR3A/FCGR3B",
+    "SIGLECF": "SIGLEC8",
+    "LY6G": "human neutrophil marker (no human LY6G ortholog)",
+    "LY6C1": "mouse Ly6c1 (no human LY6C1 ortholog)",
+    "LY6C2": "mouse Ly6c2 (no human LY6C2 ortholog)",
+    "H2-K1": "HLA-A/B/C",
+    "H2-D1": "HLA-A/B/C",
+    "H2-AB1": "HLA-DQB1/DRB1",
+    "H2-AA": "HLA-DQA1/DRA",
+    "H2-EB1": "HLA-DRB1",
+    "CHIL3": "mouse Chil3/Ym1 (no human CHIL3)",
+    "MCPT1": "TPSAB1/CMA1",
+    "MCPT2": "TPSAB1/CMA1",
+    "MCPT4": "CMA1",
+    "MCPT8": "mouse basophil Mcpt8",
+    "HBB-BS": "HBB",
+    "HBA-A1": "HBA1/HBA2",
+}
+
+_HUMAN_COHORT_SIGNAL_RE = re.compile(
+    r"(?:TCGA(?:-[A-Z0-9]+)?|GSE\d{4,}|\bhuman\b|\bpatients?\b|\bclinical\s+cohort\b|人类|患者|人肝癌)",
+    re.IGNORECASE,
+)
+_MOUSE_QUALIFIER_RE = re.compile(
+    r"(?:\bmouse\b|\bmurine\b|\bortholog\w*\b|\bhomolog\w*\b|↔|小鼠|同源|对应|HDTVi)",
+    re.IGNORECASE,
+)
+
+
+def check_species_symbol_coherence(
+    items: Sequence[tuple[int | str, str]],
+    *,
+    combined_context: bool = False,
+) -> list[dict[str, Any]]:
+    """Detect mouse-exclusive uppercase gene symbols inside human-cohort labels without ortholog qualifiers."""
+    findings: list[dict[str, Any]] = []
+    if not items:
+        return findings
+
+    combined_text = "\n".join(str(txt or "") for _, txt in items)
+    combined_is_pure_human = bool(
+        combined_context
+        and _HUMAN_COHORT_SIGNAL_RE.search(combined_text)
+        and not _MOUSE_QUALIFIER_RE.search(combined_text)
+    )
+
+    seen: set[tuple[str, str]] = set()
+    for loc, raw_txt in items:
+        txt = str(raw_txt or "")
+        if not txt.strip():
+            continue
+        local_is_pure_human = bool(
+            _HUMAN_COHORT_SIGNAL_RE.search(txt) and not _MOUSE_QUALIFIER_RE.search(txt)
+        )
+        if not (combined_is_pure_human or local_is_pure_human):
+            continue
+        if _MOUSE_QUALIFIER_RE.search(txt):
+            continue
+        for tok, human_eq in _MOUSE_ONLY_UPPER_GENES.items():
+            rx = re.compile(rf"(?<![A-Za-z0-9_]){re.escape(tok)}(?![A-Za-z0-9_])")
+            if rx.search(txt) and (str(loc), tok) not in seen:
+                seen.add((str(loc), tok))
+                findings.append(
+                    {
+                        "rule": "SPECIES_ORTHOLOG_MISMATCH",
+                        "severity": "HIGH",
+                        "location": loc,
+                        "gene": tok,
+                        "human_counterpart": human_eq,
+                        "detail": (
+                            f"Mouse-exclusive symbol '{tok}' appears in human-cohort context without "
+                            f"mouse/ortholog qualifier (expected human counterpart: {human_eq})"
+                        ),
+                    }
+                )
+    return findings
+
 
 def _eval_num(node: ast.AST | None) -> float | None:
     """Safely evaluate a constant numeric AST expression without executing code."""
@@ -358,18 +436,18 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
     fig_widths: list[tuple[int, float]] = []
     arial_first_sans: tuple[int, list[str]] | None = None
     rc_font_weight: tuple[int, bool] | None = None
-    polar_calls: list[tuple[int, str]] = []
-    has_rlim = False
-    rlim_receivers: set[str] = set()
-    rmin_receivers: set[str] = set()
-    rmax_receivers: set[str] = set()
+    polar_calls: list[tuple[int, str, str]] = []
+    rlim_scopes: set[str] = set()
+    rlim_receivers: set[tuple[str, str]] = set()
+    rmin_receivers: set[tuple[str, str]] = set()
+    rmax_receivers: set[tuple[str, str]] = set()
 
-    # Track per-axes state
-    axes_state: dict[str, dict[str, Any]] = {}
+    # Track per-(function-scope, axes) state so independent functions reusing variable names do not bleed
+    axes_state: dict[tuple[str, str], dict[str, Any]] = {}
 
-    def _get_ax(key: str) -> dict[str, Any]:
+    def _get_ax(scope: str, key: str) -> dict[str, Any]:
         return axes_state.setdefault(
-            key,
+            (scope, key),
             {
                 "bar_line": None,
                 "barh_line": None,
@@ -385,6 +463,22 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                 "xticks": None,
             },
         )
+
+    def _iter_nodes_with_scope(root: ast.AST, scope: str = "<module>"):
+        for child in ast.iter_child_nodes(root):
+            next_scope = child.name if isinstance(child, (ast.FunctionDef, ast.AsyncFunctionDef)) else scope
+            yield child, next_scope
+            yield from _iter_nodes_with_scope(child, next_scope)
+
+    def _collect_target_names(tgt: ast.AST) -> list[str]:
+        if isinstance(tgt, ast.Name):
+            return [tgt.id]
+        if isinstance(tgt, (ast.Tuple, ast.List)):
+            names: list[str] = []
+            for elt in tgt.elts:
+                names.extend(_collect_target_names(elt))
+            return names
+        return []
 
     def _inspect_sans_serif_list(val_node: ast.AST, lineno: int) -> None:
         nonlocal arial_first_sans
@@ -406,13 +500,25 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
     plot_strings: list[tuple[int, str]] = []
     all_math_glyphs: list[tuple[int, str]] = []
 
-    for node in ast.walk(tree):
+    for node, scope in _iter_nodes_with_scope(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             for ch in _MATH_UNICODE_GLYPHS:
                 if ch in node.value:
                     all_math_glyphs.append((getattr(node, "lineno", 1), ch))
 
         if isinstance(node, ast.Assign):
+            if isinstance(node.value, ast.Call) and _call_name(node.value) in (
+                "subplots",
+                "add_subplot",
+                "subplot",
+                "axes",
+                "subplot_mosaic",
+                "twinx",
+                "twiny",
+            ):
+                for tgt in node.targets:
+                    for tname in _collect_target_names(tgt):
+                        axes_state.pop((scope, tname), None)
             for tgt in node.targets:
                 if isinstance(tgt, ast.Subscript):
                     key_s = _eval_str(tgt.slice)
@@ -521,18 +627,18 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                     if sk == "projection" and _eval_str(sv) == "polar":
                         is_polar = True
             if is_polar:
-                polar_calls.append((ln, recv))
+                polar_calls.append((ln, scope, recv))
 
         if fn == "set_rlim":
-            has_rlim = True
-            rlim_receivers.add(recv)
+            rlim_scopes.add(scope)
+            rlim_receivers.add((scope, recv))
         elif fn == "set_rmin":
-            rmin_receivers.add(recv)
+            rmin_receivers.add((scope, recv))
         elif fn == "set_rmax":
-            rmax_receivers.add(recv)
+            rmax_receivers.add((scope, recv))
         elif fn == "set" and "rlim" in kw:
-            has_rlim = True
-            rlim_receivers.add(recv)
+            rlim_scopes.add(scope)
+            rlim_receivers.add((scope, recv))
 
         # Fontsize + fontweight on calls
         for fkey in ("fontsize", "size", "labelsize"):
@@ -555,8 +661,8 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
             elif "fontdict" not in kw and fn not in ("tick_params", "set_xticklabels", "set_yticklabels"):
                 text_call_weights.append((ln, False, False))
 
-        # Statistical graphics state per axis
-        st = _get_ax(recv)
+        # Statistical graphics state per (scope, axis)
+        st = _get_ax(scope, recv)
         if fn == "bar":
             st["bar_line"] = ln
             if isinstance(kw.get("log"), ast.Constant) and kw["log"].value is True:
@@ -612,9 +718,9 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
             fmt_s = ast.unparse(node.args[0])
             if "PercentFormatter" in fmt_s:
                 if ".yaxis" in recv:
-                    _get_ax(recv.rsplit(".yaxis", 1)[0])["y_pct_line"] = ln
+                    _get_ax(scope, recv.rsplit(".yaxis", 1)[0])["y_pct_line"] = ln
                 elif ".xaxis" in recv:
-                    _get_ax(recv.rsplit(".xaxis", 1)[0])["x_pct_line"] = ln
+                    _get_ax(scope, recv.rsplit(".xaxis", 1)[0])["x_pct_line"] = ln
         elif fn in ("set_yticks", "yticks") and node.args:
             seq = _eval_num_seq(node.args[0])
             if seq is not None:
@@ -720,7 +826,8 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
             bold_ratio = round(b_cnt / len(combined_weights), 4)
 
     # 3. Statistical graphics honesty per axes
-    for recv, st in axes_state.items():
+    for (ax_scope, recv), st in axes_state.items():
+        scope_tag = f" [in {ax_scope}]" if ax_scope != "<module>" else ""
         if st["bar_line"] is not None and not st["y_log"] and st["ylim"] is not None:
             y0, y1, lim_ln = st["ylim"]
             if y0 is not None and y0 > 0.0 and (y1 is None or y1 > y0):
@@ -730,7 +837,7 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                         "severity": "HIGH",
                         "line": lim_ln,
                         "file": p.name,
-                        "detail": f"{recv}.bar paired with truncated positive baseline ylim=({y0}, {y1}); use dot/point-interval plot",
+                        "detail": f"{recv}.bar paired with truncated positive baseline ylim=({y0}, {y1}); use dot/point-interval plot{scope_tag}",
                     }
                 )
         if st["barh_line"] is not None and not st["x_log"] and st["xlim"] is not None:
@@ -742,7 +849,7 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                         "severity": "HIGH",
                         "line": lim_ln,
                         "file": p.name,
-                        "detail": f"{recv}.barh paired with truncated positive baseline xlim=({x0}, {x1}); use dot/point-interval plot",
+                        "detail": f"{recv}.barh paired with truncated positive baseline xlim=({x0}, {x1}); use dot/point-interval plot{scope_tag}",
                     }
                 )
 
@@ -757,7 +864,7 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                         "severity": "HIGH",
                         "line": lim_ln,
                         "file": p.name,
-                        "detail": f"Percentage y-axis on {recv} has upper limit {y1} > 100 without capped ticks <= 100",
+                        "detail": f"Percentage y-axis on {recv} has upper limit {y1} > 100 without capped ticks <= 100{scope_tag}",
                     }
                 )
         if st["x_pct_line"] is not None and st["xlim"] is not None:
@@ -771,7 +878,7 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                         "severity": "HIGH",
                         "line": lim_ln,
                         "file": p.name,
-                        "detail": f"Percentage x-axis on {recv} has upper limit {x1} > 100 without capped ticks <= 100",
+                        "detail": f"Percentage x-axis on {recv} has upper limit {x1} > 100 without capped ticks <= 100{scope_tag}",
                     }
                 )
 
@@ -786,7 +893,7 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                         "severity": "HIGH",
                         "line": lim_ln,
                         "file": p.name,
-                        "detail": f"Unit [0, 1] y-axis on {recv} has upper limit {y1} > 1.0 without capped ticks <= 1.0",
+                        "detail": f"Unit [0, 1] y-axis on {recv} has upper limit {y1} > 1.0 without capped ticks <= 1.0{scope_tag}",
                     }
                 )
         if st["x_unit01_line"] is not None and st["xlim"] is not None:
@@ -800,23 +907,28 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                         "severity": "HIGH",
                         "line": lim_ln,
                         "file": p.name,
-                        "detail": f"Unit [0, 1] x-axis on {recv} has upper limit {x1} > 1.0 without capped ticks <= 1.0",
+                        "detail": f"Unit [0, 1] x-axis on {recv} has upper limit {x1} > 1.0 without capped ticks <= 1.0{scope_tag}",
                     }
                 )
 
     # 4. Polar projection without set_rlim
-    if polar_calls:
-        paired_rlim = has_rlim or (bool(rmin_receivers & rmax_receivers))
+    for p_ln, p_scope, _p_recv in polar_calls:
+        paired_rlim = (p_scope in rlim_scopes) or bool(
+            {r for s, r in rmin_receivers if s == p_scope}
+            & {r for s, r in rmax_receivers if s == p_scope}
+        )
         if not paired_rlim:
+            scope_tag = f" [in {p_scope}]" if p_scope != "<module>" else ""
             findings.append(
                 {
                     "rule_code": "POLAR_SIGNED_RADIUS_INVERSION",
                     "severity": "HIGH",
-                    "line": polar_calls[0][0],
+                    "line": p_ln,
                     "file": p.name,
-                    "detail": "Polar plot lacks explicit set_rlim(...) (required to prevent negative radial inversion)",
+                    "detail": f"Polar plot lacks explicit set_rlim(...) (required to prevent negative radial inversion){scope_tag}",
                 }
             )
+            break
 
     # 5. Arial-first math Unicode tofu trap
     if arial_first_sans is not None and all_math_glyphs:
@@ -834,7 +946,7 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
             }
         )
 
-    # 6. Internal audit vocabulary leakage in rendered plot strings
+    # 6. Internal audit vocabulary leakage & species-ortholog coherence in rendered plot strings
     seen_vocab: set[tuple[int, str]] = set()
     for s_ln, s_val in plot_strings:
         for tok_name, pat in _INTERNAL_AUDIT_PATTERNS:
@@ -849,6 +961,17 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                         "detail": f"Internal audit token {tok_name!r} leaked into rendered plot string",
                     }
                 )
+
+    for sp_hit in check_species_symbol_coherence(plot_strings, combined_context=False):
+        findings.append(
+            {
+                "rule_code": sp_hit["rule"],
+                "severity": sp_hit["severity"],
+                "line": sp_hit["location"],
+                "file": p.name,
+                "detail": sp_hit["detail"],
+            }
+        )
 
     passed = len(findings) == 0
     return {
