@@ -1,0 +1,22 @@
+{
+  "schema_version": "danqing.label_glossary.v1.0",
+  "description": "Default Visual De-Codeification glossary mapping raw code identifiers to publication-grade biomedical terms.",
+  "replacements": {
+    "CD8_Tem_GZMB": "CD8+ GZMB+ Tem",
+    "CD8_Tex_PDCD1": "CD8+ PDCD1+ Tex",
+    "B_Mem_Switched": "Switched memory B",
+    "Mono_ISG": "ISG+ monocyte",
+    "Mac_SPP1": "SPP1+ macrophage",
+    "Mac_TREM2": "TREM2+ macrophage",
+    "PBMC_TumorShared": "PBMC-tumor shared",
+    "Tumor_Homolog": "Tumor-homologous",
+    "Treg_CCR8": "CCR8+ Treg",
+    "mean_gain_R2": "Mean R² gain",
+    "delta_Treat_vs_Ctrl": "Treatment vs control delta",
+    "p_adj": "Padj",
+    "padj": "Padj",
+    "log2FC": "log2 fold change",
+    "nCount_RNA": "Total UMI count",
+    "nFeature_RNA": "Detected gene count"
+  }
+}

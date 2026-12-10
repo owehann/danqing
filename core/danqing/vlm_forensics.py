@@ -13,10 +13,12 @@ Closes D-Gap 1..4 on rendered raster outputs (.png/.jpg/.tif) using:
 from __future__ import annotations
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
 import re
 import subprocess
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -33,11 +35,39 @@ _GCLOUD_CANDIDATES = (
     "gcloud",
 )
 
-# Conservative USD / 1M-token rates for Gemini 2.5 Flash / Pro circuit breaking
-_USD_PER_MTOK = {
+# Conservative USD / 1M-token rates for Gemini 2.5 & Gemini 4 circuit breaking
+_USD_PER_MTOK: dict[str, tuple[float, float]] = {
+    "flash_lite": (0.10, 0.40),
     "flash": (0.30, 2.50),
+    "hydrogen": (0.35, 2.50),
+    "neon": (1.25, 10.00),
+    "carbon": (2.00, 12.00),
     "pro": (1.25, 10.00),
 }
+_SUSPENDED_GCP_PROJECTS: set[str] = set()
+_MAX_SAFE_CONCURRENCY = 6
+
+
+def _get_blocked_gcp_projects() -> set[str]:
+    """Return blocked/suspended GCP project IDs from env or ~/.env without hardcoding account IDs."""
+    blocked = set(_SUSPENDED_GCP_PROJECTS)
+    raw_env = os.environ.get("DANQING_BLOCKED_GCP_PROJECTS", "").strip()
+    if not raw_env:
+        env_path = Path.home() / ".env"
+        if env_path.is_file():
+            for line in env_path.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#") or "=" not in stripped:
+                    continue
+                k, v = stripped.split("=", 1)
+                if k.strip() == "DANQING_BLOCKED_GCP_PROJECTS":
+                    raw_env = v.strip().strip("'\"")
+                    break
+    for item in raw_env.split(","):
+        tok = item.strip()
+        if tok:
+            blocked.add(tok)
+    return blocked
 
 _VLM_ISSUE_RULE_MAP = {
     "text_element_occlusion": "VLM_TEXT_ELEMENT_OCCLUSION",
@@ -269,7 +299,19 @@ class DualTransportVisionClient:
         out_tok = int(usage.get("candidatesTokenCount") or 0)
         self.prompt_tokens += in_tok
         self.output_tokens += out_tok
-        tier = "pro" if ("pro" in self.model.lower() or "argon" in self.model.lower()) else "flash"
+        m_low = self.model.lower()
+        if "carbon" in m_low:
+            tier = "carbon"
+        elif "neon" in m_low:
+            tier = "neon"
+        elif "hydrogen" in m_low:
+            tier = "hydrogen"
+        elif "flash-lite" in m_low or "flash_lite" in m_low:
+            tier = "flash_lite"
+        elif "pro" in m_low or "argon" in m_low:
+            tier = "pro"
+        else:
+            tier = "flash"
         in_rate, out_rate = _USD_PER_MTOK[tier]
         return (in_tok / 1_000_000.0) * in_rate + (out_tok / 1_000_000.0) * out_rate
 
@@ -280,7 +322,15 @@ class DualTransportVisionClient:
             return ["vertex"]
         if self.requested_transport == "gemini_api":
             return ["gemini_api"]
-        # Auto prefers Vertex when project + token exist (burns GCP Cloud Credits), else gemini_api
+        # Auto: if local GEMINI_API_KEY exists and gcloud/env points to a blocked project,
+        # route strictly to gemini_api first and never touch the blocked project.
+        has_api_key = bool(_resolve_gemini_api_key())
+        if self.gcp_project in _get_blocked_gcp_projects():
+            return ["gemini_api"] if has_api_key else []
+        if has_api_key and not self.gcp_project:
+            return ["gemini_api", "vertex"]
+        if has_api_key and not _resolve_vertex_access_token():
+            return ["gemini_api", "vertex"]
         return ["vertex", "gemini_api"]
 
     def analyze_image(
@@ -290,39 +340,78 @@ class DualTransportVisionClient:
         *,
         timeout_s: float = 45.0,
     ) -> dict[str, Any]:
-        """Inspect an image via Vertex AI or Gemini API with budget & call-count circuit breakers."""
+        """Inspect a single image via Vertex AI or Gemini API with budget & call-count circuit breakers."""
+        return self.analyze_images([image_path], prompt, timeout_s=timeout_s)
+
+    def analyze_images(
+        self,
+        image_paths: Sequence[str | Path],
+        prompt: str,
+        *,
+        timeout_s: float = 90.0,
+        max_output_tokens: int = 4096,
+        max_retries: int = 3,
+    ) -> dict[str, Any]:
+        """Inspect one or more images (e.g. gold exemplars + target figure) in a single multimodal call."""
         if self.requested_transport == "off":
             return {"status": "SKIPPED_OFF", "data": {"issues": []}}
         if self.calls_used >= self.max_calls:
             return {"status": "CIRCUIT_BREAKER_MAX_CALLS", "data": {"issues": []}}
         if self.est_usd >= self.max_est_usd:
             return {"status": "CIRCUIT_BREAKER_MAX_USD", "data": {"issues": []}}
+        if not image_paths:
+            return {"status": "NO_IMAGES_PROVIDED", "data": {"issues": []}}
 
-        p = Path(image_path).expanduser().resolve()
-        raw_bytes = p.read_bytes()
-        mime = "image/jpeg" if p.suffix.lower() in (".jpg", ".jpeg") else "image/png"
-        b64 = base64.b64encode(raw_bytes).decode("ascii")
+        import io as _io
 
+        parts: list[dict[str, Any]] = []
+        for raw_p in image_paths:
+            p = Path(raw_p).expanduser().resolve()
+            mime = "image/jpeg" if p.suffix.lower() in (".jpg", ".jpeg") else "image/png"
+            raw_bytes = p.read_bytes()
+            # Downscale ultra-high-DPI figures (>1568 px) cleanly in memory so multi-image VLM calls stay fast & reliable
+            try:
+                with Image.open(_io.BytesIO(raw_bytes)) as _im:
+                    w_px, h_px = _im.size
+                    if max(w_px, h_px) > 1568:
+                        sc = 1568.0 / float(max(w_px, h_px))
+                        resized = _im.convert("RGB").resize(
+                            (max(1, int(round(w_px * sc))), max(1, int(round(h_px * sc)))),
+                            Image.Resampling.LANCZOS,
+                        )
+                        buf = _io.BytesIO()
+                        resized.save(buf, format="PNG", optimize=True)
+                        raw_bytes = buf.getvalue()
+                        mime = "image/png"
+            except Exception:
+                pass
+            b64 = base64.b64encode(raw_bytes).decode("ascii")
+            parts.append({"inlineData": {"mimeType": mime, "data": b64}})
+        parts.append({"text": prompt})
+
+        gen_cfg: dict[str, Any] = {
+            "temperature": 0.0,
+            "maxOutputTokens": int(max_output_tokens),
+            "responseMimeType": "application/json",
+        }
+        if "gemini-4" in self.model.lower():
+            gen_cfg["thinkingConfig"] = {"thinkingBudget": 512}
         payload = {
-            "contents": [
-                {
-                    "role": "user",
-                    "parts": [
-                        {"inlineData": {"mimeType": mime, "data": b64}},
-                        {"text": prompt},
-                    ],
-                }
-            ],
-            "generationConfig": {
-                "temperature": 0.0,
-                "maxOutputTokens": 2048,
-                "responseMimeType": "application/json",
-            },
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": gen_cfg,
         }
         encoded = json.dumps(payload).encode("utf-8")
 
+        order = self._resolve_order()
+        if not order:
+            return {
+                "status": "NO_ACTIVE_TRANSPORT",
+                "detail": "GCP project suspended or no transport available without GEMINI_API_KEY.",
+                "data": {"issues": []},
+            }
+
         last_err: dict[str, Any] = {"status": "NO_CREDENTIALS", "data": {"issues": []}}
-        for backend in self._resolve_order():
+        for backend in order:
             if backend == "vertex":
                 token = _resolve_vertex_access_token()
                 if not (self.gcp_project and token):
@@ -362,50 +451,71 @@ class DualTransportVisionClient:
                 )
                 headers = {"Content-Type": "application/json"}
 
-            req = urllib.request.Request(url, data=encoded, headers=headers, method="POST")
-            try:
-                with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                    body = json.loads(resp.read().decode("utf-8"))
-                self.calls_used += 1
-                cost = self._estimate_call_cost(body.get("usageMetadata") or {})
-                self.est_usd += cost
-                text_out = ""
-                cands = body.get("candidates") or []
-                if cands:
-                    parts = (cands[0].get("content") or {}).get("parts") or []
-                    text_out = "\n".join(str(pt.get("text") or "") for pt in parts)
-                return {
-                    "status": "OK",
-                    "transport": backend,
-                    "est_call_usd": round(cost, 6),
-                    "data": _extract_json_block(text_out),
-                }
-            except urllib.error.HTTPError as exc:
-                err_body = exc.read().decode("utf-8", errors="replace")[:300]
-                if exc.code == 402:
-                    last_err = {
-                        "status": "PREPAY_DEPLETED_402",
+            for attempt in range(max_retries + 1):
+                req = urllib.request.Request(url, data=encoded, headers=headers, method="POST")
+                try:
+                    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                        body = json.loads(resp.read().decode("utf-8"))
+                    self.calls_used += 1
+                    cost = self._estimate_call_cost(body.get("usageMetadata") or {})
+                    self.est_usd += cost
+                    text_out = ""
+                    cands = body.get("candidates") or []
+                    if cands:
+                        resp_parts = (cands[0].get("content") or {}).get("parts") or []
+                        non_thought = [str(pt.get("text") or "") for pt in resp_parts if not pt.get("thought")]
+                        text_out = "\n".join(non_thought if non_thought else [str(pt.get("text") or "") for pt in resp_parts])
+                    return {
+                        "status": "OK",
                         "transport": backend,
-                        "detail": (
-                            "AI Studio Prepay balance is empty (HTTP 402). Either fund >= $5 prepay in "
-                            "https://ai.studio/projects or run via Vertex AI (transport='vertex') on GCP billing."
-                        ),
-                        "data": {"issues": []},
+                        "model": self.model,
+                        "images_sent": len(image_paths),
+                        "est_call_usd": round(cost, 6),
+                        "data": _extract_json_block(text_out),
                     }
-                else:
+                except urllib.error.HTTPError as exc:
+                    err_body = exc.read().decode("utf-8", errors="replace")[:300]
+                    if exc.code == 400 and "thinkingConfig" in err_body and "thinkingConfig" in payload.get("generationConfig", {}):
+                        payload["generationConfig"].pop("thinkingConfig", None)
+                        encoded = json.dumps(payload).encode("utf-8")
+                        continue
+                    if exc.code == 402:
+                        last_err = {
+                            "status": "PREPAY_DEPLETED_402",
+                            "transport": backend,
+                            "detail": (
+                                "AI Studio Prepay balance is empty (HTTP 402). Either fund >= $5 prepay in "
+                                "https://ai.studio/projects or run via Vertex AI (transport='vertex') on GCP billing."
+                            ),
+                            "data": {"issues": []},
+                        }
+                        break
+                    if exc.code in (429, 500, 502, 503, 504) and attempt < max_retries:
+                        time.sleep(min(6.0, 1.5 * (2**attempt)))
+                        continue
                     last_err = {
                         "status": f"HTTP_ERROR_{exc.code}",
                         "transport": backend,
                         "detail": err_body,
                         "data": {"issues": []},
                     }
-            except Exception as exc:
-                last_err = {
-                    "status": "TRANSPORT_ERROR",
-                    "transport": backend,
-                    "detail": f"{type(exc).__name__}: {exc}",
-                    "data": {"issues": []},
-                }
+                    break
+                except Exception as exc:
+                    err_low = str(exc).lower()
+                    is_transient = isinstance(
+                        exc,
+                        (urllib.error.URLError, TimeoutError, ConnectionError, OSError),
+                    ) or any(tok in err_low for tok in ("eof", "timed out", "connection reset", "remote disconnected", "502", "503", "504"))
+                    if is_transient and attempt < max_retries:
+                        time.sleep(min(6.0, 1.5 * (2**attempt)))
+                        continue
+                    last_err = {
+                        "status": "TRANSPORT_ERROR",
+                        "transport": backend,
+                        "detail": f"{type(exc).__name__}: {exc}",
+                        "data": {"issues": []},
+                    }
+                    break
         return last_err
 
 
@@ -555,4 +665,72 @@ def audit_vlm_bundle(
         "total_findings": len(all_findings),
         "findings": all_findings,
         "per_image": results,
+    }
+
+
+def audit_vlm_comparative(
+    target_images: Sequence[str | Path],
+    *,
+    exemplar_images: Sequence[str | Path] = (),
+    prompt: str = "",
+    transport: str = "auto",
+    model: str = "gemini-4-neon",
+    max_calls: int = 120,
+    max_est_usd: float = 2.0,
+    client: DualTransportVisionClient | None = None,
+    mock_vlm_fn: Callable[[list[Path], str], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compare target figures against gold exemplars or across Fig 1-N panels in one VLM call."""
+    ordered_paths = [Path(p).expanduser().resolve() for p in list(exemplar_images) + list(target_images)]
+    cmp_prompt = prompt.strip() or (
+        "Compare the rendered scientific figures below. First images (if exemplars provided) set the target "
+        "publication gold standard; inspect the remaining target figure(s) for text occlusion, clipping, "
+        "cross-panel entity color drift, raw snake_case variable labels, or visual hierarchy imbalance.\n"
+        + _VLM_AUDIT_PROMPT
+    )
+    if mock_vlm_fn is not None:
+        resp = mock_vlm_fn(ordered_paths, cmp_prompt)
+    elif transport == "off":
+        resp = {"status": "SKIPPED_OFF", "transport": "off", "est_call_usd": 0.0, "data": {"issues": []}}
+    else:
+        active = client or DualTransportVisionClient(
+            transport=transport,
+            model=model,
+            max_calls=max_calls,
+            max_est_usd=max_est_usd,
+        )
+        resp = active.analyze_images(ordered_paths, cmp_prompt)
+
+    issues = (resp.get("data") or {}).get("issues") or []
+    findings: list[dict[str, Any]] = []
+    for item in issues:
+        if not isinstance(item, dict):
+            continue
+        cat = str(item.get("category") or "").strip().lower()
+        rule_code = _VLM_ISSUE_RULE_MAP.get(cat, "VLM_VISUAL_SEMANTIC_DEFECT")
+        sev = str(item.get("severity") or "HIGH").upper()
+        if sev not in ("CRITICAL", "HIGH", "WARNING"):
+            sev = "HIGH"
+        panel = str(item.get("panel") or "figure").strip()
+        detail = str(item.get("detail") or "").strip()
+        if detail:
+            findings.append({
+                "rule_code": rule_code,
+                "severity": sev,
+                "line": 1,
+                "file": ordered_paths[-1].name if ordered_paths else "unknown",
+                "panel": panel,
+                "detail": f"[{panel}] {detail}",
+            })
+    has_blocking = any(f.get("severity") in ("CRITICAL", "HIGH") for f in findings)
+    return {
+        "schema_version": "danqing.vlm_comparative.v1.0",
+        "vlm_status": str(resp.get("status", "UNKNOWN")),
+        "transport": str(resp.get("transport", transport)),
+        "model": str(resp.get("model", model)),
+        "images_sent": len(ordered_paths),
+        "est_usd": round(float(resp.get("est_call_usd") or 0.0), 6),
+        "verdict": "VISUAL-REJECTED" if has_blocking else "VISUAL-CLEAN",
+        "passed": not has_blocking,
+        "findings": findings,
     }

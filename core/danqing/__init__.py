@@ -30,7 +30,7 @@ from .style_engine import (
 )
 from .table_gates import run_table_gates
 
-__version__ = "1.1.0"
+__version__ = "1.3.0"
 
 __all__ = [
     "AESTHETIC_DIMENSIONS",

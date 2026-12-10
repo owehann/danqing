@@ -162,6 +162,104 @@ VISUAL_INSIGHT_CATALOG: tuple[dict[str, Any], ...] = (
         "linked_gate": "MULTIDATASET_RANK_STABILITY",
         "tags": ("multidataset", "dataset", "ood", "generalization", "rank", "stability", "matrix", "cv", "benchmark"),
     },
+    {
+        "problem_id": "VP_12_PAIRED_SLOPE_RAINCLOUD",
+        "modality": "paired_cohort",
+        "visual_problem": (
+            "Naked mean-only bar charts obscure individual paired trajectories and distributional spread for "
+            "small-to-moderate paired cohorts (N <= 50)."
+        ),
+        "recommended_visual_insight": (
+            "Render semi-transparent paired slope lines or raincloud half-violins overlaid with individual points "
+            "and median/95% CI summary intervals rather than naked delta bars."
+        ),
+        "linked_gate": "PAIRED_COHORT_DISTRIBUTION",
+        "tags": ("paired", "slope", "raincloud", "before_after", "delta", "ci", "n<=50", "trajectory"),
+    },
+    {
+        "problem_id": "VP_13_FOREST_EFFECT_SIZE_CI_TABLE",
+        "modality": "forest_effect_size",
+        "visual_problem": (
+            "Detached hazard-ratio or odds-ratio plots without aligned numerical CI and P_adj columns make "
+            "exact effect sizes unreadable during peer review."
+        ),
+        "recommended_visual_insight": (
+            "Use a forest point-estimate + 95% CI whisker plot anchored at null reference (HR/OR = 1 or delta = 0) "
+            "with pixel-aligned numerical Effect [95% CI] and P_adj table columns on the right."
+        ),
+        "linked_gate": "FOREST_ALIGNMENT_PRECISION",
+        "tags": ("forest", "hazard_ratio", "odds_ratio", "ci", "effect_size", "whisker", "table"),
+    },
+    {
+        "problem_id": "VP_14_DOT_HEATMAP_SIGNIFICANCE_MATRIX",
+        "modality": "dot_heatmap",
+        "visual_problem": (
+            "Dense rectangular heatmaps fail to convey both signed effect magnitude and statistical confidence "
+            "simultaneously across gene/cell matrices."
+        ),
+        "recommended_visual_insight": (
+            "Encode signed effect size in continuous diverging color fill, statistical significance -log10(FDR) "
+            "in dot area, and crisp black outer rings around FDR-significant cells."
+        ),
+        "linked_gate": "DOT_HEATMAP_DUAL_ENCODING",
+        "tags": ("heatmap", "dotplot", "matrix", "fdr", "significance", "ring", "immune", "regulon"),
+    },
+    {
+        "problem_id": "VP_15_CIRCADIAN_PHASE_RIBBON_POLAR",
+        "modality": "circadian_rhythm",
+        "visual_problem": (
+            "Discrete timepoint bar charts distort continuous circadian/oscillatory phase continuity and omit "
+            "cosinor fit uncertainty."
+        ),
+        "recommended_visual_insight": (
+            "Plot a fitted cosinor curve with a 95% confidence ribbon alongside a compact polar acrophase inset "
+            "showing peak phase angle and amplitude."
+        ),
+        "linked_gate": "CIRCADIAN_PHASE_CONTINUITY",
+        "tags": ("circadian", "polar", "acrophase", "cosinor", "ribbon", "rhythm", "oscillation"),
+    },
+    {
+        "problem_id": "VP_16_KAPLAN_MEIER_ALIGNED_RISK_TABLE",
+        "modality": "survival_analysis",
+        "visual_problem": (
+            "Kaplan-Meier survival curves lacking an x-aligned number-at-risk table or HR [95% CI] callout "
+            "fail clinical biostatistics reporting checklists."
+        ),
+        "recommended_visual_insight": (
+            "Attach a strictly x-axis-aligned Number at Risk table beneath the Kaplan-Meier step curves and "
+            "place HR [95% CI] with two-sided log-rank P directly inside open plot whitespace."
+        ),
+        "linked_gate": "SURVIVAL_RISK_TABLE_ALIGNMENT",
+        "tags": ("kaplan_meier", "survival", "risk_table", "logrank", "hr", "cox", "clinical"),
+    },
+    {
+        "problem_id": "VP_17_CLONAL_TRACKING_SCATTER_ALLUVIAL",
+        "modality": "clonal_tracking",
+        "visual_problem": (
+            "Unordered clonotype bar plots fail to visualize baseline-to-post-treatment clonal expansion and "
+            "rank shifting across compartments."
+        ),
+        "recommended_visual_insight": (
+            "Use a log-frequency diagonal scatter with an explicit expansion threshold band or an alluvial rank-shift "
+            "flow diagram connecting shared clones across timepoints or tissues."
+        ),
+        "linked_gate": "CLONAL_EXPANSION_TRACKING",
+        "tags": ("tcr", "clonal", "clonotype", "alluvial", "scatter", "expansion", "repertoire"),
+    },
+    {
+        "problem_id": "VP_18_DIRECT_INPLOT_LABELING",
+        "modality": "legend_ergonomics",
+        "visual_problem": (
+            "Bulky boxed legends beneath or beside compact panels waste 20-30% of journal column width and force "
+            "readers into repetitive eye saccades."
+        ),
+        "recommended_visual_insight": (
+            "When experimental groups <= 4, replace external boxed legends with collision-free direct endpoint or "
+            "centroid text labels matching entity colors (via ggrepel or auto_repair)."
+        ),
+        "linked_gate": "DIRECT_LABEL_COMPACTNESS",
+        "tags": ("legend", "direct_label", "inplot", "ggrepel", "compact", "curve", "cluster"),
+    },
 )
 
 _TOKEN_RE = re.compile(r"[a-z0-9_]+|[\u4e00-\u9fff]+")
@@ -327,6 +425,70 @@ def build_figure_grounding_brief(
 DEFAULT_GOLD_20K_FIGURE_NORMS_PATH = (
     Path(__file__).resolve().parent / "data" / "gold_classic_20k_figure_norms.json"
 )
+DEFAULT_ENTITY_COLOR_REGISTRY_PATH = (
+    Path(__file__).resolve().parent / "data" / "entity_color_registry_default.json"
+)
+
+
+def load_entity_color_registry(registry_path: str | Path | None = None) -> dict[str, Any]:
+    """Load shared manuscript-wide ENTITY_COLOR_REGISTRY.json (custom override or shipped default)."""
+    target = Path(registry_path) if registry_path is not None else DEFAULT_ENTITY_COLOR_REGISTRY_PATH
+    if not target.exists():
+        return {"schema_version": "danqing.entity_color_registry.v1.0", "apca_floor": 45, "entities": {}}
+    return json.loads(target.read_text(encoding="utf-8"))
+
+
+def validate_cross_panel_entity_colors(
+    panel_entity_colors: dict[str, dict[str, str]],
+    *,
+    registry_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Verify identical biological entities retain one consistent hex color across panels/figures."""
+    reg = load_entity_color_registry(registry_path)
+    canonical = {k: str(v).strip().upper() for k, v in (reg.get("entities") or {}).items()}
+    seen_per_entity: dict[str, dict[str, str]] = {}
+    drifts: list[dict[str, Any]] = []
+
+    for panel_id, mapping in sorted(panel_entity_colors.items()):
+        for entity, raw_hex in (mapping or {}).items():
+            hx = str(raw_hex).strip().upper()
+            seen_per_entity.setdefault(entity, {})[panel_id] = hx
+            if entity in canonical and hx != canonical[entity]:
+                drifts.append({
+                    "rule_code": "ENTITY_COLOR_REGISTRY_MISMATCH",
+                    "severity": "HIGH",
+                    "entity": entity,
+                    "panel": panel_id,
+                    "expected_hex": canonical[entity],
+                    "observed_hex": hx,
+                    "detail": (
+                        f"Entity '{entity}' in '{panel_id}' uses {hx} instead of canonical registry "
+                        f"color {canonical[entity]}."
+                    ),
+                })
+
+    for entity, panel_hexes in sorted(seen_per_entity.items()):
+        uniq = sorted(set(panel_hexes.values()))
+        if len(uniq) > 1:
+            drifts.append({
+                "rule_code": "CROSS_PANEL_COLOR_IDENTITY_DRIFT",
+                "severity": "CRITICAL",
+                "entity": entity,
+                "panel": ",".join(sorted(panel_hexes)),
+                "expected_hex": canonical.get(entity, uniq[0]),
+                "observed_hex": ",".join(uniq),
+                "detail": (
+                    f"Entity '{entity}' drifted across panels ({panel_hexes}); lock to one canonical hex."
+                ),
+            })
+
+    return {
+        "schema_version": "danqing.entity_color_audit.v1.0",
+        "passed": len(drifts) == 0,
+        "entities_checked": len(seen_per_entity),
+        "drift_count": len(drifts),
+        "drifts": drifts,
+    }
 
 
 def load_gold_20k_figure_norms(norms_path: str | Path | None = None) -> dict[str, Any]:

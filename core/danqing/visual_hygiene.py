@@ -22,6 +22,7 @@ Offline deterministic gates complementing Danqing's vector/table/image forensics
 from __future__ import annotations
 
 import ast
+import json
 import re
 import statistics
 from pathlib import Path
@@ -1501,4 +1502,137 @@ def audit_visual_bundle(
         "raster_margin_checks": margin_reports,
         "total_findings": len(all_findings),
         "findings": all_findings,
+    }
+
+
+DEFAULT_LABEL_GLOSSARY_PATH = (
+    Path(__file__).resolve().parent / "data" / "label_glossary_default.json"
+)
+
+_NOMENCLATURE_SNAKE_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+\b")
+_NOMENCLATURE_PREFIX_RE = re.compile(
+    r"(?:^|\b)(?:Stage\s+\d+[A-Za-z]?(?:\s+Controls?)?:|Bio-\d+:|Control\s+[A-Z]:|Track\s+[A-Za-z0-9]+:|Step\s+[A-Za-z]\d+:)",
+    re.IGNORECASE,
+)
+_NOMENCLATURE_ASCII_OP_RE = re.compile(r"(?:->|<-|>=|<=)")
+_NOMENCLATURE_RAW_P_RE = re.compile(
+    r"\b(?:p_adj|padj|p_val|pval|fdr)\s*=\s*[-+]?\d*\.?\d+|\bPadj=[-+]?\d*\.?\d+|\bp\s*<\s*0\.\d+\*+"
+)
+_JOURNAL_PROFILES = {"P3_JOURNAL_PRINT_FIG", "P4_FULL_MANUSCRIPT"}
+
+
+def load_label_glossary(glossary: dict[str, str] | str | Path | None = None) -> dict[str, str]:
+    """Load default LABEL_GLOSSARY.json merged with any project-specific dictionary or JSON path."""
+    merged: dict[str, str] = {}
+    if DEFAULT_LABEL_GLOSSARY_PATH.exists():
+        raw = json.loads(DEFAULT_LABEL_GLOSSARY_PATH.read_text(encoding="utf-8"))
+        for k, v in (raw.get("replacements") or raw).items():
+            if isinstance(v, str):
+                merged[str(k)] = v
+    if isinstance(glossary, dict):
+        merged.update({str(k): str(v) for k, v in glossary.items()})
+    elif isinstance(glossary, (str, Path)):
+        gp = Path(glossary)
+        if gp.exists():
+            raw = json.loads(gp.read_text(encoding="utf-8"))
+            src = raw.get("replacements") if isinstance(raw.get("replacements"), dict) else raw
+            for k, v in (src or {}).items():
+                if isinstance(v, str):
+                    merged[str(k)] = v
+    return merged
+
+
+def _humanize_identifier(token: str, glossary: dict[str, str]) -> str:
+    if token in glossary:
+        return glossary[token]
+    return re.sub(r"_+", " ", token).strip()
+
+
+def check_publication_nomenclature(
+    strings: Sequence[str],
+    *,
+    glossary: dict[str, str] | str | Path | None = None,
+    profile: str = "P3_JOURNAL_PRINT_FIG",
+    file_name: str = "<canvas>",
+) -> dict[str, Any]:
+    """Enforce publication de-codeification: block snake_case, workflow prefixes, ASCII ops & raw p_adj=."""
+    prof_up = str(profile or "P3_JOURNAL_PRINT_FIG").strip().upper()
+    active_glossary = load_label_glossary(glossary)
+    findings: list[dict[str, Any]] = []
+    if prof_up not in _JOURNAL_PROFILES:
+        return {
+            "schema_version": "danqing.nomenclature.v1.0",
+            "profile": prof_up,
+            "enforced": False,
+            "passed": True,
+            "finding_count": 0,
+            "findings": [],
+        }
+
+    for idx, raw_s in enumerate(strings, start=1):
+        txt = str(raw_s or "").strip()
+        if not txt:
+            continue
+
+        for m in _NOMENCLATURE_SNAKE_RE.finditer(txt):
+            tok = m.group(0)
+            # Exempt panel/sample numeric indices if clean? No, on publication figures snake_case is unwanted;
+            # keep explicit chemical/formula underscores with digits-only exempt if needed, flag raw identifiers.
+            suggestion = _humanize_identifier(tok, active_glossary)
+            findings.append({
+                "rule_code": "NOMENCLATURE_RAW_SNAKE_CASE",
+                "severity": "HIGH",
+                "line": idx,
+                "file": file_name,
+                "token": tok,
+                "suggested_replacement": suggestion,
+                "detail": f"Raw identifier '{tok}' in canvas string {txt!r}; replace with '{suggestion}'.",
+            })
+
+        m_pref = _NOMENCLATURE_PREFIX_RE.search(txt)
+        if m_pref:
+            findings.append({
+                "rule_code": "NOMENCLATURE_PIPELINE_STAGE_PREFIX",
+                "severity": "HIGH",
+                "line": idx,
+                "file": file_name,
+                "token": m_pref.group(0),
+                "suggested_replacement": re.sub(_NOMENCLATURE_PREFIX_RE, "", txt).strip(),
+                "detail": f"Internal workflow prefix {m_pref.group(0)!r} in {txt!r}; rewrite as clean scientific title.",
+            })
+
+        m_op = _NOMENCLATURE_ASCII_OP_RE.search(txt)
+        if m_op:
+            op_map = {"->": "→", "<-": "←", ">=": "≥", "<=": "≤"}
+            tok = m_op.group(0)
+            findings.append({
+                "rule_code": "NOMENCLATURE_ASCII_OPERATOR",
+                "severity": "MEDIUM",
+                "line": idx,
+                "file": file_name,
+                "token": tok,
+                "suggested_replacement": op_map.get(tok, tok),
+                "detail": f"ASCII operator {tok!r} in {txt!r}; use typographic Unicode symbol {op_map.get(tok, tok)!r}.",
+            })
+
+        m_p = _NOMENCLATURE_RAW_P_RE.search(txt)
+        if m_p:
+            tok = m_p.group(0)
+            findings.append({
+                "rule_code": "NOMENCLATURE_RAW_PVALUE_SYNTAX",
+                "severity": "MEDIUM",
+                "line": idx,
+                "file": file_name,
+                "token": tok,
+                "suggested_replacement": "Padj = ... / P < ...",
+                "detail": f"Unformatted statistical literal {tok!r} in {txt!r}; use journal Padj / P notation.",
+            })
+
+    return {
+        "schema_version": "danqing.nomenclature.v1.0",
+        "profile": prof_up,
+        "enforced": True,
+        "passed": len(findings) == 0,
+        "finding_count": len(findings),
+        "findings": findings,
     }

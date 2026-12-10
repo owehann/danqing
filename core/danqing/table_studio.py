@@ -2104,3 +2104,10 @@ def export_rule_bundle_zip(payload: dict[str, Any]) -> bytes:
                 src_writer.writerow(["" if v is None else v for v in sr])
             zf.writestr("source_data.csv", src_buf.getvalue())
     return zbuf.getvalue()
+
+
+from .table_micrographics import (  # noqa: E402,F401
+    export_micrographic_table_docx,
+    export_micrographic_table_latex,
+    render_micrographic_table_svg,
+)

@@ -21,14 +21,16 @@ from danqing.cli import _build_parser  # noqa: E402
 from danqing.visual_kb import VISUAL_INSIGHT_CATALOG, query_visual_insights  # noqa: E402
 
 
-def test_visual_insight_catalog_has_11_unique_cards_and_clean_labels() -> None:
-    assert len(VISUAL_INSIGHT_CATALOG) == 11
+def test_visual_insight_catalog_has_18_unique_cards_and_clean_labels() -> None:
+    assert len(VISUAL_INSIGHT_CATALOG) == 18
     problem_ids = [card["problem_id"] for card in VISUAL_INSIGHT_CATALOG]
-    assert len(set(problem_ids)) == 11
+    assert len(set(problem_ids)) == 18
     for expected_id in (
         "VP_PARETO_ACCURACY_RUNTIME",
         "VP_ABLATION_COMPONENT_CONTRIBUTION",
         "VP_MULTIDATASET_RANK_STABILITY",
+        "VP_12_PAIRED_SLOPE_RAINCLOUD",
+        "VP_18_DIRECT_INPLOT_LABELING",
     ):
         assert expected_id in problem_ids
 

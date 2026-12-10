@@ -1,0 +1,836 @@
+"""Cross-Language SVG Canvas Forensics (`danqing.svg_canvas_forensics`).
+
+Parses vector `.svg` files emitted by R (`ggplot2` / `svglite` / `grDevices::svg` /
+`ComplexHeatmap` / `patchwork`) or Python (`matplotlib` with `svg.fonttype = 'none'`)
+into Danqing's unified `danqing.canvas_manifest.v1.0` schema:
+  - Projected typography floor (`min_eff_pt_observed >= min_eff_pt`)
+  - `<text>` vs `<text>` collisions & `<text>` vs foreground mark (`<path>/<rect>/<circle>/<line>/<polyline>`) collisions
+  - Outer canvas `viewBox` border ink clipping
+  - CJK leak, internal audit jargon, and `check_publication_nomenclature()` firewall
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import re
+import statistics
+import xml.etree.ElementTree as ET
+from pathlib import Path
+from typing import Any
+
+from .mpl import find_internal_jargon_hits
+from .visual_hygiene import check_publication_nomenclature
+
+_CJK_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
+_UNIT_NUM_RE = re.compile(r"^\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s*([a-z%]*)\s*$")
+_TRANSFORM_CMD_RE = re.compile(r"(matrix|translate|scale|rotate)\s*\(([^)]*)\)")
+_CSS_RULE_RE = re.compile(r"([^{]+)\{([^}]+)\}")
+_NUM_PAIR_RE = re.compile(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?")
+
+
+def _to_pt(raw: str | None, default_pt: float = 0.0) -> float:
+    if not raw:
+        return default_pt
+    m = _UNIT_NUM_RE.match(str(raw))
+    if not m:
+        return default_pt
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    if unit == "pt":
+        return val
+    if unit in ("", "px"):
+        return val * 0.75  # 96 px/in -> 72 pt/in (or viewBox user units normalized later)
+    if unit == "in":
+        return val * 72.0
+    if unit == "mm":
+        return val * (72.0 / 25.4)
+    if unit == "cm":
+        return val * (72.0 / 2.54)
+    return val
+
+
+def _mat_mul(m1: tuple[float, ...], m2: tuple[float, ...]) -> tuple[float, ...]:
+    a1, b1, c1, d1, e1, f1 = m1
+    a2, b2, c2, d2, e2, f2 = m2
+    return (
+        a1 * a2 + c1 * b2,
+        b1 * a2 + d1 * b2,
+        a1 * c2 + c1 * d2,
+        b1 * c2 + d1 * d2,
+        a1 * e2 + c1 * f2 + e1,
+        b1 * e2 + d1 * f2 + f1,
+    )
+
+
+def _parse_transform(expr: str | None) -> tuple[float, float, float, float, float, float]:
+    mat: tuple[float, float, float, float, float, float] = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    if not expr:
+        return mat
+    for cmd, args_str in _TRANSFORM_CMD_RE.findall(expr):
+        nums = [float(x) for x in _NUM_PAIR_RE.findall(args_str)]
+        if cmd == "matrix" and len(nums) >= 6:
+            m = (nums[0], nums[1], nums[2], nums[3], nums[4], nums[5])
+        elif cmd == "translate" and len(nums) >= 1:
+            tx = nums[0]
+            ty = nums[1] if len(nums) >= 2 else 0.0
+            m = (1.0, 0.0, 0.0, 1.0, tx, ty)
+        elif cmd == "scale" and len(nums) >= 1:
+            sx = nums[0]
+            sy = nums[1] if len(nums) >= 2 else sx
+            m = (sx, 0.0, 0.0, sy, 0.0, 0.0)
+        elif cmd == "rotate" and len(nums) >= 1:
+            ang = math.radians(nums[0])
+            ca, sa = math.cos(ang), math.sin(ang)
+            if len(nums) >= 3:
+                cx, cy = nums[1], nums[2]
+                m1 = (1.0, 0.0, 0.0, 1.0, cx, cy)
+                mr = (ca, sa, -sa, ca, 0.0, 0.0)
+                m2 = (1.0, 0.0, 0.0, 1.0, -cx, -cy)
+                m = _mat_mul(_mat_mul(m1, mr), m2)
+            else:
+                m = (ca, sa, -sa, ca, 0.0, 0.0)
+        else:
+            continue
+        mat = _mat_mul(mat, m)
+    return mat
+
+
+def _apply_mat(mat: tuple[float, float, float, float, float, float], x: float, y: float) -> tuple[float, float]:
+    a, b, c, d, e, f = mat
+    return (a * x + c * y + e, b * x + d * y + f)
+
+
+def _transform_bbox(mat: tuple[float, ...], x0: float, y0: float, x1: float, y1: float) -> tuple[float, float, float, float]:
+    pts = [
+        _apply_mat(mat, x0, y0),
+        _apply_mat(mat, x1, y0),
+        _apply_mat(mat, x1, y1),
+        _apply_mat(mat, x0, y1),
+    ]
+    xs = [p[0] for p in pts]
+    ys = [p[1] for p in pts]
+    return (min(xs), min(ys), max(xs), max(ys))
+
+
+def _parse_style_dict(style_str: str | None) -> dict[str, str]:
+    out: dict[str, str] = {}
+    if not style_str:
+        return out
+    for part in style_str.split(";"):
+        if ":" in part:
+            k, v = part.split(":", 1)
+            out[k.strip().lower()] = v.strip()
+    return out
+
+
+def _extract_font_size_pt(elem: ET.Element, inherited_pt: float, css_text_pt: float, user_to_pt: float) -> float:
+    st = _parse_style_dict(elem.attrib.get("style"))
+    raw_fs = elem.attrib.get("font-size") or st.get("font-size")
+    if not raw_fs and "font" in st:
+        m = re.search(r"(\d*\.?\d+)\s*(pt|px|mm|in)?", st["font"])
+        if m:
+            raw_fs = m.group(0)
+    if raw_fs:
+        m = _UNIT_NUM_RE.match(raw_fs)
+        if m:
+            val = float(m.group(1))
+            unit = m.group(2).lower()
+            if unit == "pt":
+                return val
+            if unit == "mm":
+                return val * (72.0 / 25.4)
+            if unit == "in":
+                return val * 72.0
+            return val * user_to_pt
+    return inherited_pt if inherited_pt > 0 else css_text_pt
+
+
+def _parse_user_dim(raw: str | None, ref_span: float, user_to_pt: float) -> float:
+    if not raw:
+        return 0.0
+    m = _UNIT_NUM_RE.match(str(raw))
+    if not m:
+        return 0.0
+    val = float(m.group(1))
+    unit = m.group(2).lower()
+    if unit == "%":
+        return (val / 100.0) * ref_span
+    if unit == "pt":
+        return val / max(1e-6, user_to_pt)
+    if unit == "mm":
+        return (val * (72.0 / 25.4)) / max(1e-6, user_to_pt)
+    if unit == "in":
+        return (val * 72.0) / max(1e-6, user_to_pt)
+    if unit == "cm":
+        return (val * (72.0 / 2.54)) / max(1e-6, user_to_pt)
+    return val
+
+
+def _overlap_boxes(a: tuple[float, float, float, float], b: tuple[float, float, float, float], pad: float) -> bool:
+    return (min(a[2], b[2]) - max(a[0], b[0]) > -pad) and (min(a[3], b[3]) - max(a[1], b[1]) > -pad)
+
+
+def _is_light_neutral_stroke_or_fill(color_str: str) -> bool:
+    s = color_str.strip().lower().replace(" ", "")
+    if not s or s == "none":
+        return False
+    if s in ("#ffffff", "white", "#ebebeb", "#f0f0f0", "#f2f2f2", "#e5e5e5", "#d9d9d9"):
+        return True
+    if s.startswith("rgb(") and s.endswith(")"):
+        parts = s[4:-1].split(",")
+        if len(parts) == 3:
+            vals: list[float] = []
+            for pt in parts:
+                try:
+                    if pt.endswith("%"):
+                        vals.append(float(pt[:-1]) / 100.0)
+                    else:
+                        vals.append(float(pt) / 255.0)
+                except ValueError:
+                    return False
+            if min(vals) >= 0.85 and (max(vals) - min(vals)) <= 0.05:
+                return True
+    return False
+
+
+def _extract_companion_pdf_text_records(
+    pdf_path: Path,
+    *,
+    svg_w_pt: float,
+    svg_h_pt: float,
+    scale_factor: float,
+    meta_base_pt: float | None = None,
+) -> list[dict[str, Any]]:
+    try:
+        import pypdfium2 as pdfium
+        from .pdf_engine import PDFIUM_LOCK
+    except Exception:
+        return []
+
+    pdf_bytes = pdf_path.read_bytes()
+    records: list[dict[str, Any]] = []
+    with PDFIUM_LOCK:
+        doc = pdfium.PdfDocument(pdf_bytes)
+        try:
+            if len(doc) == 0:
+                return []
+            page = doc[0]
+            try:
+                page_w, page_h = page.get_size()
+                sx = (svg_w_pt / page_w) if (page_w > 0 and svg_w_pt > 0) else 1.0
+                sy = (svg_h_pt / page_h) if (page_h > 0 and svg_h_pt > 0) else 1.0
+                tp = page.get_textpage()
+                try:
+                    char_cache: list[tuple[str, float, float, float, float]] | None = None
+
+                    def _split_wide_obj(
+                        raw_txt: str,
+                        o_left: float,
+                        o_bottom: float,
+                        o_right: float,
+                        o_top: float,
+                        est_pt: float,
+                    ) -> list[tuple[str, float, float, float, float]]:
+                        nonlocal char_cache
+                        if " " not in raw_txt or (o_right - o_left) * sx <= max(36.0, 0.38 * len(raw_txt) * est_pt):
+                            return [(raw_txt, o_left, o_bottom, o_right, o_top)]
+                        if char_cache is None:
+                            char_cache = []
+                            n_ch = tp.count_chars()
+                            for ci in range(n_ch):
+                                ch_s = tp.get_text_range(ci, 1)
+                                cl, cb, cr, ct = tp.get_charbox(ci)
+                                char_cache.append((ch_s, cl, cb, cr, ct))
+                        sub_chars = [
+                            c for c in char_cache
+                            if c[0] and not c[0].isspace()
+                            and (0.5 * (c[1] + c[3]) >= o_left - 1.5)
+                            and (0.5 * (c[1] + c[3]) <= o_right + 1.5)
+                            and (0.5 * (c[2] + c[4]) >= o_bottom - 1.5)
+                            and (0.5 * (c[2] + c[4]) <= o_top + 1.5)
+                        ]
+                        sub_chars.sort(key=lambda c: c[1])
+                        if not sub_chars:
+                            return [(raw_txt, o_left, o_bottom, o_right, o_top)]
+                        groups: list[list[tuple[str, float, float, float, float]]] = [[sub_chars[0]]]
+                        gap_thresh = max(4.8, 0.68 * est_pt) / max(1e-6, sx)
+                        space_thresh = max(1.2, 0.18 * est_pt) / max(1e-6, sx)
+                        for ch_tup in sub_chars[1:]:
+                            if (ch_tup[1] - groups[-1][-1][3]) > gap_thresh:
+                                groups.append([ch_tup])
+                            else:
+                                groups[-1].append(ch_tup)
+                        out_parts: list[tuple[str, float, float, float, float]] = []
+                        for grp in groups:
+                            buf: list[str] = [grp[0][0]]
+                            for prev_c, cur_c in zip(grp, grp[1:]):
+                                if (cur_c[1] - prev_c[3]) > space_thresh:
+                                    buf.append(" ")
+                                buf.append(cur_c[0])
+                            gtxt = "".join(buf).strip()
+                            if not gtxt:
+                                continue
+                            out_parts.append((
+                                gtxt,
+                                min(g[1] for g in grp),
+                                min(g[2] for g in grp),
+                                max(g[3] for g in grp),
+                                max(g[4] for g in grp),
+                            ))
+                        return out_parts or [(raw_txt, o_left, o_bottom, o_right, o_top)]
+
+                    for obj in page.get_objects(filter=[1]):  # FPDF_PAGEOBJ_TEXT = 1
+                        left, bottom, right, top = obj.get_bounds()
+                        txt = re.sub(r"\s+", " ", tp.get_text_bounded(left, bottom, right, top) or "").strip()
+                        if not txt:
+                            continue
+                        try:
+                            mat = obj.get_matrix()
+                            mat_scale = math.hypot(float(mat.c), float(mat.d))
+                            raw_pt = round(float(obj.get_font_size()) * max(mat_scale, 0.1) * sy, 3)
+                        except Exception:
+                            bw = max(0.5, (max(left, right) - min(left, right)) * sx)
+                            bh = max(0.5, (max(top, bottom) - min(top, bottom)) * sy)
+                            is_vertical = (bh > 2.2 * bw) and (len(txt) >= 3)
+                            raw_pt = round((bw if is_vertical else bh) * 1.15, 3)
+                        if meta_base_pt and raw_pt < 2.0:
+                            raw_pt = float(meta_base_pt)
+                        eff_pt = round(raw_pt * scale_factor, 3)
+                        for p_txt, p_l, p_b, p_r, p_t in _split_wide_obj(txt, left, bottom, right, top, raw_pt):
+                            x0 = min(p_l, p_r) * sx
+                            x1 = max(p_l, p_r) * sx
+                            y0 = min(page_h - p_t, page_h - p_b) * sy
+                            y1 = max(page_h - p_t, page_h - p_b) * sy
+                            records.append({
+                                "text": p_txt,
+                                "raw_pt": raw_pt,
+                                "eff_pt": eff_pt,
+                                "bbox_pt": (x0, y0, x1, y1),
+                            })
+                finally:
+                    tp.close()
+            finally:
+                page.close()
+        finally:
+            doc.close()
+
+    # Merge horizontally adjacent words on the same baseline (sorted by vertical center yc)
+    # so punctuation like '=' and multi-word phrases stay intact for nomenclature checks.
+    records.sort(key=lambda r: (round(0.5 * (r["bbox_pt"][1] + r["bbox_pt"][3]) / 4.0), r["bbox_pt"][0]))
+    merged: list[dict[str, Any]] = []
+    for rec in records:
+        if not merged:
+            merged.append(rec)
+            continue
+        prev = merged[-1]
+        px0, py0, px1, py1 = prev["bbox_pt"]
+        rx0, ry0, rx1, ry1 = rec["bbox_pt"]
+        pyc = 0.5 * (py0 + py1)
+        ryc = 0.5 * (ry0 + ry1)
+        same_line = abs(ryc - pyc) <= max(3.0, 0.48 * prev["raw_pt"])
+        same_font = abs(rec["raw_pt"] - prev["raw_pt"]) <= 0.6
+        gap = rx0 - px1
+        is_horiz = (py1 - py0) <= 2.2 * max(1.0, px1 - px0)
+        word_gap_limit = max(3.2, 0.52 * prev["raw_pt"])
+        if is_horiz and same_line and same_font and (-1.5 <= gap <= word_gap_limit):
+            prev["text"] = f"{prev['text']} {rec['text']}".strip()
+            prev["bbox_pt"] = (min(px0, rx0), min(py0, ry0), max(px1, rx1), max(py1, ry1))
+        else:
+            merged.append(rec)
+    return merged
+
+
+def _strip_ns(tag: Any) -> str:
+    if not isinstance(tag, str):
+        return ""
+    return tag.split("}", 1)[-1] if "}" in tag else tag
+
+
+def _shape_local_bbox_u(elem: ET.Element, vw: float, vh: float, user_to_pt: float) -> tuple[float, float, float, float] | None:
+    tag = _strip_ns(elem.tag).lower()
+    mat = _parse_transform(elem.attrib.get("transform"))
+    if tag == "rect":
+        rx = _parse_user_dim(elem.attrib.get("x"), vw, user_to_pt)
+        ry = _parse_user_dim(elem.attrib.get("y"), vh, user_to_pt)
+        rw = _parse_user_dim(elem.attrib.get("width"), vw, user_to_pt)
+        rh = _parse_user_dim(elem.attrib.get("height"), vh, user_to_pt)
+        if rw > 0 and rh > 0:
+            return _transform_bbox(mat, rx, ry, rx + rw, ry + rh)
+        return None
+    if tag == "circle":
+        cx = _parse_user_dim(elem.attrib.get("cx"), vw, user_to_pt)
+        cy = _parse_user_dim(elem.attrib.get("cy"), vh, user_to_pt)
+        cr = _parse_user_dim(elem.attrib.get("r"), min(vw, vh), user_to_pt)
+        if cr > 0.2:
+            return _transform_bbox(mat, cx - cr, cy - cr, cx + cr, cy + cr)
+        return None
+    if tag == "line":
+        pts = [
+            (_parse_user_dim(elem.attrib.get("x1"), vw, user_to_pt), _parse_user_dim(elem.attrib.get("y1"), vh, user_to_pt)),
+            (_parse_user_dim(elem.attrib.get("x2"), vw, user_to_pt), _parse_user_dim(elem.attrib.get("y2"), vh, user_to_pt)),
+        ]
+    elif tag in ("polyline", "polygon"):
+        raw_n = [float(x) for x in _NUM_PAIR_RE.findall(elem.attrib.get("points", ""))]
+        pts = [(raw_n[i], raw_n[i + 1]) for i in range(0, len(raw_n) - 1, 2)]
+    elif tag == "path":
+        d_str = elem.attrib.get("d", "")
+        raw_n = [float(x) for x in _NUM_PAIR_RE.findall(d_str)] if len(d_str) < 2000 else []
+        pts = [(raw_n[i], raw_n[i + 1]) for i in range(0, min(len(raw_n) - 1, 80), 2)]
+    else:
+        return None
+    if len(pts) < 2:
+        return None
+    xs = [pt[0] for pt in pts]
+    ys = [pt[1] for pt in pts]
+    return _transform_bbox(mat, min(xs), min(ys), max(xs), max(ys))
+
+
+def inspect_svg_canvas(
+    svg_path: str | Path,
+    *,
+    target_width_in: float = 9.2,
+    min_eff_pt: float = 7.0,
+    min_pad_pt: float = 1.5,
+    border_pad_pt: float = 2.0,
+    nomenclature_profile: str = "P3_JOURNAL_PRINT_FIG",
+    glossary: dict[str, str] | str | Path | None = None,
+) -> dict[str, Any]:
+    """Audit any R or Python .svg DOM into `danqing.canvas_manifest.v1.0`."""
+    p = Path(svg_path).expanduser().resolve()
+    parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
+    root = ET.fromstring(p.read_text(encoding="utf-8", errors="replace"), parser=parser)
+
+    # Parse canvas dimensions & user-unit to pt factor
+    vb_raw = root.attrib.get("viewBox") or root.attrib.get("viewbox")
+    vb_nums = [float(x) for x in _NUM_PAIR_RE.findall(vb_raw)] if vb_raw else []
+    w_attr = root.attrib.get("width")
+    h_attr = root.attrib.get("height")
+    w_pt = _to_pt(w_attr, 0.0)
+    h_pt = _to_pt(h_attr, 0.0)
+    if len(vb_nums) >= 4:
+        vx0, vy0, vw, vh = vb_nums[:4]
+        if w_pt <= 0:
+            w_pt = vw * 0.75
+        if h_pt <= 0:
+            h_pt = vh * 0.75
+    else:
+        vx0, vy0 = 0.0, 0.0
+        vw = w_pt / 0.75 if w_pt > 0 else 600.0
+        vh = h_pt / 0.75 if h_pt > 0 else 400.0
+
+    user_to_pt = (w_pt / max(1e-6, vw)) if w_pt > 0 else 0.75
+    fig_w_in = w_pt / 72.0 if w_pt > 0 else (vw * user_to_pt / 72.0)
+    fig_h_in = h_pt / 72.0 if h_pt > 0 else (vh * user_to_pt / 72.0)
+    scale_factor = float(target_width_in) / max(0.25, fig_w_in)
+
+    # Extract default CSS text font-size (e.g. `.svglite text { font-size: 7.50pt; }`)
+    css_default_pt = 9.0
+    for elem in root.iter():
+        if _strip_ns(elem.tag) == "style" and elem.text:
+            for sel, body in _CSS_RULE_RE.findall(elem.text):
+                if "text" in sel.lower():
+                    m_fs = re.search(r"font-size\s*:\s*([^;]+)", body, re.I)
+                    if m_fs:
+                        css_default_pt = _to_pt(m_fs.group(1), css_default_pt)
+                        break
+
+    text_records: list[dict[str, Any]] = []
+    outlined_text_records: list[dict[str, Any]] = []
+    geom_obstacles: list[tuple[str, tuple[float, float, float, float]]] = []
+    axis_spines: list[tuple[float, float, float, float]] = []
+    canvas_area = max(1.0, vw * vh)
+
+    # Index <defs> geometry by id so Matplotlib scatter/line markers (<use xlink:href="#...">)
+    # are resolved into real obstacles (ignoring <clipPath>/<mask> and font glyphs).
+    defs_shapes: dict[str, tuple[float, float, float, float]] = {}
+    for elem in root.iter():
+        if _strip_ns(elem.tag).lower() == "defs":
+            for dch in elem:
+                did = dch.attrib.get("id")
+                if not did or did.startswith(("DejaVu", "Arial", "Helvetica", "CM", "STIX", "glyph")):
+                    continue
+                bb_u = _shape_local_bbox_u(dch, vw, vh, user_to_pt)
+                if bb_u is not None:
+                    defs_shapes[did] = bb_u
+
+    def _walk(node: ET.Element, cur_mat: tuple[float, ...], inh_fs_pt: float, context_id: str = "") -> None:
+        if not isinstance(node.tag, str):
+            return
+        tag = _strip_ns(node.tag).lower()
+        if tag in ("defs", "clippath", "mask", "symbol", "metadata", "title", "desc"):
+            return
+        nid = node.attrib.get("id") or context_id
+        mat = _mat_mul(cur_mat, _parse_transform(node.attrib.get("transform")))
+        st = _parse_style_dict(node.attrib.get("style"))
+        if st.get("display") == "none" or st.get("visibility") == "hidden":
+            return
+
+        node_fs = _extract_font_size_pt(node, inh_fs_pt, css_default_pt, user_to_pt)
+
+        # Matplotlib svg.fonttype='path' outlined text group (<g id="text_N"><!-- Label --><g transform="translate(tx,ty) ... scale(sx, -sy)">...)
+        if tag == "g" and re.match(r"^text_\d+$", node.attrib.get("id", "")):
+            has_text_child = any(_strip_ns(ch.tag).lower() == "text" for ch in node.iter())
+            if not has_text_child:
+                comment_txt = ""
+                g_child_mat: tuple[float, ...] | None = None
+                for ch in node:
+                    if not isinstance(ch.tag, str):
+                        c_s = re.sub(r"\s+", " ", (ch.text or "")).strip()
+                        if c_s:
+                            comment_txt = c_s
+                    elif _strip_ns(ch.tag).lower() == "g" and g_child_mat is None:
+                        g_child_mat = _parse_transform(ch.attrib.get("transform"))
+                if comment_txt and g_child_mat is not None:
+                    raw_pt = round(math.hypot(g_child_mat[2], g_child_mat[3]) * 100.0 * user_to_pt, 3)
+                    if raw_pt > 0.5:
+                        # Local unscaled box starts at x=0, rises above baseline up to 85 units (scale(0.01*raw_pt, -0.01*raw_pt))
+                        full_mat = _mat_mul(mat, g_child_mat)
+                        # In pre-transform coords of g_child (where scale is raw_pt/100): baseline is y=0, ascender~78, width~56*len
+                        w_loc = len(comment_txt) * 56.0
+                        bx0, by0, bx1, by1 = _transform_bbox(full_mat, 0.0, -18.0, w_loc, 82.0)
+                        bbox_pt = (
+                            (bx0 - vx0) * user_to_pt,
+                            (by0 - vy0) * user_to_pt,
+                            (bx1 - vx0) * user_to_pt,
+                            (by1 - vy0) * user_to_pt,
+                        )
+                        outlined_text_records.append({
+                            "text": comment_txt,
+                            "raw_pt": raw_pt,
+                            "eff_pt": round(raw_pt * scale_factor, 3),
+                            "bbox_pt": bbox_pt,
+                        })
+                        return
+
+        if tag == "use":
+            if nid.startswith(("text_", "xtick_", "ytick_")):
+                return
+            href = (
+                node.attrib.get("{http://www.w3.org/1999/xlink}href")
+                or node.attrib.get("href")
+                or ""
+            ).lstrip("#")
+            if href and href in defs_shapes:
+                ux = _parse_user_dim(node.attrib.get("x"), vw, user_to_pt)
+                uy = _parse_user_dim(node.attrib.get("y"), vh, user_to_pt)
+                lx0, ly0, lx1, ly1 = defs_shapes[href]
+                bx0, by0, bx1, by1 = _transform_bbox(mat, lx0 + ux, ly0 + uy, lx1 + ux, ly1 + uy)
+                bw, bh = bx1 - bx0, by1 - by0
+                is_1d_tick = (bw < 0.8 and bh <= 6.0) or (bh < 0.8 and bw <= 6.0)
+                if not is_1d_tick and (bw > 0.8 or bh > 0.8):
+                    geom_obstacles.append((
+                        "use",
+                        ((bx0 - vx0) * user_to_pt, (by0 - vy0) * user_to_pt, (bx1 - vx0) * user_to_pt, (by1 - vy0) * user_to_pt),
+                    ))
+            return
+
+        if tag == "text":
+            base_x = float(_NUM_PAIR_RE.findall(node.attrib.get("x", "0"))[0]) if _NUM_PAIR_RE.findall(node.attrib.get("x", "")) else 0.0
+            base_y = float(_NUM_PAIR_RE.findall(node.attrib.get("y", "0"))[0]) if _NUM_PAIR_RE.findall(node.attrib.get("y", "")) else 0.0
+            base_anchor = (node.attrib.get("text-anchor") or st.get("text-anchor") or "start").lower()
+
+            def _emit_text_span(
+                span_txt: str,
+                sx: float,
+                sy: float,
+                fs_pt: float,
+                anchor_mode: str,
+                tl_val: str | None,
+            ) -> None:
+                clean_txt = re.sub(r"\s+", " ", span_txt).strip()
+                if not clean_txt:
+                    return
+                w_u = float(tl_val) if tl_val and _NUM_PAIR_RE.match(tl_val) else (len(clean_txt) * 0.56 * (fs_pt / max(1e-6, user_to_pt)))
+                h_u = 1.05 * (fs_pt / max(1e-6, user_to_pt))
+                if anchor_mode == "middle":
+                    x0_u, x1_u = sx - 0.5 * w_u, sx + 0.5 * w_u
+                elif anchor_mode == "end":
+                    x0_u, x1_u = sx - w_u, sx
+                else:
+                    x0_u, x1_u = sx, sx + w_u
+                y0_u, y1_u = sy - 0.82 * h_u, sy + 0.18 * h_u
+                bx0, by0, bx1, by1 = _transform_bbox(mat, x0_u, y0_u, x1_u, y1_u)
+                bbox_pt = (
+                    (bx0 - vx0) * user_to_pt,
+                    (by0 - vy0) * user_to_pt,
+                    (bx1 - vx0) * user_to_pt,
+                    (by1 - vy0) * user_to_pt,
+                )
+                eff_pt = round(fs_pt * scale_factor, 3)
+                text_records.append({
+                    "text": clean_txt,
+                    "raw_pt": round(fs_pt, 3),
+                    "eff_pt": eff_pt,
+                    "bbox_pt": bbox_pt,
+                })
+
+            tspans = [ch for ch in node if _strip_ns(ch.tag).lower() == "tspan"]
+            emitted_any_tspan = False
+            if tspans:
+                if (node.text or "").strip():
+                    _emit_text_span(node.text or "", base_x, base_y, node_fs, base_anchor, node.attrib.get("textLength"))
+                    emitted_any_tspan = True
+                cur_x, cur_y = base_x, base_y
+                for ts in tspans:
+                    ts_st = _parse_style_dict(ts.attrib.get("style"))
+                    ts_fs = _extract_font_size_pt(ts, node_fs, css_default_pt, user_to_pt)
+                    ts_anchor = (ts.attrib.get("text-anchor") or ts_st.get("text-anchor") or base_anchor).lower()
+                    x_nums = _NUM_PAIR_RE.findall(ts.attrib.get("x", ""))
+                    y_nums = _NUM_PAIR_RE.findall(ts.attrib.get("y", ""))
+                    dx_nums = _NUM_PAIR_RE.findall(ts.attrib.get("dx", ""))
+                    dy_nums = _NUM_PAIR_RE.findall(ts.attrib.get("dy", ""))
+                    if x_nums:
+                        cur_x = float(x_nums[0])
+                    elif dx_nums:
+                        cur_x += float(dx_nums[0])
+                    if y_nums:
+                        cur_y = float(y_nums[0])
+                    elif dy_nums:
+                        cur_y += float(dy_nums[0])
+                    ts_txt = "".join(ts.itertext()).strip()
+                    if ts_txt:
+                        _emit_text_span(ts_txt, cur_x, cur_y, ts_fs, ts_anchor, ts.attrib.get("textLength"))
+                        emitted_any_tspan = True
+            if not emitted_any_tspan:
+                txt = "".join(node.itertext()).strip()
+                _emit_text_span(txt, base_x, base_y, node_fs, base_anchor, node.attrib.get("textLength"))
+            return
+
+        if tag == "rect":
+            rx = _parse_user_dim(node.attrib.get("x"), vw, user_to_pt)
+            ry = _parse_user_dim(node.attrib.get("y"), vh, user_to_pt)
+            rw = _parse_user_dim(node.attrib.get("width"), vw, user_to_pt)
+            rh = _parse_user_dim(node.attrib.get("height"), vh, user_to_pt)
+            if rw > 0 and rh > 0:
+                bx0, by0, bx1, by1 = _transform_bbox(mat, rx, ry, rx + rw, ry + rh)
+                area = abs((bx1 - bx0) * (by1 - by0))
+                fill = (node.attrib.get("fill") or st.get("fill") or "").lower()
+                is_bg = (area > 0.35 * canvas_area) or fill == "none" or _is_light_neutral_stroke_or_fill(fill)
+                if not is_bg and area > 2.0:
+                    geom_obstacles.append((
+                        "rect",
+                        ((bx0 - vx0) * user_to_pt, (by0 - vy0) * user_to_pt, (bx1 - vx0) * user_to_pt, (by1 - vy0) * user_to_pt),
+                    ))
+        elif tag == "circle":
+            cx = _parse_user_dim(node.attrib.get("cx"), vw, user_to_pt)
+            cy = _parse_user_dim(node.attrib.get("cy"), vh, user_to_pt)
+            cr = _parse_user_dim(node.attrib.get("r"), min(vw, vh), user_to_pt)
+            if cr > 0.4:
+                bx0, by0, bx1, by1 = _transform_bbox(mat, cx - cr, cy - cr, cx + cr, cy + cr)
+                geom_obstacles.append((
+                    "circle",
+                    ((bx0 - vx0) * user_to_pt, (by0 - vy0) * user_to_pt, (bx1 - vx0) * user_to_pt, (by1 - vy0) * user_to_pt),
+                ))
+        elif tag in ("line", "polyline", "polygon", "path"):
+            stroke = (node.attrib.get("stroke") or st.get("stroke") or "").lower()
+            fill = (node.attrib.get("fill") or st.get("fill") or "").lower()
+            if (not fill or fill == "none") and _is_light_neutral_stroke_or_fill(stroke):
+                return
+            if tag == "line":
+                pts = [
+                    (_parse_user_dim(node.attrib.get("x1"), vw, user_to_pt), _parse_user_dim(node.attrib.get("y1"), vh, user_to_pt)),
+                    (_parse_user_dim(node.attrib.get("x2"), vw, user_to_pt), _parse_user_dim(node.attrib.get("y2"), vh, user_to_pt)),
+                ]
+            elif tag in ("polyline", "polygon"):
+                raw_n = [float(x) for x in _NUM_PAIR_RE.findall(node.attrib.get("points", ""))]
+                pts = [(raw_n[i], raw_n[i + 1]) for i in range(0, len(raw_n) - 1, 2)]
+            else:
+                d_str = node.attrib.get("d", "")
+                raw_n = [float(x) for x in _NUM_PAIR_RE.findall(d_str)] if len(d_str) < 2000 else []
+                pts = [(raw_n[i], raw_n[i + 1]) for i in range(0, min(len(raw_n) - 1, 60), 2)]
+            if len(pts) >= 2:
+                xs = [pt[0] for pt in pts]
+                ys = [pt[1] for pt in pts]
+                bx0, by0, bx1, by1 = _transform_bbox(mat, min(xs), min(ys), max(xs), max(ys))
+                bw, bh = bx1 - bx0, by1 - by0
+                is_tiny_tick = (bw <= 6.0 and bh <= 6.0)
+                is_axis_spine = (bw > 0.45 * vw and bh < 2.5) or (bh > 0.45 * vh and bw < 2.5)
+                is_panel_frame_or_bg = (
+                    (bw * bh > 0.35 * canvas_area)
+                    or (
+                        _is_light_neutral_stroke_or_fill(fill)
+                        and (not stroke or stroke == "none" or _is_light_neutral_stroke_or_fill(stroke))
+                    )
+                )
+                sp_bbox = ((bx0 - vx0) * user_to_pt, (by0 - vy0) * user_to_pt, (bx1 - vx0) * user_to_pt, (by1 - vy0) * user_to_pt)
+                if is_axis_spine and not is_panel_frame_or_bg:
+                    axis_spines.append(sp_bbox)
+                elif not is_tiny_tick and not is_axis_spine and not is_panel_frame_or_bg and (bw > 1.0 or bh > 1.0):
+                    geom_obstacles.append((tag, sp_bbox))
+
+        for child in node:
+            _walk(child, mat, node_fs, nid)
+
+    _walk(root, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0), css_default_pt)
+
+    max_w_pt = vw * user_to_pt
+    max_h_pt = vh * user_to_pt
+    glyph_source = "svg_text_dom"
+    meta_path = p.with_suffix(".meta.json")
+    meta_base_pt: float | None = None
+    if meta_path.is_file():
+        try:
+            _meta_tmp = json.loads(meta_path.read_text(encoding="utf-8"))
+            if _meta_tmp.get("base_pt") is not None:
+                meta_base_pt = float(_meta_tmp["base_pt"])
+        except Exception:
+            meta_base_pt = None
+
+    # Fallback BEFORE collision checks when fonts were outlined (Matplotlib path or Cairo grDevices::svg)
+    if not text_records and outlined_text_records:
+        text_records = outlined_text_records
+        glyph_source = "svg_outlined_comment_bbox"
+
+    if not text_records:
+        pdf_path = p.with_suffix(".pdf")
+        if pdf_path.is_file():
+            pdf_records = _extract_companion_pdf_text_records(
+                pdf_path,
+                svg_w_pt=max_w_pt,
+                svg_h_pt=max_h_pt,
+                scale_factor=scale_factor,
+                meta_base_pt=meta_base_pt,
+            )
+            if pdf_records:
+                text_records = pdf_records
+                glyph_source = "companion_pdf_text_bbox"
+
+    if not text_records and meta_path.is_file():
+        try:
+            meta = json.loads(meta_path.read_text(encoding="utf-8"))
+            m_strings = [str(s) for s in (meta.get("canvas_strings") or []) if str(s).strip()]
+            m_base_pt = float(meta.get("base_pt") or 7.5)
+            if m_strings:
+                text_records = [
+                    {"text": s, "raw_pt": m_base_pt, "eff_pt": round(m_base_pt * scale_factor, 3), "bbox_pt": (0.0, 0.0, 0.0, 0.0)}
+                    for s in m_strings
+                ]
+                glyph_source = "r_meta_json_fallback"
+        except Exception:
+            pass
+
+    collisions: list[dict[str, Any]] = []
+    # Skip bbox geometric checks only when falling back to boxless .meta.json
+    has_real_boxes = glyph_source != "r_meta_json_fallback"
+    if has_real_boxes:
+        tt_pad = min(min_pad_pt, 0.1) if glyph_source == "companion_pdf_text_bbox" else min_pad_pt
+        # 1. Text vs Text overlaps
+        for i in range(len(text_records)):
+            for j in range(i + 1, len(text_records)):
+                if _overlap_boxes(text_records[i]["bbox_pt"], text_records[j]["bbox_pt"], pad=tt_pad):
+                    collisions.append({
+                        "rule": "SVG_TEXT_TEXT_COLLISION",
+                        "severity": "HIGH",
+                        "detail": f"SVG texts overlap: {text_records[i]['text']!r} vs {text_records[j]['text']!r}",
+                    })
+
+        # 2. Text vs foreground data mark overlaps + border clipping
+        for tr in text_records:
+            bb = tr["bbox_pt"]
+            if (
+                bb[0] < -border_pad_pt
+                or bb[1] < -border_pad_pt
+                or bb[2] > max_w_pt + border_pad_pt
+                or bb[3] > max_h_pt + border_pad_pt
+            ):
+                collisions.append({
+                    "rule": "SVG_BORDER_CLIPPING",
+                    "severity": "HIGH",
+                    "detail": f"SVG text {tr['text']!r} clips outside canvas bounds ({max_w_pt:.1f}x{max_h_pt:.1f} pt)",
+                })
+            for kind, ob in geom_obstacles:
+                enclosing = (ob[0] <= bb[0] and bb[2] <= ob[2] and ob[1] <= bb[1] and bb[3] <= ob[3])
+                if not enclosing and _overlap_boxes(bb, ob, pad=min_pad_pt):
+                    collisions.append({
+                        "rule": "SVG_TEXT_GEOMETRY_COLLISION",
+                        "severity": "HIGH",
+                        "detail": f"SVG text {tr['text']!r} collides with {kind} mark.",
+                    })
+                    break
+            else:
+                # Flag text straddling cleanly across an axis spine (crosses plot border/spine)
+                for sp in axis_spines:
+                    sw, sh = sp[2] - sp[0], sp[3] - sp[1]
+                    is_vert = (sw < 2.5 and sh > 20.0)
+                    is_horiz = (sh < 2.5 and sw > 20.0)
+                    if is_vert:
+                        straddles_x = (bb[0] < sp[0] - 0.8) and (bb[2] > sp[2] + 0.8)
+                        overlaps_y = min(bb[3], sp[3]) > max(bb[1], sp[1])
+                        if straddles_x and overlaps_y:
+                            collisions.append({
+                                "rule": "SVG_TEXT_GEOMETRY_COLLISION",
+                                "severity": "HIGH",
+                                "detail": f"SVG text {tr['text']!r} crosses vertical axis spine.",
+                            })
+                            break
+                    elif is_horiz:
+                        straddles_y = (bb[1] < sp[1] - 0.8) and (bb[3] > sp[3] + 0.8)
+                        overlaps_x = min(bb[2], sp[2]) > max(bb[0], sp[0])
+                        if straddles_y and overlaps_x:
+                            collisions.append({
+                                "rule": "SVG_TEXT_GEOMETRY_COLLISION",
+                                "severity": "HIGH",
+                                "detail": f"SVG text {tr['text']!r} crosses horizontal axis spine.",
+                            })
+                            break
+
+    eff_pts = [tr["eff_pt"] for tr in text_records if tr["eff_pt"] > 0]
+    strings = [tr["text"] for tr in text_records]
+
+    min_obs = round(min(eff_pts), 3) if eff_pts else None
+    med_obs = round(statistics.median(eff_pts), 3) if eff_pts else None
+    cjk_leaks = [
+        {"role": "svg_text", "text": s, "char": m.group(0)}
+        for s in strings
+        for m in [_CJK_RE.search(s)]
+        if m
+    ]
+    internal_jargon_hits = find_internal_jargon_hits(strings)
+    nomenclature_report = check_publication_nomenclature(
+        strings,
+        glossary=glossary,
+        profile=nomenclature_profile,
+        file_name=p.name,
+    )
+
+    blocking: list[str] = []
+    if cjk_leaks:
+        blocking.append(f"CJK characters on SVG canvas: {cjk_leaks[0]['char']!r}")
+    if internal_jargon_hits:
+        blocking.append(f"Internal audit token leaked: {internal_jargon_hits[0]['token']!r}")
+    if collisions:
+        blocking.append(f"SVG collision ({collisions[0]['rule']}): {collisions[0]['detail']}")
+    if min_obs is not None and min_obs < float(min_eff_pt) - 1e-6:
+        blocking.append(f"SVG projected font below floor: min_eff_pt={min_obs:.2f} < {float(min_eff_pt):.2f} pt")
+    if nomenclature_report.get("enforced") and any(f.get("severity") in ("CRITICAL", "HIGH") for f in nomenclature_report.get("findings", [])):
+        first_n = nomenclature_report["findings"][0]
+        blocking.append(f"Nomenclature defect ({first_n['rule_code']}): {first_n['detail']}")
+
+    manifest: dict[str, Any] = {
+        "schema_version": "danqing.canvas_manifest.v1.0",
+        "source_backend": "svg_dom",
+        "glyph_extraction_source": glyph_source,
+        "svg_file": p.name,
+        "fig_width_in": round(fig_w_in, 4),
+        "fig_height_in": round(fig_h_in, 4),
+        "target_width_in": round(float(target_width_in), 4),
+        "scale_factor": round(scale_factor, 4),
+        "min_eff_pt_observed": min_obs,
+        "median_eff_pt_observed": med_obs,
+        "text_artist_count": len(text_records),
+        "canvas_strings": strings,
+        "text_entries": [{"text": r["text"], "raw_pt": r["raw_pt"], "eff_pt": r["eff_pt"]} for r in text_records],
+        "cjk_leaks": cjk_leaks,
+        "internal_jargon_hits": internal_jargon_hits,
+        "collision_report": {
+            "collision_count": len(collisions),
+            "collisions": collisions,
+        },
+        "nomenclature_report": nomenclature_report,
+        "strict_passed": len(blocking) == 0,
+        "blocking_errors": blocking,
+    }
+    encoded = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    manifest["manifest_sha256"] = hashlib.sha256(encoded).hexdigest()
+    return manifest

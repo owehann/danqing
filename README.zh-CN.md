@@ -37,7 +37,7 @@
   <tr>
     <td width="50%" valign="top">
       <h3>📖 1.「论文配色定调」一键匹配</h3>
-      <p>内置<strong>顶刊清朗、临床医学、高维组学、温润博物</strong>四大刊风预设及期刊/课题自由匹配（支持接入免费 Gemini 2.5 Flash 推理与内置视觉舒适度排序引擎），无需在数百套色板里盲目试错，整篇论文多图瞬间统一格调。</p>
+      <p>内置<strong>顶刊清朗、临床医学、高维组学、温润博物</strong>四大刊风预设及期刊/课题自由匹配（支持接入 <strong>Google Gemini 4（<code>Carbon / Neon / Hydrogen</code>）</strong>推理与内置视觉舒适度排序引擎），无需在数百套色板里盲目试错，整篇论文多图瞬间统一格调。</p>
     </td>
     <td width="50%" valign="top">
       <h3>🎯 2. 无损矢量引擎与原始证据护盾</h3>
@@ -50,8 +50,8 @@
       <p>囊括<strong>色盲无障碍标准</strong>（Okabe–Ito、Petroff、Paul Tol）、<strong>期刊与科研可视化</strong>（NPG/NEJM/Lancet、CNS 等彩度十二色、<code>pypalettes</code>）、<strong>世界艺术馆藏</strong>（大都会 <code>MetBrewer</code>、MoMA、精选设计色卡）、<strong>CC0 东方器物与和田三造《配色总鉴》</strong>及 <strong>Crameri v8.0 / cmocean</strong> 连续色阶，每套离散色卡均自带 7 阶同源连续与发散渐变。</p>
     </td>
     <td width="50%" valign="top">
-      <h3>🤖 4. 八命令 CLI、16 工具 MCP、原生绘图钩子与全稿件门控</h3>
-      <p>内置 <strong>8 个子命令 CLI</strong>、<strong>16 工具 MCP 服务（<code>danqing_mcp</code>）</strong>、<strong><code>danqing.mpl</code></strong>（Matplotlib / R <code>ggplot2</code> 导出钩子）、<strong>GitHub CI Action（<code>action.yml</code>）</strong>与 <strong>M1–M5 全稿件质控器</strong>；Web 工作台 v4.0 新增「稿件质控台」与双盲「O6 心理物理实验台」（100% 纯内存密码学隔离）。</p>
+      <h3>🤖 4. 十命令 CLI、16 工具 MCP、原生绘图钩子与全稿件门控</h3>
+      <p>内置 <strong>10 个子命令 CLI</strong>、<strong>16 工具 MCP 服务（<code>danqing_mcp</code>）</strong>、<strong><code>danqing.mpl</code></strong>（Matplotlib / R <code>ggplot2</code> 导出钩子）、<strong>GitHub CI Action（<code>action.yml</code>）</strong>与 <strong>M1–M5 全稿件质控器</strong>；Web 工作台 v4.0 新增「稿件质控台」与双盲「O6 心理物理实验台」（100% 纯内存密码学隔离）。</p>
     </td>
   </tr>
 </table>
@@ -63,6 +63,22 @@
 </div>
 
 <br/>
+
+---
+
+## v1.3.0 新特性 — R + Python 闭环脚本自愈、混合机制示意图、微图表与 SciTruth-Visual-Bench v2.0
+
+<div align="center">
+  <img src="./assets/scitruth_visual_bench_v2_showcase.png" alt="SciTruth-Visual-Bench v2.0 自动化视觉审计对照展示 — Danqing v1.3.0" width="880" />
+</div>
+
+<br/>
+
+- **R (`ggplot2`) + Python (`matplotlib`) 闭环代码自愈（`script_repair.py` + `svg_canvas_forensics.py`）**：基于矢量 SVG/PDF 画布法医检测（投影字号下限 `< 7.0 pt`、多 `<tspan>` 与轮廓化字形重叠、原始蛇形变量名 `decodeification`、统计诚实门控、实体 `APCA < 45` 对比度），定位根因并回写源绘图脚本。
+- **混合矢量机制示意图引擎（`schematic_engine.py`）**：校验证明图谱 JSON、按实体词典绑定低疲劳色板（`APCA >= 45`），可选调用 **Nano Banana 3** 生成纯净图标贴片（默认附带确定性矢量回退），渲染零遮挡分层矢量电路图。
+- **三线微图表编译器（`table_micrographics.py`）**：同步输出内嵌 `ci_forest` 置信区间、`progress_bar` 评分条与 `quantile_heatcell` 热色块的 SVG、LaTeX（`booktabs` + `tikz`）与 `.docx` 三线表。
+- **交付档案路由与 3 页原型门禁（`deliverable_router.py`）**：覆盖 `P1–P5` 交付场景（`P1_REPRO_AUDIT` 至 `P5_FAST_EXPLORATION`），并在扩写整套幻灯片前执行 3 页原型质量闸门（`enforce_prototype_3slide_gate`）。
+- **20-Case `SciTruth-Visual-Bench v2.0`（`benchmarks/scitruth_visual_bench_20.py`）**：在 20 个公开测试集（`8` 项 R `ggplot2`、`8` 项 Python `matplotlib`、`2` 项混合机制图、`2` 项微图表）上，确定性门禁通过率从 **`0.25 -> 1.00`**（零碰撞）与 **`0.00 -> 1.00`**（统计诚实、变量去代码化、实体色一致性 `APCA >= 45`、投影字号下限 `>= 7.0 pt`）。接入 **Google Gemini 4（`Carbon / Neon / Hydrogen`）+ Nano Banana 3** 实测跨模态评审（`gemini-4-neon`，`4/4` 全胜），均分从 **`2.875 -> 7.575 / 10`**（R 配对斜率图 `3.5 -> 7.0`、Python 空间图 `2.0 -> 9.3`、混合示意图 `3.0 -> 7.0`、微图表 `3.0 -> 7.0`），单篇实测成本仅 **`$0.014261`（约 `~$0.015/paper`）**。
 
 ---
 
@@ -110,7 +126,7 @@ pip install -e ".[dev]"
 
 ## 🤖 Agent 插件、16 工具 MCP、原生钩子与 CI Action
 
-本仓库（`v1.0.0`）内置标准 **Google Antigravity 插件清单**（[`plugin.json`](./plugin.json) + [`mcp_config.json`](./mcp_config.json) + [`skills/danqing/SKILL.md`](./skills/danqing/SKILL.md)）、**16 工具 MCP 标准服务端**（`danqing-mcp` / `python -m danqing.mcp_server`）、**8 子命令 CLI**（`danqing inspect`、`recolor`、`compile-layout`、`audit-table`、`audit-cross-modal`、`audit-manuscript`、`compile-manuscript`、`verify-cert`）与根目录 **GitHub CI Action**（[`action.yml`](./action.yml)）：
+本仓库（`v1.3.0`）内置标准 **Google Antigravity 插件清单**（[`plugin.json`](./plugin.json) + [`mcp_config.json`](./mcp_config.json) + [`skills/danqing/SKILL.md`](./skills/danqing/SKILL.md)）、**16 工具 MCP 标准服务端**（`danqing-mcp` / `python -m danqing.mcp_server`）、**10 子命令 CLI**（`danqing inspect`、`recolor`、`compile-layout`、`audit-table`、`audit-cross-modal`、`audit-manuscript`、`compile-manuscript`、`verify-cert`、`audit-visual`、`audit-vlm`）与根目录 **GitHub CI Action**（[`action.yml`](./action.yml)）：
 
 - **图表与纤维束渲染**：`danqing_open_studio`、`danqing_inspect_figure`、`danqing_match_manuscript_palettes`、`danqing_recolor_figure`（严格 `APCA >= 45`、`4 × 4 pt` 微孔径散点纤维、`/DqPT*`/`/DqDS*`、受门控 Rank-2 `O7` 荧光 LUT）、`danqing_list_styles`、`danqing_list_palettes`、`danqing_app_preview`、`danqing_app_export`
 - **多栏重排与表格法医核算**：`danqing_compile_layout`、`danqing_audit_layout`、`danqing_compile_table`、`danqing_audit_table`（`GRIM`、Theorem 4b $k$ 项子量表 `Analytic-GRIMMER`、`Bhatia–Davis`、`statcheck`）
@@ -141,7 +157,7 @@ danqing.mpl.export_r_ggplot_hook("danqing_theme_hook.R")
   author       = {Han, Xinyin},
   title        = {{Danqing: Lossless Scientific Figure, Table \& Manuscript Gatekeeper Studio}},
   year         = {2026},
-  version      = {1.0.0},
+  version      = {1.3.0},
   url          = {https://github.com/owehann/danqing},
   license      = {Apache-2.0}
 }
