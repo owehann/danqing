@@ -26,7 +26,7 @@ import numpy as np
 from PIL import Image
 
 _GCLOUD_CANDIDATES = (
-    "/Users/hanxinyin/google-cloud-sdk/bin/gcloud",
+    str(Path.home() / "google-cloud-sdk" / "bin" / "gcloud"),
     "/opt/homebrew/share/google-cloud-sdk/bin/gcloud",
     "/opt/homebrew/bin/gcloud",
     "/usr/local/bin/gcloud",

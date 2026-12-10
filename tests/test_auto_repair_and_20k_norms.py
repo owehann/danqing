@@ -123,7 +123,7 @@ def test_04_auto_repair_fixes_multipanel_bar_labels_and_legend_collision(tmp_pat
     for b, lbl in zip(bars, ["20.4%", "22.1%", "21.0%"]):
         ax1.text(b.get_x() + b.get_width() / 2.0, b.get_height() - 1.5, lbl, ha="center", fontsize=4.5)
     ax1.set_xticks([0, 1, 2])
-    ax1.set_xticklabels(["IgG", "aTIM3", "Combo"], fontsize=4.5)
+    ax1.set_xticklabels(["Control", "DrugA", "Combo"], fontsize=4.5)
     ax1.set_title("Panel A: Bar Labels", fontsize=6.0)
 
     # Panel B: legend placed directly over high plotted curve
@@ -176,7 +176,7 @@ def test_05_auto_repair_dense_umap_scatter_and_forest_errorbar(tmp_path: Path) -
     for hr_val, yp in zip(hrs, y_pos):
         ax_f.text(hr_val, yp, f"HR={hr_val:.2f}", fontsize=8.0)
     ax_f.set_yticks(y_pos)
-    ax_f.set_yticklabels(["Combo", "aCTLA4", "aTIM3"], fontsize=8.0)
+    ax_f.set_yticklabels(["Combo", "DrugB", "DrugA"], fontsize=8.0)
     ax_f.set_ylim(-0.7, 2.7)
     ax_f.set_xlim(0.2, 1.9)
     ax_f.set_title("Cohort Forest Plot", fontsize=9.0)
