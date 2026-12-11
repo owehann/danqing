@@ -367,6 +367,61 @@ def _dict_pairs(node: ast.Dict) -> list[tuple[str, ast.AST]]:
     return pairs
 
 
+def _inspect_referenced_csv_stats(src: str, base_dir: Path) -> dict[str, Any]:
+    """Read row count and positive numeric values from CSV/TSV files referenced in a plotting script."""
+    import csv
+
+    paths_seen: list[str] = []
+    max_rows = 0
+    min_rows: int | None = None
+    pos_vals: list[float] = []
+    headers: list[str] = []
+
+    for m in re.finditer(r"""["']([^"'\n]+\.(?:csv|tsv))["']""", src):
+        rel = m.group(1)
+        if rel in paths_seen:
+            continue
+        cand = Path(rel)
+        if not cand.is_absolute():
+            cand = (base_dir / rel).resolve()
+        if not cand.is_file():
+            continue
+        paths_seen.append(rel)
+        delim = "\t" if cand.suffix.lower() == ".tsv" else ","
+        try:
+            with cand.open("r", encoding="utf-8", errors="replace") as f:
+                reader = csv.DictReader(f, delimiter=delim)
+                rows = list(reader)
+                if reader.fieldnames:
+                    headers.extend([str(h) for h in reader.fieldnames if h])
+                n_r = len(rows)
+                if n_r > max_rows:
+                    max_rows = n_r
+                if n_r > 0 and (min_rows is None or n_r < min_rows):
+                    min_rows = n_r
+                for row in rows[:2000]:
+                    for col_k, raw_v in row.items():
+                        k_low = str(col_k or "").lower()
+                        if any(skip in k_low for skip in ("id", "year", "time", "day", "hour", "idx", "p_val", "pval", "padj", "fdr", "ci_")):
+                            continue
+                        try:
+                            fv = float(str(raw_v or "").strip())
+                        except ValueError:
+                            continue
+                        if fv > 0:
+                            pos_vals.append(fv)
+        except Exception:
+            continue
+
+    return {
+        "files": paths_seen,
+        "max_rows": max_rows,
+        "min_rows": min_rows,
+        "pos_vals": pos_vals,
+        "headers": headers,
+    }
+
+
 def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dict[str, Any]:
     """Static AST + source inspection for publication visual & projected typography hygiene.
 
@@ -452,6 +507,10 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
             {
                 "bar_line": None,
                 "barh_line": None,
+                "bar_vals": None,
+                "bar_has_err": False,
+                "has_points_or_lines": False,
+                "twinx_line": None,
                 "y_log": False,
                 "x_log": False,
                 "ylim": None,
@@ -500,6 +559,11 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
     explicit_weight_dicts: list[tuple[int, bool]] = []
     plot_strings: list[tuple[int, str]] = []
     all_math_glyphs: list[tuple[int, str]] = []
+
+    has_split_or_inset = False
+    has_ci_geom = False
+    forest_evidence_line: int | None = None
+    csv_stats = _inspect_referenced_csv_stats(src, p.parent)
 
     for node, scope in _iter_nodes_with_scope(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -664,14 +728,50 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
 
         # Statistical graphics state per (scope, axis)
         st = _get_ax(scope, recv)
+        if fn in ("inset_axes", "subplot_mosaic"):
+            has_split_or_inset = True
+        if fn == "subplots":
+            # Detect multi-axis grid (nrows > 1 or ncols > 1)
+            n_r_arg = _eval_num(node.args[0]) if len(node.args) >= 1 else _eval_num(kw.get("nrows"))
+            n_c_arg = _eval_num(node.args[1]) if len(node.args) >= 2 else _eval_num(kw.get("ncols"))
+            if (n_r_arg is not None and n_r_arg > 1) or (n_c_arg is not None and n_c_arg > 1):
+                has_split_or_inset = True
         if fn == "bar":
             st["bar_line"] = ln
+            if ("yerr" in kw) or ("xerr" in kw):
+                st["bar_has_err"] = True
+            h_node = kw.get("height") or (node.args[1] if len(node.args) >= 2 else None)
+            if h_node is not None:
+                seq = _eval_num_seq(h_node)
+                if seq is not None:
+                    st["bar_vals"] = seq
             if isinstance(kw.get("log"), ast.Constant) and kw["log"].value is True:
                 st["y_log"] = True
         elif fn == "barh":
             st["barh_line"] = ln
+            if ("xerr" in kw) or ("yerr" in kw):
+                st["bar_has_err"] = True
+            w_node = kw.get("width") or (node.args[1] if len(node.args) >= 2 else None)
+            if w_node is not None:
+                seq = _eval_num_seq(w_node)
+                if seq is not None:
+                    st["bar_vals"] = seq
             if isinstance(kw.get("log"), ast.Constant) and kw["log"].value is True:
                 st["x_log"] = True
+        elif fn in ("errorbar", "hlines", "vlines"):
+            st["bar_has_err"] = True
+            st["has_points_or_lines"] = True
+            has_ci_geom = True
+        elif fn in ("scatter", "plot", "boxplot", "violinplot", "stripplot", "swarmplot"):
+            st["has_points_or_lines"] = True
+            if fn == "plot" and not ("marker" in kw or (len(node.args) >= 3 and "o" in (_eval_str(node.args[2]) or ""))):
+                has_ci_geom = True
+        elif fn in ("twinx", "twiny"):
+            st["twinx_line"] = ln
+        elif fn in ("axvline", "vline"):
+            xv = _eval_num(kw.get("x") or (node.args[0] if node.args else None))
+            if xv is not None and abs(xv - 1.0) < 1e-6:
+                forest_evidence_line = forest_evidence_line or ln
         elif fn in ("set_yscale", "yscale") and node.args:
             if _eval_str(node.args[0]) == "log":
                 st["y_log"] = True
@@ -912,6 +1012,68 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                     }
                 )
 
+        if st["twinx_line"] is not None:
+            findings.append(
+                {
+                    "rule_code": "DUAL_Y_AXIS_TRAP",
+                    "severity": "HIGH",
+                    "line": st["twinx_line"],
+                    "file": p.name,
+                    "detail": f"Dual axis ({recv}.twinx/twiny) distorts visual correlation; split into aligned stacked facets{scope_tag}",
+                }
+            )
+
+        bar_ln = st["bar_line"] or st["barh_line"]
+        if bar_ln is not None:
+            is_log_bar = st["y_log"] if st["bar_line"] is not None else st["x_log"]
+            b_vals = st["bar_vals"]
+            if not st["bar_has_err"] and not st["has_points_or_lines"]:
+                csv_small = (csv_stats["min_rows"] is not None) and (1 < csv_stats["min_rows"] <= 30)
+                has_cohort_cue = bool(
+                    re.search(r"\b(paired|patient|mouse|mice|subject|pre_post|pre\s*->\s*post|replicate)\b", src, re.I)
+                )
+                inline_small = (b_vals is not None) and (2 <= len(b_vals) <= 30) and has_cohort_cue
+                if csv_small or inline_small:
+                    findings.append(
+                        {
+                            "rule_code": "SMALL_N_NAKED_BAR",
+                            "severity": "HIGH",
+                            "line": bar_ln,
+                            "file": p.name,
+                            "detail": f"Naked {recv}.bar/barh on small-N/cohort data (N <= 30) without error bars or individual points{scope_tag}",
+                        }
+                    )
+            if not is_log_bar and not has_split_or_inset:
+                cand_pos = [v for v in (b_vals or csv_stats["pos_vals"]) if v > 0]
+                if len(cand_pos) >= 2:
+                    mx_v = max(cand_pos)
+                    mn_v = min(cand_pos)
+                    if (mx_v > 50.0 and mn_v < 5.0) or (mx_v <= 1.05 and mx_v > 0.50 and mn_v < 0.05):
+                        findings.append(
+                            {
+                                "rule_code": "DOMINANT_CLASS_CRUSH",
+                                "severity": "HIGH",
+                                "line": bar_ln,
+                                "file": p.name,
+                                "detail": f"Dominant class ({mx_v:g}) crushes minor class ({mn_v:g}) on linear single bar scale; split or add inset{scope_tag}",
+                            }
+                        )
+
+    if forest_evidence_line is None:
+        m_for = re.search(r"(?:odds\s+ratio|hazard\s+ratio|forest\s+plot)", src, re.I)
+        if m_for:
+            forest_evidence_line = src[: m_for.start()].count("\n") + 1
+    if forest_evidence_line is not None and not has_ci_geom and not any(st["bar_line"] or st["barh_line"] for st in axes_state.values()):
+        findings.append(
+            {
+                "rule_code": "FOREST_MISSING_CI",
+                "severity": "HIGH",
+                "line": forest_evidence_line,
+                "file": p.name,
+                "detail": "OR/HR forest plot lacks confidence interval bars (errorbar / hlines / CI segments)",
+            }
+        )
+
     # 4. Polar projection without set_rlim
     for p_ln, p_scope, _p_recv in polar_calls:
         paired_rlim = (p_scope in rlim_scopes) or bool(
@@ -983,6 +1145,217 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
         "min_effective_font_pt": min_eff,
         "median_body_effective_font_pt": med_body_eff,
         "bold_ratio": bold_ratio,
+        "verdict": "VISUAL-CLEAN" if passed else "VISUAL-REJECTED",
+        "passed": passed,
+        "findings": findings,
+    }
+
+
+def audit_r_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dict[str, Any]:
+    """Static source & CSV-aware audit for R (`ggplot2`) statistical graphics & typography hygiene.
+
+    Detects:
+      - `SMALL_N_NAKED_BAR`: `geom_col`/`geom_bar` on `N <= 30` cohorts without CI bars or individual points/lines
+      - `NONZERO_BAR_BASELINE_TRAP`: `geom_col`/`geom_bar` paired with positive lower `ylim`/`limits` (`lo > 0`)
+      - `DOMINANT_CLASS_CRUSH`: dominant `>50%` crushing `<5%` minor class on linear bar plot without free facet/split
+      - `DUAL_Y_AXIS_TRAP`: `sec_axis(` / `sec.axis`
+      - `FOREST_MISSING_CI`: Odds Ratio / Hazard Ratio / Forest plot missing CI geoms
+      - `PROJECTED_FONT_FLOOR`: tiny `base_size < 7.0` or `geom_text`/`annotate` `size < 2.45`
+      - `INTERNAL_AUDIT_VOCABULARY_IN_PLOT`: internal QA tokens in plotted labels
+    """
+    p = Path(path)
+    target_w = float(target_width_in)
+    findings: list[dict[str, Any]] = []
+    if not p.is_file():
+        findings.append({
+            "rule_code": "SCRIPT_NOT_FOUND",
+            "severity": "CRITICAL",
+            "line": 0,
+            "file": p.name,
+            "detail": f"R plotting script not found: {p.name}",
+        })
+        return {
+            "path": p.name,
+            "target_width_in": target_w,
+            "fig_width_in": target_w,
+            "scale_factor": 1.0,
+            "min_effective_font_pt": None,
+            "median_body_effective_font_pt": None,
+            "bold_ratio": None,
+            "verdict": "VISUAL-REJECTED",
+            "passed": False,
+            "findings": findings,
+        }
+
+    src = p.read_text(encoding="utf-8", errors="replace")
+    lines = src.splitlines()
+    csv_stats = _inspect_referenced_csv_stats(src, p.parent)
+
+    has_bar = bool(re.search(r"\bgeom_(?:col|bar)\s*\(", src))
+    bar_line = next((i + 1 for i, ln in enumerate(lines) if re.search(r"\bgeom_(?:col|bar)\s*\(", ln)), 1)
+    has_ci_geom = bool(
+        re.search(r"\bgeom_(?:errorbar|errorbarh|linerange|pointrange|segment|crossbar)\s*\(", src)
+    )
+    has_points_or_lines = bool(
+        re.search(r"\bgeom_(?:point|jitter|line|boxplot|violin|dotplot)\s*\(", src)
+    )
+    has_log_y = bool(re.search(r"\bscale_y_log10\s*\(|\bcoord_trans\([^)]*y\s*=\s*[\"']log", src))
+    has_free_split = bool(
+        re.search(r"scales\s*=\s*[\"']free(?:_y|_x)?[\"']|patchwork|plot_grid|grid\.arrange|ggdraw", src)
+    )
+
+    # Extract inline c(...) numeric vectors (ignoring c(0, ...) limits calls)
+    inline_vecs: list[list[float]] = []
+    for m_vec in re.finditer(r"(?<!limits\s=\s)(?<!ylim\s=\s)\bc\(([-+]?\d+(?:\.\d+)?(?:\s*,\s*[-+]?\d+(?:\.\d+)?)+)\)", src):
+        # Skip coordinate limit/expand/margin lines
+        line_start = src.rfind("\n", 0, m_vec.start()) + 1
+        line_txt = src[line_start:src.find("\n", m_vec.end()) if "\n" in src[m_vec.end():] else len(src)]
+        if any(skip in line_txt for skip in ("ylim", "xlim", "limits", "expand", "breaks", "margin", "widths", "heights")):
+            continue
+        nums: list[float] = []
+        for s_num in m_vec.group(1).split(","):
+            try:
+                nums.append(float(s_num.strip()))
+            except ValueError:
+                pass
+        if nums:
+            inline_vecs.append(nums)
+
+    if has_bar:
+        # 1. Small-N naked bar check
+        if not has_ci_geom and not has_points_or_lines:
+            csv_small = (csv_stats["min_rows"] is not None) and (1 < csv_stats["min_rows"] <= 30)
+            has_cohort_cue = bool(
+                re.search(r"\b(paired|cohort|patient|mouse|mice|subject|n\s*=\s*\d+|pre|post|responder|arm)\b", src, re.I)
+            )
+            inline_small = any(2 <= len(v) <= 30 for v in inline_vecs)
+            if csv_small or (has_cohort_cue and (inline_small or not csv_stats["files"])) or inline_small:
+                findings.append({
+                    "rule_code": "SMALL_N_NAKED_BAR",
+                    "severity": "HIGH",
+                    "line": bar_line,
+                    "file": p.name,
+                    "detail": "Naked geom_col/geom_bar on small-N/paired cohort (N <= 30) without CI bars or individual points/lines",
+                })
+
+        # 2. Non-zero truncated baseline on bar plot
+        for lim_pat in (
+            r"\bcoord_cartesian\([^)]*?\bylim\s*=\s*c\(\s*([-+]?\d+(?:\.\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?)\s*\)",
+            r"\bylim\s*\(\s*([-+]?\d+(?:\.\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?)\s*\)",
+            r"\bscale_y_continuous\([^)]*?\blimits\s*=\s*c\(\s*([-+]?\d+(?:\.\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?)\s*\)",
+        ):
+            m_lim = re.search(lim_pat, src, re.DOTALL)
+            if m_lim and not has_log_y:
+                lo_v = float(m_lim.group(1))
+                hi_v = float(m_lim.group(2))
+                if lo_v > 0.0 and hi_v > lo_v:
+                    ln_num = src[: m_lim.start()].count("\n") + 1
+                    findings.append({
+                        "rule_code": "NONZERO_BAR_BASELINE_TRAP",
+                        "severity": "HIGH",
+                        "line": ln_num,
+                        "file": p.name,
+                        "detail": f"geom_col/geom_bar paired with truncated positive baseline ylim=({lo_v}, {hi_v}); start at 0 or switch to dot/point-interval plot",
+                    })
+                    break
+
+        # 3. Dominant class >50% crushing minor <5%
+        if not has_log_y and not has_free_split:
+            pos_candidates = list(csv_stats["pos_vals"])
+            for vec in inline_vecs:
+                pos_candidates.extend(v for v in vec if v > 0)
+            if len(pos_candidates) >= 2:
+                mx_v = max(pos_candidates)
+                mn_v = min(pos_candidates)
+                if (mx_v > 50.0 and mn_v < 5.0) or (mx_v <= 1.05 and mx_v > 0.50 and mn_v < 0.05):
+                    findings.append({
+                        "rule_code": "DOMINANT_CLASS_CRUSH",
+                        "severity": "HIGH",
+                        "line": bar_line,
+                        "file": p.name,
+                        "detail": f"Dominant class ({mx_v:g}) crushes minor class ({mn_v:g}) on linear single bar scale; use facet_wrap(..., scales='free_y') or inset",
+                    })
+
+    # 4. Dual y-axis trap
+    m_sec = re.search(r"\bsec(?:_|\.)axis\s*(?:\(|=)", src)
+    if m_sec:
+        ln_num = src[: m_sec.start()].count("\n") + 1
+        findings.append({
+            "rule_code": "DUAL_Y_AXIS_TRAP",
+            "severity": "HIGH",
+            "line": ln_num,
+            "file": p.name,
+            "detail": "Dual y-axis (sec.axis/sec_axis) distorts visual trends; split into vertically stacked facets",
+        })
+
+    # 5. Forest / OR / HR plot missing CI bars
+    m_for = re.search(r"(?:odds\s+ratio|hazard\s+ratio|forest|geom_vline\([^)]*xintercept\s*=\s*1\b|\bOR\b|\bHR\b)", src, re.I)
+    if m_for and not has_ci_geom and not has_bar:
+        ln_num = src[: m_for.start()].count("\n") + 1
+        findings.append({
+            "rule_code": "FOREST_MISSING_CI",
+            "severity": "HIGH",
+            "line": ln_num,
+            "file": p.name,
+            "detail": "OR/HR forest plot lacks CI geoms (geom_errorbarh / geom_segment / geom_pointrange)",
+        })
+
+    # 6. Typography floor in R script
+    observed_pts: list[float] = []
+    for m_base in re.finditer(r"\bbase_size\s*=\s*(\d+(?:\.\d+)?)", src):
+        sz = float(m_base.group(1))
+        observed_pts.append(sz)
+        if sz < 7.0:
+            ln_num = src[: m_base.start()].count("\n") + 1
+            findings.append({
+                "rule_code": "PROJECTED_FONT_FLOOR",
+                "severity": "HIGH" if sz >= 5.5 else "CRITICAL",
+                "line": ln_num,
+                "file": p.name,
+                "detail": f"R theme base_size={sz:.2f} pt < 7.0 pt floor",
+            })
+    for m_txt in re.finditer(r"\b(?:geom_text|geom_text_repel|annotate)\([^)]*?\bsize\s*=\s*(\d+(?:\.\d+)?)", src):
+        mm_sz = float(m_txt.group(1))
+        pt_eq = mm_sz * 2.845
+        observed_pts.append(pt_eq)
+        if mm_sz < 2.45:
+            ln_num = src[: m_txt.start()].count("\n") + 1
+            findings.append({
+                "rule_code": "PROJECTED_FONT_FLOOR",
+                "severity": "HIGH",
+                "line": ln_num,
+                "file": p.name,
+                "detail": f"R text size={mm_sz:.2f} (~{pt_eq:.2f} pt) < 7.0 pt floor",
+            })
+
+    # 7. Internal audit vocabulary & species check on quoted strings
+    plot_strings: list[tuple[int, str]] = []
+    for idx, ln in enumerate(lines, start=1):
+        for m_q in re.finditer(r'(["\'])((?:\\.|(?!\1).)*)\1', ln):
+            val = m_q.group(2)
+            if "/" not in val and not val.endswith((".csv", ".tsv", ".R", ".svg", ".png", ".pdf")):
+                plot_strings.append((idx, val))
+    for s_ln, s_val in plot_strings:
+        for tok_name, pat in _INTERNAL_AUDIT_PATTERNS:
+            if pat.search(s_val):
+                findings.append({
+                    "rule_code": "INTERNAL_AUDIT_VOCABULARY_IN_PLOT",
+                    "severity": "HIGH",
+                    "line": s_ln,
+                    "file": p.name,
+                    "detail": f"Internal audit token {tok_name!r} leaked into R plot string",
+                })
+                break
+
+    passed = len(findings) == 0
+    return {
+        "path": p.name,
+        "target_width_in": target_w,
+        "fig_width_in": target_w,
+        "scale_factor": 1.0,
+        "min_effective_font_pt": round(min(observed_pts), 3) if observed_pts else None,
+        "median_body_effective_font_pt": None,
+        "bold_ratio": None,
         "verdict": "VISUAL-CLEAN" if passed else "VISUAL-REJECTED",
         "passed": passed,
         "findings": findings,

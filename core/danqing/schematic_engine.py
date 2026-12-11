@@ -14,20 +14,33 @@ AI-generated zero-text entity sprites (`gemini-nano-banana-3` / `gemini-3-pro-im
 from __future__ import annotations
 
 import base64
+import hashlib
 import html
+import io
 import json
+import math
 import re
+import tempfile
+import time
 import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Callable
 
+import numpy as np
+from PIL import Image
+
 from .color_science import optimal_cell_text_hex
 from .mpl import find_internal_jargon_hits
 from .svg_canvas_forensics import inspect_svg_canvas
-from .visual_hygiene import check_publication_nomenclature
+from .visual_hygiene import _humanize_identifier, check_publication_nomenclature, load_label_glossary
 from .visual_kb import load_entity_color_registry
-from .vlm_forensics import _get_blocked_gcp_projects, _resolve_gcp_project, _resolve_gemini_api_key
+from .vlm_forensics import (
+    DualTransportVisionClient,
+    _get_blocked_gcp_projects,
+    _resolve_gcp_project,
+    _resolve_gemini_api_key,
+)
 
 _VALID_RELATIONS = {"activates", "inhibits", "recruits", "transforms", "hypothesis"}
 
@@ -180,67 +193,289 @@ def _deterministic_vector_sprite_svg(entity_type: str, color: str, cx: float, cy
     )
 
 
+def _clean_and_matte_sprite_png(raw_bytes: bytes, target_size: int = 256) -> bytes:
+    """Estimate 4-px perimeter background color, smoothly feather alpha, tight-crop with 8% margin, resize."""
+    with Image.open(io.BytesIO(raw_bytes)) as im:
+        rgba = np.array(im.convert("RGBA"), dtype=np.float32)
+
+    h, w, _ = rgba.shape
+    pad = min(4, max(1, min(h, w) // 8))
+    border_slices = [
+        rgba[:pad, :, :3].reshape(-1, 3),
+        rgba[max(0, h - pad):, :, :3].reshape(-1, 3),
+        rgba[:, :pad, :3].reshape(-1, 3),
+        rgba[:, max(0, w - pad):, :3].reshape(-1, 3),
+    ]
+    border_rgb = np.concatenate(border_slices, axis=0)
+    bg_rgb = np.median(border_rgb, axis=0)
+
+    rgb = rgba[:, :, :3]
+    orig_alpha = rgba[:, :, 3]
+    dist = np.linalg.norm(rgb - bg_rgb[None, None, :], axis=-1)
+
+    new_alpha = orig_alpha.copy()
+    new_alpha[dist <= 18.0] = 0.0
+    feather_mask = (dist > 18.0) & (dist < 36.0)
+    new_alpha[feather_mask] = np.round(orig_alpha[feather_mask] * ((dist[feather_mask] - 18.0) / 18.0))
+    rgba[:, :, 3] = np.clip(new_alpha, 0.0, 255.0)
+
+    fg_ys, fg_xs = np.where(rgba[:, :, 3] > 16.0)
+    if len(fg_xs) > 0 and len(fg_ys) > 0:
+        x0, x1 = int(fg_xs.min()), int(fg_xs.max()) + 1
+        y0, y1 = int(fg_ys.min()), int(fg_ys.max()) + 1
+        cropped = Image.fromarray(rgba[y0:y1, x0:x1].astype(np.uint8), mode="RGBA")
+    else:
+        cropped = Image.fromarray(rgba.astype(np.uint8), mode="RGBA")
+
+    cw, ch = cropped.size
+    side = max(32, int(math.ceil(max(cw, ch) / (1.0 - 2.0 * 0.08))))
+    square = Image.new("RGBA", (side, side), (255, 255, 255, 0))
+    square.paste(cropped, ((side - cw) // 2, (side - ch) // 2), cropped)
+    out_im = square.resize((int(target_size), int(target_size)), Image.Resampling.LANCZOS)
+    buf = io.BytesIO()
+    out_im.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def _verify_sprite_zero_text(
+    png_bytes: bytes,
+    *,
+    transport: str = "off",
+    model: str = "gemini-4-hydrogen",
+    max_est_usd: float = 0.02,
+    mock_verify_fn: Callable[[bytes], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Verify a generated sprite contains zero garbled text/letters/labels using Gemini 4 Vision."""
+    if mock_verify_fn is not None:
+        resp = dict(mock_verify_fn(png_bytes) or {})
+        return {
+            "status": str(resp.get("status") or "MOCK_OK"),
+            "has_text": bool(resp.get("has_text", False)),
+            "detected_text": str(resp.get("detected_text") or ""),
+            "est_call_usd": float(resp.get("est_call_usd") or 0.0),
+        }
+    if transport == "off" or not _resolve_gemini_api_key():
+        return {"status": "SKIPPED_OFF", "has_text": False, "detected_text": "", "est_call_usd": 0.0}
+
+    with tempfile.NamedTemporaryFile(suffix=".png", delete=False) as tf:
+        tf.write(png_bytes)
+        tmp_p = Path(tf.name)
+    try:
+        client = DualTransportVisionClient(
+            transport=transport,
+            model=model,
+            max_calls=1,
+            max_est_usd=max_est_usd,
+        )
+        prompt = (
+            "Inspect this isolated biological sprite icon on transparent/white background. "
+            "Does the image contain ANY text, letters, numbers, words, labels, or watermarks? "
+            'Return STRICT JSON ONLY: {"has_text": <true/false>, "detected_text": "<string or empty>"}'
+        )
+        res = client.analyze_images([tmp_p], prompt, timeout_s=45.0, max_output_tokens=256)
+        data = res.get("data") or {}
+        return {
+            "status": str(res.get("status") or "UNKNOWN"),
+            "has_text": bool(data.get("has_text", False)),
+            "detected_text": str(data.get("detected_text") or ""),
+            "est_call_usd": float(res.get("est_call_usd") or 0.0),
+        }
+    finally:
+        if tmp_p.is_file():
+            tmp_p.unlink()
+
+
+def _call_gemini_image_generation(
+    prompt: str,
+    *,
+    api_key: str,
+    models: list[str],
+    timeout_s: float = 60.0,
+    max_retries: int = 3,
+) -> tuple[bytes | None, str, str, float]:
+    """Call Gemini image generation endpoint with modality fallback & exponential backoff."""
+    last_status = "ERROR_NO_IMAGE"
+    for mdl in models:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{mdl}:generateContent?key={api_key}"
+        for mod_list in (["TEXT", "IMAGE"], ["IMAGE"]):
+            payload = {
+                "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+                "generationConfig": {"responseModalities": mod_list},
+            }
+            encoded = json.dumps(payload).encode("utf-8")
+            skip_mod = False
+            for attempt in range(max_retries + 1):
+                req = urllib.request.Request(
+                    url,
+                    data=encoded,
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+                try:
+                    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                        body = json.loads(resp.read().decode("utf-8"))
+                    usage = body.get("usageMetadata") or {}
+                    in_tok = int(usage.get("promptTokenCount") or 0)
+                    out_tok = int(usage.get("candidatesTokenCount") or 0)
+                    est_usd = (in_tok / 1_000_000.0) * 0.50 + max(0.002, (out_tok / 1_000_000.0) * 3.00)
+                    for cand in body.get("candidates") or []:
+                        for pt in (cand.get("content") or {}).get("parts") or []:
+                            inline = pt.get("inlineData") or pt.get("inline_data")
+                            if isinstance(inline, dict) and inline.get("data"):
+                                return base64.b64decode(inline["data"]), mdl, "OK", round(est_usd, 6)
+                    last_status = "NO_INLINE_IMAGE_DATA"
+                    break
+                except urllib.error.HTTPError as exc:
+                    err_txt = exc.read().decode("utf-8", errors="replace")[:250]
+                    if exc.code == 400 and ("responseModalities" in err_txt or "modalit" in err_txt.lower()):
+                        last_status = f"HTTP_ERROR_{exc.code}"
+                        skip_mod = True
+                        break
+                    if exc.code in (429, 500, 502, 503, 504) and attempt < max_retries:
+                        time.sleep(min(6.0, 1.5 * (2**attempt)))
+                        continue
+                    last_status = f"HTTP_ERROR_{exc.code}"
+                    break
+                except Exception as exc:
+                    err_low = str(exc).lower()
+                    is_trans = isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError, OSError)) or any(
+                        t in err_low for t in ("eof", "timed out", "connection reset", "502", "503", "504")
+                    )
+                    if is_trans and attempt < max_retries:
+                        time.sleep(min(6.0, 1.5 * (2**attempt)))
+                        continue
+                    last_status = f"ERROR:{type(exc).__name__}"
+                    break
+            if not skip_mod and last_status == "NO_INLINE_IMAGE_DATA":
+                continue
+    return None, models[0], last_status, 0.0
+
+
 def generate_entity_sprite(
     entity_label: str,
     *,
     entity_type: str = "Cell",
     color: str = "#4E79A7",
     output_dir: str | Path | None = None,
+    cache_dir: str | Path | None = None,
     model: str = "gemini-nano-banana-3",
+    fallback_model: str = "gemini-3-pro-image",
+    verify_model: str = "gemini-4-hydrogen",
+    verify_zero_text: bool = True,
     transport: str = "off",
+    max_est_usd: float = 0.08,
     mock_image_fn: Callable[[str, str], bytes] | None = None,
-    timeout_s: float = 45.0,
+    mock_verify_fn: Callable[[bytes], dict[str, Any]] | None = None,
+    timeout_s: float = 60.0,
 ) -> dict[str, Any]:
-    """Generate a pure-white-background zero-text PNG sprite via Gemini Image API or deterministic SVG fallback."""
-    strict_prompt = (
-        f"Isolated scientific flat-vector-style biological icon of {entity_label} ({entity_type}), "
-        f"primary accent hex {color}, centered on a pure solid white #FFFFFF background. "
-        "STRICT RULES: ZERO text, ZERO letters, ZERO words, ZERO numbers, ZERO labels, ZERO arrows."
+    """Generate a matted 256x256 zero-text RGBA biological sprite via Gemini Image API + vision check."""
+    base_prompt = (
+        f"Minimalist, clean flat-vector scientific biology icon of a {entity_label} ({entity_type}), "
+        f"primary accent hex {color}, crisp clean edges, centered on a pure uniform solid white #FFFFFF background. "
+        "STRICT RULES: ZERO text, ZERO letters, ZERO words, ZERO numbers, ZERO labels, ZERO captions, ZERO arrows, ZERO boxes."
     )
     slug = re.sub(r"[^A-Za-z0-9]+", "_", entity_label).strip("_").lower() or "entity"
+    cache_key = hashlib.sha256(f"{entity_label}|{entity_type}|{color}|{model}".encode("utf-8")).hexdigest()[:12]
 
     raw_bytes: bytes | None = None
     source_kind = "deterministic_vector_glyph"
     status = "OK_VECTOR"
+    total_usd = 0.0
+    verified_zero_text = True
+    cached = False
 
-    if mock_image_fn is not None:
-        raw_bytes = mock_image_fn(entity_label, strict_prompt)
-        source_kind = "mock_png_sprite"
-        status = "OK"
-    elif transport != "off":
-        gcp_proj = _resolve_gcp_project()
-        api_key = _resolve_gemini_api_key()
-        if gcp_proj in _get_blocked_gcp_projects() and not api_key:
-            status = "SKIPPED_SUSPENDED_GCP"
-        elif api_key:
-            url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent?key={api_key}"
-            payload = {
-                "contents": [{"role": "user", "parts": [{"text": strict_prompt}]}],
-                "generationConfig": {"responseModalities": ["IMAGE"]},
-            }
-            req = urllib.request.Request(
-                url,
-                data=json.dumps(payload).encode("utf-8"),
-                headers={"Content-Type": "application/json"},
-                method="POST",
-            )
+    if cache_dir is not None and mock_image_fn is None:
+        cdir = Path(cache_dir).expanduser().resolve()
+        c_png = cdir / f"{slug}_{cache_key}.png"
+        c_meta = cdir / f"{slug}_{cache_key}.json"
+        if c_png.is_file() and c_meta.is_file():
             try:
-                with urllib.request.urlopen(req, timeout=timeout_s) as resp:
-                    body = json.loads(resp.read().decode("utf-8"))
-                for cand in body.get("candidates") or []:
-                    for pt in (cand.get("content") or {}).get("parts") or []:
-                        inline = pt.get("inlineData") or pt.get("inline_data")
-                        if isinstance(inline, dict) and inline.get("data"):
-                            raw_bytes = base64.b64decode(inline["data"])
-                            source_kind = f"gemini_image:{model}"
-                            status = "OK"
-                            break
-                    if raw_bytes:
-                        break
-            except urllib.error.HTTPError as exc:
-                status = f"HTTP_ERROR_{exc.code}"
-            except Exception as exc:
-                status = f"ERROR:{type(exc).__name__}"
+                meta = json.loads(c_meta.read_text(encoding="utf-8"))
+                if meta.get("verified_zero_text"):
+                    raw_bytes = c_png.read_bytes()
+                    source_kind = str(meta.get("source_kind") or f"gemini_image:{model}")
+                    status = "OK_CACHED"
+                    cached = True
+            except Exception:
+                raw_bytes = None
+
+    if raw_bytes is None and (mock_image_fn is not None or transport != "off"):
+        models = [m for m in (model, fallback_model) if m]
+        for gen_attempt in range(2):
+            cur_prompt = base_prompt if gen_attempt == 0 else (
+                base_prompt
+                + " CRITICAL NEGATIVE CONSTRAINT: ABSOLUTELY NO ALPHANUMERIC CHARACTERS, NO GLYPHS, NO SYMBOLS, ICON SHAPE ONLY."
+            )
+            gen_bytes: bytes | None = None
+            used_mdl = model
+            gen_status = "OK"
+            if mock_image_fn is not None:
+                gen_bytes = mock_image_fn(entity_label, cur_prompt)
+                source_kind = "mock_png_sprite"
+            else:
+                gcp_proj = _resolve_gcp_project()
+                api_key = _resolve_gemini_api_key()
+                if gcp_proj in _get_blocked_gcp_projects() and not api_key:
+                    status = "SKIPPED_SUSPENDED_GCP"
+                    break
+                if not api_key:
+                    status = "GEMINI_API_KEY_MISSING"
+                    break
+                if total_usd >= max_est_usd:
+                    status = "CIRCUIT_BREAKER_MAX_USD"
+                    break
+                gen_bytes, used_mdl, gen_status, call_usd = _call_gemini_image_generation(
+                    cur_prompt,
+                    api_key=api_key,
+                    models=models,
+                    timeout_s=timeout_s,
+                )
+                total_usd += call_usd
+                source_kind = f"gemini_image:{used_mdl}"
+
+            if not gen_bytes:
+                status = gen_status
+                break
+
+            matted_bytes = _clean_and_matte_sprite_png(gen_bytes, target_size=256)
+            if verify_zero_text and (mock_verify_fn is not None or transport != "off"):
+                ver = _verify_sprite_zero_text(
+                    matted_bytes,
+                    transport=transport if mock_verify_fn is None else "off",
+                    model=verify_model,
+                    max_est_usd=max(0.01, max_est_usd - total_usd),
+                    mock_verify_fn=mock_verify_fn,
+                )
+                total_usd += float(ver.get("est_call_usd") or 0.0)
+                if ver.get("has_text"):
+                    verified_zero_text = False
+                    status = f"REJECTED_TEXT_IN_SPRITE:{ver.get('detected_text', '')[:40]}"
+                    continue
+            verified_zero_text = True
+            raw_bytes = matted_bytes
+            status = "OK"
+            break
+
+        if raw_bytes is None:
+            source_kind = "deterministic_vector_glyph"
+            if status.startswith("REJECTED_TEXT_IN_SPRITE"):
+                verified_zero_text = False
+
+    if raw_bytes and cache_dir is not None and not cached and mock_image_fn is None:
+        cdir = Path(cache_dir).expanduser().resolve()
+        cdir.mkdir(parents=True, exist_ok=True)
+        (cdir / f"{slug}_{cache_key}.png").write_bytes(raw_bytes)
+        (cdir / f"{slug}_{cache_key}.json").write_text(
+            json.dumps({
+                "entity_label": entity_label,
+                "entity_type": entity_type,
+                "color": color,
+                "source_kind": source_kind,
+                "verified_zero_text": verified_zero_text,
+                "est_call_usd": round(total_usd, 6),
+            }, indent=2),
+            encoding="utf-8",
+        )
 
     png_path: str | None = None
     if raw_bytes and output_dir is not None:
@@ -255,9 +490,67 @@ def generate_entity_sprite(
         "entity_type": entity_type,
         "source_kind": source_kind,
         "status": status,
+        "cached": cached,
+        "verified_zero_text": verified_zero_text,
+        "est_call_usd": round(total_usd, 6),
         "png_path": png_path,
         "png_base64": base64.b64encode(raw_bytes).decode("ascii") if raw_bytes else None,
         "vector_svg_fn": lambda cx, cy, r=11.0: _deterministic_vector_sprite_svg(entity_type, color, cx, cy, r),
+    }
+
+
+def auto_normalize_mechanism_graph(
+    raw_graph: dict[str, Any],
+    *,
+    registry_path: str | Path | None = None,
+    glossary: dict[str, str] | str | Path | None = None,
+) -> dict[str, Any]:
+    """Automatically de-codeify titles, node/edge labels, and enforce ENTITY_COLOR_REGISTRY hexes."""
+    reg = load_entity_color_registry(registry_path)
+    reg_entities = dict(reg.get("entities") or {})
+    active_glossary = load_label_glossary(glossary)
+    stage_re = re.compile(
+        r"^(?:Stage\s+\d+[A-Za-z]?(?:\s+Controls?)?:|Bio-\d+:|Control\s+[A-Z]:|Track\s+[A-Za-z0-9]+:|Step\s+[A-Za-z]\d+:)\s*",
+        re.IGNORECASE,
+    )
+
+    def _clean_txt(val: Any) -> str:
+        s = stage_re.sub("", str(val or "").strip())
+        for tok in re.findall(r"\b[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+\b", s):
+            s = s.replace(tok, _humanize_identifier(tok, active_glossary))
+        s = s.replace("->", "→").replace(">=", "≥").replace("<=", "≤")
+        return s.strip()
+
+    norm_nodes: list[dict[str, Any]] = []
+    for nd in raw_graph.get("nodes") or []:
+        if not isinstance(nd, dict):
+            continue
+        lbl = _clean_txt(nd.get("label"))
+        etype = str(nd.get("entity_type") or "Cell").strip()
+        comp = _clean_txt(nd.get("compartment") or nd.get("layer") or "Microenvironment")
+        canonical_hex = _pick_entity_color(lbl, etype, reg_entities)
+        norm_nodes.append({
+            **nd,
+            "label": lbl,
+            "entity_type": etype,
+            "compartment": comp,
+            "color": canonical_hex,
+        })
+
+    norm_edges: list[dict[str, Any]] = []
+    for ed in raw_graph.get("edges") or []:
+        if not isinstance(ed, dict):
+            continue
+        norm_edges.append({
+            **ed,
+            "label": _clean_txt(ed.get("label")),
+        })
+
+    return {
+        **raw_graph,
+        "title": _clean_txt(raw_graph.get("title")),
+        "nodes": norm_nodes,
+        "edges": norm_edges,
     }
 
 
@@ -308,7 +601,7 @@ def render_mechanism_schematic_svg(
     usable_h = h_pt - top_title_h - bottom_pad
 
     n_tiers = len(tiers)
-    card_h = 62.0
+    card_h = 66.0
 
     # Compute per-node horizontal box width with generous breathing room, then balance inter-tier arrow gutters
     node_want_w: dict[str, float] = {}
@@ -403,19 +696,19 @@ def render_mechanism_schematic_svg(
             f'<rect x="{p["x0"]:.2f}" y="{p["y0"]:.2f}" width="{p["w"]:.2f}" height="{p["h"]:.2f}" '
             f'rx="6" fill="#FFFFFF" stroke="{col}" stroke-width="1.35"/>'
         )
-        # Upper sprite center at y0 + 21 (completely clear of lower label baseline at y0 + 49)
+        # Upper sprite center at y0 + 20 (completely clear of lower label baseline at y0 + 52)
         sp_cx = p["cx"]
-        sp_cy = p["y0"] + 21.0
+        sp_cy = p["y0"] + 20.0
         sp_info = (sprites or {}).get(nd["id"]) or (sprites or {}).get(nd["label"])
         if sp_info and sp_info.get("png_base64"):
             svg_parts.append(
-                f'<image x="{sp_cx-12:.2f}" y="{sp_cy-12:.2f}" width="24" height="24" '
+                f'<image x="{sp_cx-15:.2f}" y="{sp_cy-15:.2f}" width="30" height="30" '
                 f'href="data:image/png;base64,{sp_info["png_base64"]}"/>'
             )
         else:
             svg_parts.append(_deterministic_vector_sprite_svg(nd["entity_type"], col, sp_cx, sp_cy, r=10.5))
 
-        lbl_y = p["y0"] + 48.0
+        lbl_y = p["y0"] + 52.0
         svg_parts.append(
             f'<text x="{p["cx"]:.2f}" y="{lbl_y:.2f}" font-family="Arial, Helvetica, sans-serif" '
             f'font-size="{font_pt:.1f}pt" font-weight="normal" fill="#000000" text-anchor="middle">'

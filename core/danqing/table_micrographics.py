@@ -13,8 +13,11 @@ Exports:
 """
 from __future__ import annotations
 
+import csv
 import html
 import io
+import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +30,8 @@ from docx.shared import Inches, Pt, RGBColor
 
 from .color_science import interpolate_oklch_lut, optimal_cell_text_hex, srgb01_to_hex
 from .svg_canvas_forensics import inspect_svg_canvas
+from .visual_hygiene import _humanize_identifier, load_label_glossary
+from .visual_kb import load_entity_color_registry
 
 
 def _clamp01(x: float) -> float:
@@ -467,3 +472,144 @@ def export_micrographic_table_docx(
     out_p.parent.mkdir(parents=True, exist_ok=True)
     doc.save(str(out_p))
     return out_p
+
+
+def normalize_raw_table_to_micrographic_spec(
+    raw_table: dict[str, Any] | str | Path,
+    *,
+    glossary: dict[str, str] | str | Path | None = None,
+    registry_path: str | Path | None = None,
+) -> dict[str, Any]:
+    """Convert raw summary CSV/JSON tables with snake_case/CI triplets into publication micrographic specs."""
+    active_glossary = load_label_glossary(glossary)
+    _ = load_entity_color_registry(registry_path)
+    stage_re = re.compile(
+        r"^(?:Stage\s+\d+[A-Za-z]?(?:\s+Controls?)?:|Bio-\d+:|Control\s+[A-Z]:|Track\s+[A-Za-z0-9]+:|Step\s+[A-Za-z]\d+:)\s*",
+        re.IGNORECASE,
+    )
+
+    def _clean_text(s: Any) -> str:
+        txt = stage_re.sub("", str(s or "").strip())
+        for tok in re.findall(r"\b[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+\b", txt):
+            txt = txt.replace(tok, _humanize_identifier(tok, active_glossary))
+        txt = re.sub(r"\bp_adj\s*=", "Padj =", txt, flags=re.IGNORECASE)
+        txt = re.sub(r"\bp_val\s*=", "P =", txt, flags=re.IGNORECASE)
+        txt = txt.replace("->", "→").replace(">=", "≥").replace("<=", "≤")
+        return txt.strip()
+
+    if isinstance(raw_table, (str, Path)):
+        tp = Path(raw_table).expanduser().resolve()
+        if tp.suffix.lower() in (".csv", ".tsv"):
+            delim = "\t" if tp.suffix.lower() == ".tsv" else ","
+            with tp.open("r", encoding="utf-8", errors="replace") as f:
+                raw_rows = list(csv.DictReader(f, delimiter=delim))
+            raw_obj: dict[str, Any] = {
+                "title": _humanize_identifier(tp.stem, active_glossary),
+                "rows": raw_rows,
+            }
+        else:
+            raw_obj = json.loads(tp.read_text(encoding="utf-8"))
+    else:
+        raw_obj = dict(raw_table)
+
+    raw_rows_in = list(raw_obj.get("rows") or [])
+    if not raw_rows_in:
+        return {"title": _clean_text(raw_obj.get("title")), "footnote": _clean_text(raw_obj.get("footnote")), "columns": [], "rows": []}
+
+    keys = list(raw_obj.get("column_order") or raw_rows_in[0].keys())
+    consumed: set[str] = set()
+    columns: list[dict[str, Any]] = []
+
+    def _try_float(v: Any) -> float | None:
+        if isinstance(v, bool) or v is None:
+            return None
+        try:
+            return float(str(v).strip())
+        except ValueError:
+            return None
+
+    # Identify CI triplet (e.g., odds_ratio / hazard_ratio / mean + ci_low/low + ci_high/high)
+    ci_est_key = next(
+        (k for k in keys if k.lower() in ("odds_ratio", "hazard_ratio", "estimate", "mean", "or", "hr", "beta")),
+        None,
+    )
+    ci_lo_key = next((k for k in keys if k.lower() in ("ci_low", "ci_lo", "low", "lower")), None)
+    ci_hi_key = next((k for k in keys if k.lower() in ("ci_high", "ci_hi", "high", "upper")), None)
+    has_ci = bool(ci_est_key and ci_lo_key and ci_hi_key)
+
+    for k in keys:
+        if k in consumed:
+            continue
+        k_low = k.lower()
+        if has_ci and k == ci_est_key:
+            consumed.update({ci_est_key, ci_lo_key, ci_hi_key})  # type: ignore[arg-type]
+            is_ratio = any(tok in k_low for tok in ("ratio", "or", "hr"))
+            hdr = "Odds Ratio (95% CI)" if "odds" in k_low or k_low == "or" else ("Hazard Ratio (95% CI)" if "hazard" in k_low or k_low == "hr" else f"{_humanize_identifier(k, active_glossary)} (95% CI)")
+            columns.append({
+                "key": "__ci_forest__",
+                "header": hdr,
+                "type": "ci_forest",
+                "null_value": 1.0 if is_ratio else 0.0,
+                "color": "#2A7B6F",
+                "width_weight": 2.0,
+            })
+            continue
+        if has_ci and k in (ci_lo_key, ci_hi_key):
+            continue
+
+        nums = [_try_float(r.get(k)) for r in raw_rows_in]
+        num_vals = [v for v in nums if v is not None]
+        is_all_num = len(num_vals) == len(raw_rows_in)
+        if not is_all_num:
+            columns.append({
+                "key": k,
+                "header": _humanize_identifier(k, active_glossary),
+                "type": "text",
+                "width_weight": 1.65 if len(columns) == 0 else 1.15,
+            })
+        elif any(tok in k_low for tok in ("score", "pct", "percent", "rate", "coverage")):
+            mx = max(num_vals) if num_vals else 100.0
+            columns.append({
+                "key": k,
+                "header": _humanize_identifier(k, active_glossary),
+                "type": "progress_bar",
+                "min_val": 0.0,
+                "max_val": 100.0 if mx > 1.5 else 1.0,
+                "color": "#4E79A7",
+                "fmt": "{:.1f}" if mx > 1.5 else "{:.2f}",
+                "width_weight": 1.5,
+            })
+        else:
+            columns.append({
+                "key": k,
+                "header": _humanize_identifier(k, active_glossary),
+                "type": "quantile_heatcell",
+                "stops": ["#F4EFE6", "#E29D52", "#2A7B6F"],
+                "fmt": "{:.2f}",
+                "width_weight": 0.95,
+            })
+
+    norm_rows: list[dict[str, Any]] = []
+    for r in raw_rows_in:
+        nr: dict[str, Any] = {}
+        for col in columns:
+            ck = col["key"]
+            ctype = col["type"]
+            if ck == "__ci_forest__" and ci_est_key and ci_lo_key and ci_hi_key:
+                nr[ck] = {
+                    "mean": _try_float(r.get(ci_est_key)) or 1.0,
+                    "low": _try_float(r.get(ci_lo_key)) or 1.0,
+                    "high": _try_float(r.get(ci_hi_key)) or 1.0,
+                }
+            elif ctype in ("progress_bar", "quantile_heatcell", "numeric"):
+                nr[ck] = _try_float(r.get(ck))
+            else:
+                nr[ck] = _clean_text(r.get(ck))
+        norm_rows.append(nr)
+
+    return {
+        "title": _clean_text(raw_obj.get("title") or "Normalized Summary Table"),
+        "footnote": _clean_text(raw_obj.get("footnote") or ""),
+        "columns": columns,
+        "rows": norm_rows,
+    }
