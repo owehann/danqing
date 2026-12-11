@@ -39,17 +39,21 @@ When `danqing_mcp` is enabled (`danqing-mcp` or `python -m danqing.mcp_server`),
   Returns tiered verdict `VISUAL-CLEAN` or `VISUAL-REJECTED`. See [references/publication_visual_gates.md](references/publication_visual_gates.md) for all P5 rules (`eff_pt`, `bold_ratio`, statistical graphics honesty, `DejaVu Sans` math fallback, `IQR >= 12` microscopy guard, and blank-margin crop limits).
 - **Visual Insight KB & Read-Only Domain Grounding (`danqing.visual_kb`)**: Pass `--evidence-bundle evidence_bundle.json` (or `domain_knowledge_context.json`) to `audit-visual` to verify canonical `bundle_sha256` / `kb_sha256` integrity, and call `query_visual_insights()` / `build_figure_grounding_brief()` across the 11 curated cards (including CompBio/ML Pareto trade-offs, component ablations, and multi-dataset rank-stability benchmarks) to map plotting challenges to CNS-grade visual solutions without mutating claims. See [references/visual_insight_kb.md](references/visual_insight_kb.md).
 
-## 3. Native Python Hooks & Pre-`savefig` Collision Gate
+## 3. Native Python Hooks, v2.0 Canvas Manifest & Clipping Dead-Bolt
 
-```python
-import danqing.mpl as dqmpl
+- **Pre-`savefig` v2.0 Canvas Manifest & Clipping Dead-Bolt (`danqing.mpl`)**:
+  ```python
+  import danqing.mpl as dqmpl
 
-dqmpl.use(preset="cns_clean", column="single", min_font_pt=7.0, math_unicode=True)
-# ... build figure ...
-report = dqmpl.check_figure_collisions(fig, min_pad_px=2.0)
-assert report["passed"], report["collisions"]
-dqmpl.export_r_ggplot_hook("danqing_theme_hook.R")
-```
+  dqmpl.use(preset="cns_clean", column="single", min_font_pt=7.0, math_unicode=True)
+  # ... build figure ...
+  dqmpl.bind_claim(ax, "C01", metric="rho", value=0.62, p_value=0.004, label="Cohort A")
+  manifest = dqmpl.savefig_verified(fig, "fig1.pdf", target_width_in=9.2, strict=True)
+  # Emits fig1.pdf.canvas.json (`danqing.canvas_manifest.v2.0`) with `axes_geometries[]`, `claim_handles[]`,
+  # and blocks `SILENT_OUTLIER_CLIPPING` unless `allow_axis_clipping=True`.
+  dqmpl.export_r_ggplot_hook("danqing_theme_hook.R")
+  ```
+  `audit-visual` also enforces `HARDCODED_PLOT_STAT_ARRAY`, `RELAXED_PVAL_SIGNIFICANCE_COLORING`, `SILENT_BOXPLOT_FLIER_CLIPPING`, and `MIXED_INCOMPATIBLE_STAT_AXIS` across Python and R scripts.
 
 - **Studio**: Cloud `https://danqing.onrender.com` · Local `./scripts/start_studio.sh --restart` (`lsof -tiTCP:8765 -sTCP:LISTEN` safe cleanup only).
 - **CI Action**: `uses: owehann/danqing@v1` (`action.yml`).

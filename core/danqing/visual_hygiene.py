@@ -179,6 +179,179 @@ def check_species_symbol_coherence(
     return findings
 
 
+_STAT_VAR_NAMES: frozenset[str] = frozenset(
+    {
+        "hrs",
+        "ors",
+        "aucs",
+        "aurocs",
+        "pvals",
+        "p_vals",
+        "fdrs",
+        "padj",
+        "qvals",
+        "nes",
+        "stat_vals",
+        "t_vals",
+        "z_vals",
+        "logfcs",
+        "log2fcs",
+        "betas",
+        "rhos",
+        "corrs",
+        "effs",
+        "ci_low",
+        "ci_high",
+    }
+)
+_EXCLUDED_ARRAY_NAMES: frozenset[str] = frozenset(
+    {
+        "figsize",
+        "bbox_to_anchor",
+        "width_ratios",
+        "height_ratios",
+        "lims",
+        "xlim",
+        "ylim",
+        "ticks",
+        "xticks",
+        "yticks",
+        "quantile",
+        "quantiles",
+        "probs",
+        "color",
+        "colors",
+        "c",
+        "edgecolor",
+        "edgecolors",
+        "facecolor",
+        "facecolors",
+        "ecolor",
+        "rgb",
+        "rgba",
+    }
+)
+_QUANTILE_GRID: frozenset[float] = frozenset(
+    {0.01, 0.025, 0.05, 0.1, 0.2, 0.25, 0.3, 0.4, 0.5, 0.6, 0.7, 0.75, 0.8, 0.9, 0.95, 0.975, 0.99}
+)
+_PVAL_IDENT_RE = re.compile(
+    r"^(?:p|pval|p_val|pvalue|p_value|fdr|bh_fdr|padj|p_adj|adj_p|q|qval|q_val|perm_p|mwu_p)$"
+    r"|(?:_pval|_p_val|_pvalue|_fdr|_padj|_qval)$",
+    re.IGNORECASE,
+)
+_STAT_METRIC_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("NES", re.compile(r"\bNES\b|(?i:\bNormalized\s+Enrichment\s+Score\b)")),
+    ("T_STAT", re.compile(r"(?i:\bt[- ]?stat(?:istic)?\b)|(?<![A-Za-z0-9_])t\s*=\s*[-+]?\d")),
+    ("HAZARD_RATIO", re.compile(r"(?i:\bhazard\s+ratio\b)|\bHR\b(?=\s*[:=(]|$|\s)")),
+    ("ODDS_RATIO", re.compile(r"(?i:\bodds\s+ratio\b)|\b(?:aOR|mOR|OR)\s*[:=]\s*[-+]?\d")),
+    ("AUROC", re.compile(r"\bAUROC\b|\bAUC\b(?=\s*[:=(]|$|\s)")),
+)
+
+
+def _extract_literal_float_seq(node: ast.AST | None) -> list[float] | None:
+    """Extract a literal numeric list/tuple or `np.array([...])` sequence."""
+    if node is None:
+        return None
+    if isinstance(node, ast.Call) and _call_name(node) in ("array", "asarray", "float64", "float32") and node.args:
+        return _extract_literal_float_seq(node.args[0])
+    if isinstance(node, (ast.List, ast.Tuple)):
+        vals: list[float] = []
+        for el in node.elts:
+            v = _eval_num(el)
+            if v is None:
+                return None
+            vals.append(v)
+        return vals
+    return None
+
+
+def _is_hardcoded_stat_float_array(vals: list[float], *, is_stat_var: bool) -> bool:
+    if len(vals) < 3:
+        return False
+    non_int_count = sum(1 for v in vals if abs(v - round(v)) > 1e-6)
+    if non_int_count < 2:
+        return False
+    if not is_stat_var:
+        # Exclude RGB/RGBA [0..1] length 3-4
+        if len(vals) in (3, 4) and all(0.0 <= v <= 1.0 for v in vals):
+            return False
+        # Exclude standard strictly increasing quantile cutoffs in (0, 1)
+        if (
+            all(0.0 < v < 1.0 for v in vals)
+            and all(vals[i] < vals[i + 1] for i in range(len(vals) - 1))
+            and all(any(abs(v - q) < 1e-6 for q in _QUANTILE_GRID) for v in vals)
+        ):
+            return False
+    return True
+
+
+def _extract_pval_ident(node: ast.AST | None) -> str | None:
+    if node is None:
+        return None
+    if isinstance(node, ast.Name):
+        return node.id if _PVAL_IDENT_RE.search(node.id) else None
+    if isinstance(node, ast.Attribute):
+        return node.attr if _PVAL_IDENT_RE.search(node.attr) else None
+    if isinstance(node, ast.Subscript):
+        s = _eval_str(node.slice)
+        if s and _PVAL_IDENT_RE.search(s.strip()):
+            return s.strip()
+    return None
+
+
+def _detect_stat_metric_families(texts: list[tuple[int, str]]) -> dict[str, int]:
+    """Return mapping of detected incompatible metric family -> first line number."""
+    found: dict[str, int] = {}
+    for ln, txt in texts:
+        if not txt:
+            continue
+        for fam, pat in _STAT_METRIC_FAMILY_PATTERNS:
+            if fam not in found and pat.search(txt):
+                found[fam] = ln
+    return found
+
+
+def _has_comment_tag(lines: list[str], lineno: int, end_lineno: int | None, tag: str) -> bool:
+    end_ln = end_lineno or lineno
+    for idx in range(max(1, lineno - 1), min(len(lines), end_ln) + 1):
+        if tag in lines[idx - 1]:
+            return True
+    return False
+
+
+def _find_r_call_bodies(src: str, call_pattern: str) -> list[tuple[int, int, str]]:
+    """Find balanced `( ... )` bodies for R function calls, respecting quoted strings."""
+    out: list[tuple[int, int, str]] = []
+    n = len(src)
+    for m in re.finditer(call_pattern, src):
+        open_idx = src.find("(", m.start())
+        if open_idx < 0:
+            continue
+        depth = 1
+        i = open_idx + 1
+        in_quote: str | None = None
+        while i < n and depth > 0:
+            ch = src[i]
+            if in_quote is not None:
+                if ch == "\\" and i + 1 < n:
+                    i += 2
+                    continue
+                if ch == in_quote:
+                    in_quote = None
+            else:
+                if ch in ('"', "'"):
+                    in_quote = ch
+                elif ch == "(":
+                    depth += 1
+                elif ch == ")":
+                    depth -= 1
+                    if depth == 0:
+                        out.append((m.start(), open_idx + 1, src[open_idx + 1 : i]))
+                        break
+            i += 1
+    return out
+
+
 def _eval_num(node: ast.AST | None) -> float | None:
     """Safely evaluate a constant numeric AST expression without executing code."""
     if node is None:
@@ -463,6 +636,7 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
         }
 
     src = p.read_text(encoding="utf-8", errors="replace")
+    lines = src.splitlines()
     try:
         tree = ast.parse(src, filename=str(p))
     except SyntaxError as exc:
@@ -521,6 +695,14 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                 "x_unit01_line": None,
                 "yticks": None,
                 "xticks": None,
+                "has_overlay_points": False,
+                "boxplot_flier_clipped_line": None,
+                "boxplot_literal_vals": [],
+                "xlabel_texts": [],
+                "ylabel_texts": [],
+                "xtick_texts": [],
+                "ytick_texts": [],
+                "data_label_texts": [],
             },
         )
 
@@ -571,7 +753,77 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                 if ch in node.value:
                     all_math_glyphs.append((getattr(node, "lineno", 1), ch))
 
+        if isinstance(node, ast.Compare):
+            ln = getattr(node, "lineno", 1)
+            end_ln = getattr(node, "end_lineno", ln)
+            if not _has_comment_tag(lines, ln, end_ln, "# EXPLORATORY_TREND_THRESHOLD_DECLARED:"):
+                lhs_seq = [node.left, *node.comparators[:-1]]
+                for lhs_n, op, rhs_n in zip(lhs_seq, node.ops, node.comparators):
+                    if isinstance(op, (ast.Lt, ast.LtE)):
+                        ident = _extract_pval_ident(lhs_n)
+                        cutoff = _eval_num(rhs_n)
+                    elif isinstance(op, (ast.Gt, ast.GtE)):
+                        ident = _extract_pval_ident(rhs_n)
+                        cutoff = _eval_num(lhs_n)
+                    else:
+                        continue
+                    if ident is not None and cutoff is not None and 0.0500001 < cutoff <= 0.25:
+                        findings.append(
+                            {
+                                "rule_code": "RELAXED_PVAL_SIGNIFICANCE_COLORING",
+                                "severity": "CRITICAL",
+                                "line": ln,
+                                "file": p.name,
+                                "detail": (
+                                    f"Relaxed significance threshold ({ident} < {cutoff:g} > 0.05) used without "
+                                    f"'# EXPLORATORY_TREND_THRESHOLD_DECLARED:'"
+                                ),
+                            }
+                        )
+                        break
+
+        if isinstance(node, ast.AnnAssign) and node.value is not None:
+            ln = getattr(node, "lineno", 1)
+            end_ln = getattr(node, "end_lineno", ln)
+            if not _has_comment_tag(lines, ln, end_ln, "# SIMULATION_ONLY:"):
+                for tname in _collect_target_names(node.target):
+                    tl = tname.lower()
+                    if tl in _STAT_VAR_NAMES or any(tl.endswith("_" + s) for s in _STAT_VAR_NAMES):
+                        vals = _extract_literal_float_seq(node.value)
+                        if vals is not None and _is_hardcoded_stat_float_array(vals, is_stat_var=True):
+                            findings.append(
+                                {
+                                    "rule_code": "HARDCODED_PLOT_STAT_ARRAY",
+                                    "severity": "CRITICAL",
+                                    "line": ln,
+                                    "file": p.name,
+                                    "detail": f"Hardcoded statistical float array assigned to '{tname}' without '# SIMULATION_ONLY:'",
+                                }
+                            )
+
         if isinstance(node, ast.Assign):
+            ln_assign = getattr(node, "lineno", 1)
+            end_ln_assign = getattr(node, "end_lineno", ln_assign)
+            if not _has_comment_tag(lines, ln_assign, end_ln_assign, "# SIMULATION_ONLY:"):
+                for tgt in node.targets:
+                    for tname in _collect_target_names(tgt):
+                        tl = tname.lower()
+                        if tl in _EXCLUDED_ARRAY_NAMES or any(
+                            excl in tl for excl in ("ratio", "tick", "lim", "quantile", "color", "rgb", "figsize", "bbox")
+                        ):
+                            continue
+                        if tl in _STAT_VAR_NAMES or any(tl.endswith("_" + s) for s in _STAT_VAR_NAMES):
+                            vals = _extract_literal_float_seq(node.value)
+                            if vals is not None and _is_hardcoded_stat_float_array(vals, is_stat_var=True):
+                                findings.append(
+                                    {
+                                        "rule_code": "HARDCODED_PLOT_STAT_ARRAY",
+                                        "severity": "CRITICAL",
+                                        "line": ln_assign,
+                                        "file": p.name,
+                                        "detail": f"Hardcoded statistical float array assigned to '{tname}' without '# SIMULATION_ONLY:'",
+                                    }
+                                )
             if isinstance(node.value, ast.Call) and _call_name(node.value) in (
                 "subplots",
                 "add_subplot",
@@ -727,7 +979,37 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                 text_call_weights.append((ln, False, False))
 
         # Statistical graphics state per (scope, axis)
-        st = _get_ax(scope, recv)
+        eff_recv = recv
+        if "ax" in kw:
+            try:
+                eff_recv = ast.unparse(kw["ax"])
+            except Exception:
+                eff_recv = recv
+        st = _get_ax(scope, eff_recv)
+        end_ln_call = getattr(node, "end_lineno", ln)
+
+        if fn in ("bar", "barh", "scatter", "errorbar", "boxplot") and not _has_comment_tag(
+            lines, ln, end_ln_call, "# SIMULATION_ONLY:"
+        ):
+            pos_limit = 1 if fn == "boxplot" else 2
+            data_nodes: list[ast.AST] = list(node.args[:pos_limit])
+            for dk in ("height", "width", "x", "y", "yerr", "xerr"):
+                if dk in kw:
+                    data_nodes.append(kw[dk])
+            for dn in data_nodes:
+                vals = _extract_literal_float_seq(dn)
+                if vals is not None and _is_hardcoded_stat_float_array(vals, is_stat_var=False):
+                    findings.append(
+                        {
+                            "rule_code": "HARDCODED_PLOT_STAT_ARRAY",
+                            "severity": "CRITICAL",
+                            "line": ln,
+                            "file": p.name,
+                            "detail": f"Hardcoded float data array passed directly to .{fn}() without '# SIMULATION_ONLY:'",
+                        }
+                    )
+                    break
+
         if fn in ("inset_axes", "subplot_mosaic"):
             has_split_or_inset = True
         if fn == "subplots":
@@ -762,8 +1044,28 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
             st["bar_has_err"] = True
             st["has_points_or_lines"] = True
             has_ci_geom = True
-        elif fn in ("scatter", "plot", "boxplot", "violinplot", "stripplot", "swarmplot"):
+        elif fn in ("scatter", "plot", "boxplot", "bxp", "violinplot", "stripplot", "swarmplot"):
             st["has_points_or_lines"] = True
+            if fn in ("scatter", "stripplot", "swarmplot"):
+                st["has_overlay_points"] = True
+            if fn in ("boxplot", "bxp"):
+                showfliers_n = kw.get("showfliers")
+                fliersize_v = _eval_num(kw.get("fliersize"))
+                if (isinstance(showfliers_n, ast.Constant) and showfliers_n.value is False) or (
+                    fliersize_v is not None and fliersize_v <= 0.0
+                ):
+                    if st["boxplot_flier_clipped_line"] is None:
+                        st["boxplot_flier_clipped_line"] = ln
+                bx_arg = kw.get("x") or (node.args[0] if node.args else None)
+                if bx_arg is not None:
+                    seq = _extract_literal_float_seq(bx_arg)
+                    if seq:
+                        st["boxplot_literal_vals"].extend(seq)
+                    elif isinstance(bx_arg, (ast.List, ast.Tuple)):
+                        for sub in bx_arg.elts:
+                            sub_seq = _extract_literal_float_seq(sub)
+                            if sub_seq:
+                                st["boxplot_literal_vals"].extend(sub_seq)
             if fn == "plot" and not ("marker" in kw or (len(node.args) >= 3 and "o" in (_eval_str(node.args[2]) or ""))):
                 has_ci_geom = True
         elif fn in ("twinx", "twiny"):
@@ -793,28 +1095,44 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                 st["xlim"] = (lo, hi, ln)
             if "ylabel" in kw:
                 ys = _eval_str(kw["ylabel"]) or ""
+                if ys:
+                    st["ylabel_texts"].append((ln, ys))
                 if "%" in ys or "percent" in ys.lower():
                     st["y_pct_line"] = ln
                 if "[0, 1]" in ys or "[0,1]" in ys:
                     st["y_unit01_line"] = ln
             if "xlabel" in kw:
                 xs = _eval_str(kw["xlabel"]) or ""
+                if xs:
+                    st["xlabel_texts"].append((ln, xs))
                 if "%" in xs or "percent" in xs.lower():
                     st["x_pct_line"] = ln
                 if "[0, 1]" in xs or "[0,1]" in xs:
                     st["x_unit01_line"] = ln
+            if "xticklabels" in kw:
+                st["xtick_texts"].extend(_collect_strings(kw["xticklabels"]))
+            if "yticklabels" in kw:
+                st["ytick_texts"].extend(_collect_strings(kw["yticklabels"]))
         elif fn in ("set_ylabel", "ylabel") and node.args:
             ys = _eval_str(node.args[0]) or ""
+            if ys:
+                st["ylabel_texts"].append((ln, ys))
             if "%" in ys or "percent" in ys.lower():
                 st["y_pct_line"] = ln
             if "[0, 1]" in ys or "[0,1]" in ys:
                 st["y_unit01_line"] = ln
         elif fn in ("set_xlabel", "xlabel") and node.args:
             xs = _eval_str(node.args[0]) or ""
+            if xs:
+                st["xlabel_texts"].append((ln, xs))
             if "%" in xs or "percent" in xs.lower():
                 st["x_pct_line"] = ln
             if "[0, 1]" in xs or "[0,1]" in xs:
                 st["x_unit01_line"] = ln
+        elif fn in ("set_xticklabels", "xticklabels") and node.args:
+            st["xtick_texts"].extend(_collect_strings(node.args[0]))
+        elif fn in ("set_yticklabels", "yticklabels") and node.args:
+            st["ytick_texts"].extend(_collect_strings(node.args[0]))
         elif fn == "set_major_formatter" and node.args:
             fmt_s = ast.unparse(node.args[0])
             if "PercentFormatter" in fmt_s:
@@ -822,14 +1140,24 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                     _get_ax(scope, recv.rsplit(".yaxis", 1)[0])["y_pct_line"] = ln
                 elif ".xaxis" in recv:
                     _get_ax(scope, recv.rsplit(".xaxis", 1)[0])["x_pct_line"] = ln
-        elif fn in ("set_yticks", "yticks") and node.args:
-            seq = _eval_num_seq(node.args[0])
-            if seq is not None:
-                st["yticks"] = seq
-        elif fn in ("set_xticks", "xticks") and node.args:
-            seq = _eval_num_seq(node.args[0])
-            if seq is not None:
-                st["xticks"] = seq
+        elif fn in ("set_yticks", "yticks"):
+            if node.args:
+                seq = _eval_num_seq(node.args[0])
+                if seq is not None:
+                    st["yticks"] = seq
+            lbl_node = kw.get("labels") or (node.args[1] if len(node.args) >= 2 else None)
+            if lbl_node is not None:
+                st["ytick_texts"].extend(_collect_strings(lbl_node))
+        elif fn in ("set_xticks", "xticks"):
+            if node.args:
+                seq = _eval_num_seq(node.args[0])
+                if seq is not None:
+                    st["xticks"] = seq
+            lbl_node = kw.get("labels") or (node.args[1] if len(node.args) >= 2 else None)
+            if lbl_node is not None:
+                st["xtick_texts"].extend(_collect_strings(lbl_node))
+        elif fn in ("text", "annotate", "bar_label"):
+            st["data_label_texts"].extend(_collect_strings(node))
 
         if fn in _TEXT_PLOTTING_CALLS:
             for s_ln, s_val in _collect_strings(node):
@@ -1011,6 +1339,57 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                         "detail": f"Unit [0, 1] x-axis on {recv} has upper limit {x1} > 1.0 without capped ticks <= 1.0{scope_tag}",
                     }
                 )
+
+        if st["boxplot_flier_clipped_line"] is not None:
+            bx_ln = st["boxplot_flier_clipped_line"]
+            bx_vals = st["boxplot_literal_vals"]
+            bx_clipped_lim = False
+            if bx_vals and st["ylim"] is not None:
+                y0, y1, _ = st["ylim"]
+                lo_y = min(y0, y1) if (y0 is not None and y1 is not None) else y0
+                hi_y = max(y0, y1) if (y0 is not None and y1 is not None) else y1
+                if (lo_y is not None and min(bx_vals) < lo_y - 1e-6) or (hi_y is not None and max(bx_vals) > hi_y + 1e-6):
+                    bx_clipped_lim = True
+            if bx_vals and st["xlim"] is not None:
+                x0, x1, _ = st["xlim"]
+                lo_x = min(x0, x1) if (x0 is not None and x1 is not None) else x0
+                hi_x = max(x0, x1) if (x0 is not None and x1 is not None) else x1
+                if (lo_x is not None and min(bx_vals) < lo_x - 1e-6) or (hi_x is not None and max(bx_vals) > hi_x + 1e-6):
+                    bx_clipped_lim = True
+            if (not st["has_overlay_points"]) or bx_clipped_lim:
+                findings.append(
+                    {
+                        "rule_code": "SILENT_BOXPLOT_FLIER_CLIPPING",
+                        "severity": "CRITICAL",
+                        "line": bx_ln,
+                        "file": p.name,
+                        "detail": (
+                            f"Boxplot on {recv} hides outliers (showfliers=False/fliersize=0) without overlaid "
+                            f"scatter/stripplot/swarmplot points (or clips literal fliers){scope_tag}"
+                        ),
+                    }
+                )
+
+        for grp_name, grp_texts in (
+            ("x-axis", st["xlabel_texts"] + st["xtick_texts"]),
+            ("y-axis", st["ylabel_texts"] + st["ytick_texts"]),
+            ("data labels", st["data_label_texts"]),
+        ):
+            fams = _detect_stat_metric_families(grp_texts)
+            if len(fams) >= 2:
+                fam_names = sorted(fams.keys())
+                findings.append(
+                    {
+                        "rule_code": "MIXED_INCOMPATIBLE_STAT_AXIS",
+                        "severity": "CRITICAL",
+                        "line": min(fams.values()),
+                        "file": p.name,
+                        "detail": (
+                            f"Incompatible statistical metric families {fam_names} mixed on {recv} {grp_name}{scope_tag}"
+                        ),
+                    }
+                )
+                break
 
         if st["twinx_line"] is not None:
             findings.append(
@@ -1344,6 +1723,180 @@ def audit_r_plotting_script(path: str | Path, target_width_in: float = 9.2) -> d
                     "line": s_ln,
                     "file": p.name,
                     "detail": f"Internal audit token {tok_name!r} leaked into R plot string",
+                })
+                break
+
+    # 8. P9 statistical plotting honesty gates in R
+    hardcoded_r_lines: set[int] = set()
+    _r_stat_assign_re = re.compile(
+        r"\b(hrs|ors|aucs|aurocs|pvals|p_vals|fdrs|padj|qvals|nes|stat_vals|t_vals|z_vals|"
+        r"logfcs|log2fcs|betas|rhos|corrs|effs|ci_low|ci_high)\s*(?:<-|=)\s*c\(\s*"
+        r"([-+]?\d+(?:\.\d+)?(?:\s*,\s*[-+]?\d+(?:\.\d+)?)+)\s*\)",
+        re.IGNORECASE | re.DOTALL,
+    )
+    for m_sa in _r_stat_assign_re.finditer(src):
+        ln_num = src[: m_sa.start()].count("\n") + 1
+        end_ln = src[: m_sa.end()].count("\n") + 1
+        if _has_comment_tag(lines, ln_num, end_ln, "# SIMULATION_ONLY:"):
+            continue
+        nums: list[float] = []
+        for tok in m_sa.group(2).split(","):
+            try:
+                nums.append(float(tok.strip()))
+            except ValueError:
+                pass
+        if _is_hardcoded_stat_float_array(nums, is_stat_var=True):
+            hardcoded_r_lines.add(ln_num)
+            findings.append({
+                "rule_code": "HARDCODED_PLOT_STAT_ARRAY",
+                "severity": "CRITICAL",
+                "line": ln_num,
+                "file": p.name,
+                "detail": f"Hardcoded statistical float array assigned to '{m_sa.group(1)}' in R script without '# SIMULATION_ONLY:'",
+            })
+
+    _r_inline_vec_re = re.compile(
+        r"(?:([A-Za-z_][A-Za-z0-9_.]*)\s*=\s*)?\bc\(\s*([-+]?\d+(?:\.\d+)?(?:\s*,\s*[-+]?\d+(?:\.\d+)?)+)\s*\)"
+    )
+    _r_stat_col_names = _STAT_VAR_NAMES | {
+        "hr", "or", "auc", "auroc", "pval", "p_val", "fdr", "qval", "stat",
+        "t_val", "z_val", "logfc", "log2fc", "beta", "rho", "corr", "eff",
+    }
+    for m_iv in _r_inline_vec_re.finditer(src):
+        ln_num = src[: m_iv.start()].count("\n") + 1
+        if ln_num in hardcoded_r_lines:
+            continue
+        end_ln = src[: m_iv.end()].count("\n") + 1
+        if _has_comment_tag(lines, ln_num, end_ln, "# SIMULATION_ONLY:"):
+            continue
+        key_name = (m_iv.group(1) or "").strip().lower()
+        line_txt = lines[ln_num - 1] if 1 <= ln_num <= len(lines) else ""
+        if key_name in _EXCLUDED_ARRAY_NAMES or any(
+            skip in key_name for skip in ("ylim", "xlim", "limit", "expand", "break", "tick", "margin", "width", "height", "ratio", "quantile", "prob", "color", "colour", "fill", "rgb", "rgba")
+        ):
+            continue
+        if any(skip in line_txt.lower() for skip in ("ylim", "xlim", "limits", "expand", "breaks", "margin", "widths", "heights", "width_ratios", "height_ratios", "rgb(", "rgba(")):
+            continue
+        is_stat_k = key_name in _r_stat_col_names or any(key_name.endswith("_" + s) for s in _r_stat_col_names)
+        in_data_ctx = bool(
+            re.search(r"\b(?:data\.frame|tibble|geom_col|geom_bar|geom_point|geom_errorbar|geom_errorbarh|geom_boxplot)\b", line_txt)
+        )
+        if not (is_stat_k or in_data_ctx):
+            continue
+        nums_iv: list[float] = []
+        for tok in m_iv.group(2).split(","):
+            try:
+                nums_iv.append(float(tok.strip()))
+            except ValueError:
+                pass
+        if _is_hardcoded_stat_float_array(nums_iv, is_stat_var=is_stat_k):
+            hardcoded_r_lines.add(ln_num)
+            findings.append({
+                "rule_code": "HARDCODED_PLOT_STAT_ARRAY",
+                "severity": "CRITICAL",
+                "line": ln_num,
+                "file": p.name,
+                "detail": "Hardcoded float data vector in R plot/table call without '# SIMULATION_ONLY:'",
+            })
+
+    _r_pval_cmp_re = re.compile(
+        r"(?:[A-Za-z0-9_$.]*\b(?:p|pval|p_val|pvalue|p_value|fdr|bh_fdr|padj|p_adj|adj_p|q|qval|q_val|perm_p|mwu_p)\b"
+        r"|[A-Za-z0-9_$.]+[._](?:pval|p_val|pvalue|fdr|padj|qval))\s*<=?\s*(0\.\d+)"
+        r"|(0\.\d+)\s*>=?\s*(?:[A-Za-z0-9_$.]*\b(?:p|pval|p_val|pvalue|p_value|fdr|bh_fdr|padj|p_adj|adj_p|q|qval|q_val|perm_p|mwu_p)\b"
+        r"|[A-Za-z0-9_$.]+[._](?:pval|p_val|pvalue|fdr|padj|qval))",
+        re.IGNORECASE,
+    )
+    for idx_r, raw_ln in enumerate(lines, start=1):
+        if _has_comment_tag(lines, idx_r, idx_r, "# EXPLORATORY_TREND_THRESHOLD_DECLARED:"):
+            continue
+        code_ln = raw_ln.split("#", 1)[0]
+        if not code_ln.strip():
+            continue
+        for m_pc in _r_pval_cmp_re.finditer(code_ln):
+            val_s = m_pc.group(1) or m_pc.group(2)
+            if not val_s:
+                continue
+            try:
+                cutoff = float(val_s)
+            except ValueError:
+                continue
+            if 0.0500001 < cutoff <= 0.25:
+                findings.append({
+                    "rule_code": "RELAXED_PVAL_SIGNIFICANCE_COLORING",
+                    "severity": "CRITICAL",
+                    "line": idx_r,
+                    "file": p.name,
+                    "detail": (
+                        f"Relaxed R significance threshold (cutoff={cutoff:g} > 0.05) used without "
+                        f"'# EXPLORATORY_TREND_THRESHOLD_DECLARED:'"
+                    ),
+                })
+                break
+
+    if len(re.findall(r"\bggplot\s*\(", src)) > 1:
+        r_blocks_with_offsets: list[tuple[int, str]] = []
+        for m_blk in re.finditer(r"\bggplot\s*\(", src):
+            start_pos = m_blk.start()
+            r_blocks_with_offsets.append((start_pos, ""))
+        r_blocks: list[tuple[int, str]] = []
+        for b_i, (b_start, _) in enumerate(r_blocks_with_offsets):
+            b_end = r_blocks_with_offsets[b_i + 1][0] if b_i + 1 < len(r_blocks_with_offsets) else len(src)
+            r_blocks.append((b_start, src[b_start:b_end]))
+    else:
+        r_blocks = [(0, src)]
+
+    for blk_offset, blk_src in r_blocks:
+        for call_start, _, bx_body in _find_r_call_bodies(blk_src, r"\bgeom_boxplot\s*\("):
+            if re.search(
+                r"(?:outlier\.shape\s*=\s*(?:NA|NULL)|outlier\.size\s*=\s*0\b|outliers\s*=\s*FALSE\b)",
+                bx_body,
+            ) and not re.search(r"\bgeom_(?:jitter|point|beeswarm|sina|quasirandom)\s*\(", blk_src):
+                ln_num = src[: blk_offset + call_start].count("\n") + 1
+                findings.append({
+                    "rule_code": "SILENT_BOXPLOT_FLIER_CLIPPING",
+                    "severity": "CRITICAL",
+                    "line": ln_num,
+                    "file": p.name,
+                    "detail": "R geom_boxplot hides outliers (outlier.shape = NA) without overlaid geom_jitter/geom_point/geom_beeswarm/geom_sina",
+                })
+                break
+
+        # Mixed incompatible stat axis in R block (using balanced quote/paren scanner)
+        r_label_groups: list[list[tuple[int, str]]] = []
+        for call_start, _, body in _find_r_call_bodies(blk_src, r"\bscale_[xy]_[A-Za-z0-9_]+\s*\("):
+            base_ln = src[: blk_offset + call_start].count("\n") + 1
+            for _, _, vec_body in _find_r_call_bodies(body, r"\blabels\s*=\s*c\s*\("):
+                grp_s = [(base_ln, m_q.group(2)) for m_q in re.finditer(r'(["\'])((?:\\.|(?!\1).)*)\1', vec_body)]
+                if grp_s:
+                    r_label_groups.append(grp_s)
+        for call_start, _, body in _find_r_call_bodies(blk_src, r"\b(?:xlab|ylab)\s*\("):
+            base_ln = src[: blk_offset + call_start].count("\n") + 1
+            for m_q in re.finditer(r'(["\'])((?:\\.|(?!\1).)*)\1', body):
+                r_label_groups.append([(base_ln, m_q.group(2))])
+        for call_start, _, body in _find_r_call_bodies(blk_src, r"\blabs\s*\("):
+            base_ln = src[: blk_offset + call_start].count("\n") + 1
+            for axis_k in ("x", "y", "title"):
+                m_kv = re.search(rf"\b{axis_k}\s*=\s*([\"'])((?:\\.|(?!\1).)*)\1", body)
+                if m_kv:
+                    r_label_groups.append([(base_ln, m_kv.group(2))])
+        data_lbl_grp: list[tuple[int, str]] = []
+        for call_start, _, body in _find_r_call_bodies(blk_src, r"\b(?:geom_text|geom_text_repel|geom_label|annotate)\s*\("):
+            base_ln = src[: blk_offset + call_start].count("\n") + 1
+            for m_q in re.finditer(r'(["\'])((?:\\.|(?!\1).)*)\1', body):
+                if m_q.group(2) not in ("text", "label"):
+                    data_lbl_grp.append((base_ln, m_q.group(2)))
+        if data_lbl_grp:
+            r_label_groups.append(data_lbl_grp)
+
+        for grp in r_label_groups:
+            fams = _detect_stat_metric_families(grp)
+            if len(fams) >= 2:
+                findings.append({
+                    "rule_code": "MIXED_INCOMPATIBLE_STAT_AXIS",
+                    "severity": "CRITICAL",
+                    "line": min(fams.values()),
+                    "file": p.name,
+                    "detail": f"Incompatible statistical metric families {sorted(fams.keys())} mixed on same R plot axis",
                 })
                 break
 

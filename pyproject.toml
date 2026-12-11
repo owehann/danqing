@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "danqing"
-version = "1.4.0"
+version = "1.5.0"
 description = "Lossless Scientific Figure, Table & Manuscript Gatekeeper Studio, 3,434 Verified Palettes, OKLCH Style Engine, and 16-Tool MCP Server"
 readme = "README.md"
 license = { text = "Apache-2.0" }

@@ -16,8 +16,9 @@
   - Percentage (`%`) axes must stay strictly `<= 100%` (unit `[0, 1]` axes `<= 1.0`) unless ticks are explicitly capped.
   - Split or add an inset when dominant classes (`> 50%`) crush minor classes (`< 2%`).
   - Signed polar plots (`projection="polar"`) require explicit `set_rlim` and an `r = 0` reference ring.
-- **Full-Artist Zero Collision**:
+- **Full-Artist Zero Collision & v2.0 Live Vector Dead-Bolt**:
   - Run `danqing.mpl.check_figure_collisions(fig)` before `savefig` to verify zero overlaps across `Text`, `Legend`, `FancyBboxPatch` card borders (overflow), `PathCollection` dots, `BarContainer` bars, `LineCollection` errorbars, `Colorbar`, and `PolarAxes` titles.
+  - Export via `danqing.mpl.savefig_verified(...)` (`danqing.canvas_manifest.v2.0`) with `danqing.mpl.bind_claim(ax, ...)` so plotted `transData` vectors and limits are sealed against silent outlier clipping (`SILENT_OUTLIER_CLIPPING`), hardcoded stat vectors, relaxed `p < 0.10` significance coloring, unoverlaid `showfliers=False` boxplots, and mixed stat-metric axes.
 - **Glyph Fallback, Anti-Shrink-Pasting, Zero Audit-Jargon & Luminance Continuity**:
   - Put `DejaVu Sans` first in `font.sans-serif` when rendering Unicode math glyphs (`∥, ⊕, ⇒, ⊥`) to prevent `Arial` tofu boxes.
   - Never shrink-paste whole uncropped multi-panel rasters (`lateral_blank_frac <= 0.35`).

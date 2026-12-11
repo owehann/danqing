@@ -9,10 +9,13 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import re
 import statistics
 from pathlib import Path
 from typing import Any, Literal
+
+import numpy as np
 
 from .auto_repair import repair_figure_layout
 from .palettes import get_palette
@@ -129,6 +132,7 @@ def use(
 
 
 __all__ = [
+    "bind_claim",
     "check_figure_collisions",
     "export_r_ggplot_hook",
     "extract_figure_canvas_manifest",
@@ -137,6 +141,31 @@ __all__ = [
     "savefig_verified",
     "use",
 ]
+
+
+def bind_claim(
+    ax: Any,
+    claim_id: str,
+    *,
+    metric: str = "",
+    value: float | None = None,
+    p_value: float | None = None,
+    label: str = "",
+) -> dict[str, Any]:
+    """Attach a traceable ClaimHandle to a Matplotlib Axes for `danqing.canvas_manifest.v2.0`."""
+    handles = getattr(ax, "_danqing_claim_handles", None)
+    if not isinstance(handles, list):
+        handles = []
+        setattr(ax, "_danqing_claim_handles", handles)
+    handle: dict[str, Any] = {
+        "claim_id": str(claim_id).strip(),
+        "metric": str(metric),
+        "value": float(value) if value is not None else None,
+        "p_value": float(p_value) if p_value is not None else None,
+        "label": str(label),
+    }
+    handles.append(handle)
+    return handle
 
 
 def find_internal_jargon_hits(strings: list[str] | tuple[str, ...]) -> list[dict[str, Any]]:
@@ -155,6 +184,27 @@ def _canonical_manifest_sha256(payload: dict[str, Any]) -> str:
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _coerce_float_array(seq: Any, converter: Any | None = None) -> list[float] | None:
+    """Convert an axis data sequence (numeric or unit-converted categorical) to floats."""
+    try:
+        arr = np.asarray(seq, dtype=np.float64)
+        return [float(v) for v in arr.ravel()]
+    except (TypeError, ValueError):
+        if converter is not None:
+            try:
+                converted = converter(seq)
+                arr = np.asarray(converted, dtype=np.float64)
+                return [float(v) for v in arr.ravel()]
+            except Exception:
+                return None
+        return None
+
+
+def _clean_artist_label(artist: Any) -> str:
+    lbl = str(artist.get_label() if hasattr(artist, "get_label") else "") or ""
+    return "" if lbl.startswith("_") else lbl
+
+
 def extract_figure_canvas_manifest(
     fig: Any,
     *,
@@ -164,7 +214,10 @@ def extract_figure_canvas_manifest(
     nomenclature_profile: str | None = None,
     glossary: dict[str, str] | str | Path | None = None,
 ) -> dict[str, Any]:
-    """Extract live rendered Matplotlib text, projected font metrics, collisions, and species/jargon audits."""
+    """Extract live rendered Matplotlib text, projected font metrics, v2.0 vector geometries, collisions, and audits."""
+    from matplotlib.collections import PathCollection  # noqa: PLC0415
+    from matplotlib.container import BarContainer  # noqa: PLC0415
+
     fig.canvas.draw()
     fig_w_in = max(0.25, float(fig.get_size_inches()[0]))
     fig_h_in = max(0.25, float(fig.get_size_inches()[1]))
@@ -198,7 +251,11 @@ def extract_figure_canvas_manifest(
     if getattr(fig, "_suptitle", None) is not None:
         _add_artist("suptitle", fig._suptitle)
 
-    for ax in fig.get_axes():
+    axes_geometries: list[dict[str, Any]] = []
+    clipping_hits: list[dict[str, Any]] = []
+    all_claim_handles: list[dict[str, Any]] = []
+
+    for ax_index, ax in enumerate(fig.get_axes()):
         for role_attr, getter in (
             ("ax_title", getattr(ax, "title", None)),
             ("xlabel", ax.xaxis.get_label() if hasattr(ax, "xaxis") else None),
@@ -214,6 +271,257 @@ def extract_figure_canvas_manifest(
             _add_artist("legend_title", leg.get_title())
             for lt in leg.get_texts():
                 _add_artist("legend_text", lt)
+
+        # Skip invisible axes, colorbars, and zoom insets for v2.0 vector geometry & clipping
+        is_cbar = getattr(ax, "_colorbar", None) is not None or ax.get_label() == "<colorbar>"
+        is_zoom = bool(getattr(ax, "_danqing_zoom_inset", False))
+        if not ax.get_visible() or is_cbar or is_zoom:
+            continue
+
+        ax_strings: list[str] = []
+        for art in (
+            getattr(ax, "title", None),
+            ax.xaxis.get_label() if hasattr(ax, "xaxis") else None,
+            ax.yaxis.get_label() if hasattr(ax, "yaxis") else None,
+        ):
+            if art is not None and (not hasattr(art, "get_visible") or art.get_visible()):
+                s = str(art.get_text() if hasattr(art, "get_text") else "").strip()
+                if s:
+                    ax_strings.append(s)
+        for t in getattr(ax, "texts", []):
+            if (not hasattr(t, "get_visible") or t.get_visible()):
+                s = str(t.get_text() if hasattr(t, "get_text") else "").strip()
+                if s:
+                    ax_strings.append(s)
+        if leg is not None and (not hasattr(leg, "get_visible") or leg.get_visible()):
+            lt_title = leg.get_title()
+            if lt_title is not None and (not hasattr(lt_title, "get_visible") or lt_title.get_visible()):
+                s = str(lt_title.get_text() or "").strip()
+                if s:
+                    ax_strings.append(s)
+            for lt in leg.get_texts():
+                if not hasattr(lt, "get_visible") or lt.get_visible():
+                    s = str(lt.get_text() or "").strip()
+                    if s:
+                        ax_strings.append(s)
+
+        x_ticks = [
+            str(lbl.get_text() or "").strip()
+            for lbl in ax.get_xticklabels()
+            if (not hasattr(lbl, "get_visible") or lbl.get_visible()) and str(lbl.get_text() or "").strip()
+        ]
+        y_ticks = [
+            str(lbl.get_text() or "").strip()
+            for lbl in ax.get_yticklabels()
+            if (not hasattr(lbl, "get_visible") or lbl.get_visible()) and str(lbl.get_text() or "").strip()
+        ]
+
+        raw_xlim = ax.get_xlim()
+        raw_ylim = ax.get_ylim()
+        xlim = [float(raw_xlim[0]), float(raw_xlim[1])]
+        ylim = [float(raw_ylim[0]), float(raw_ylim[1])]
+        xscale = str(ax.get_xscale()) if hasattr(ax, "get_xscale") else "linear"
+        yscale = str(ax.get_yscale()) if hasattr(ax, "get_yscale") else "linear"
+
+        x_lo, x_hi = min(xlim[0], xlim[1]), max(xlim[0], xlim[1])
+        y_lo, y_hi = min(ylim[0], ylim[1]), max(ylim[0], ylim[1])
+        eps_x = 1e-6 * max(1.0, x_hi - x_lo)
+        eps_y = 1e-6 * max(1.0, y_hi - y_lo)
+
+        def _is_clipped(px: float, py: float) -> bool:
+            return (
+                (px < x_lo - eps_x)
+                or (px > x_hi + eps_x)
+                or (py < y_lo - eps_y)
+                or (py > y_hi + eps_y)
+            )
+
+        all_xs: list[float] = []
+        all_ys: list[float] = []
+        ax_clipped_count = 0
+        scatter_series: list[dict[str, Any]] = []
+        line_series: list[dict[str, Any]] = []
+        bar_series: list[dict[str, Any]] = []
+
+        # Scatter series (PathCollection strictly bound to ax.transData via offset_transform or transform)
+        for coll in getattr(ax, "collections", []):
+            if hasattr(coll, "get_visible") and not coll.get_visible():
+                continue
+            if not isinstance(coll, PathCollection):
+                continue
+            off_tr = coll.get_offset_transform()
+            col_tr = coll.get_transform()
+            if not (off_tr is ax.transData or col_tr is ax.transData):
+                continue
+            offsets = coll.get_offsets()
+            if offsets is None or len(offsets) == 0:
+                continue
+            try:
+                arr = np.asarray(offsets, dtype=np.float64)
+            except (TypeError, ValueError):
+                continue
+            if arr.ndim != 2 or arr.shape[1] < 2:
+                continue
+            pts = [
+                (float(row[0]), float(row[1]))
+                for row in arr
+                if math.isfinite(float(row[0])) and math.isfinite(float(row[1]))
+            ]
+            if not pts:
+                continue
+            xs_p = [p[0] for p in pts]
+            ys_p = [p[1] for p in pts]
+            all_xs.extend(xs_p)
+            all_ys.extend(ys_p)
+            clipped = sum(1 for px, py in pts if _is_clipped(px, py))
+            ax_clipped_count += clipped
+            scatter_series.append(
+                {
+                    "n_points": len(pts),
+                    "points": [[px, py] for px, py in pts[:5000]],
+                    "points_truncated": len(pts) > 5000,
+                    "x_min": min(xs_p),
+                    "x_max": max(xs_p),
+                    "y_min": min(ys_p),
+                    "y_max": max(ys_p),
+                    "clipped_count": clipped,
+                    "label": _clean_artist_label(coll),
+                }
+            )
+
+        # Line series (Line2D strictly bound to ax.transData; excludes axhline/axvline BlendedGenericTransform)
+        for line in getattr(ax, "lines", []):
+            if hasattr(line, "get_visible") and not line.get_visible():
+                continue
+            if line.get_transform() is not ax.transData:
+                continue
+            x_vals = _coerce_float_array(line.get_xdata(), ax.convert_xunits)
+            y_vals = _coerce_float_array(line.get_ydata(), ax.convert_yunits)
+            if not x_vals or not y_vals:
+                continue
+            pts = [
+                (px, py)
+                for px, py in zip(x_vals, y_vals)
+                if math.isfinite(px) and math.isfinite(py)
+            ]
+            if not pts:
+                continue
+            xs_l = [p[0] for p in pts]
+            ys_l = [p[1] for p in pts]
+            all_xs.extend(xs_l)
+            all_ys.extend(ys_l)
+            clipped = sum(1 for px, py in pts if _is_clipped(px, py))
+            ax_clipped_count += clipped
+            line_series.append(
+                {
+                    "n_points": len(pts),
+                    "points": [[px, py] for px, py in pts[:5000]],
+                    "points_truncated": len(pts) > 5000,
+                    "x_min": min(xs_l),
+                    "x_max": max(xs_l),
+                    "y_min": min(ys_l),
+                    "y_max": max(ys_l),
+                    "linestyle": str(line.get_linestyle()),
+                    "marker": str(line.get_marker()),
+                    "clipped_count": clipped,
+                    "label": _clean_artist_label(line),
+                }
+            )
+
+        # Bar series (BarContainer strictly bound to ax.transData)
+        for cont in getattr(ax, "containers", []):
+            if not isinstance(cont, BarContainer):
+                continue
+            patches = [r for r in cont.patches if (not hasattr(r, "get_visible") or r.get_visible())]
+            if not patches:
+                continue
+            if not all(r.get_data_transform() is ax.transData for r in patches):
+                continue
+            orientation = str(getattr(cont, "orientation", "vertical"))
+            values: list[float] = []
+            baselines: list[float] = []
+            bar_clipped = 0
+            for rect in patches:
+                rx = float(rect.get_x())
+                ry = float(rect.get_y())
+                rw = float(rect.get_width())
+                rh = float(rect.get_height())
+                if not (math.isfinite(rx) and math.isfinite(ry) and math.isfinite(rw) and math.isfinite(rh)):
+                    continue
+                x0, x1 = rx, rx + rw
+                y0, y1 = ry, ry + rh
+                all_xs.extend([x0, x1])
+                all_ys.extend([y0, y1])
+                if orientation == "horizontal":
+                    baselines.append(rx)
+                    values.append(rw)
+                    y_mid = ry + 0.5 * rh
+                    val_lo, val_hi = min(x0, x1), max(x0, x1)
+                    if (val_lo < x_lo - eps_x) or (val_hi > x_hi + eps_x) or (y_mid < y_lo - eps_y) or (y_mid > y_hi + eps_y):
+                        bar_clipped += 1
+                else:
+                    baselines.append(ry)
+                    values.append(rh)
+                    x_mid = rx + 0.5 * rw
+                    val_lo, val_hi = min(y0, y1), max(y0, y1)
+                    if (val_lo < y_lo - eps_y) or (val_hi > y_hi + eps_y) or (x_mid < x_lo - eps_x) or (x_mid > x_hi + eps_x):
+                        bar_clipped += 1
+            ax_clipped_count += bar_clipped
+            bar_series.append(
+                {
+                    "values": values,
+                    "orientation": orientation,
+                    "baselines": baselines,
+                    "has_errorbar": bool(getattr(cont, "errorbar", None) is not None),
+                    "clipped_count": bar_clipped,
+                    "label": _clean_artist_label(cont),
+                }
+            )
+
+        data_bounds: dict[str, float | None] = {
+            "x_min": min(all_xs) if all_xs else None,
+            "x_max": max(all_xs) if all_xs else None,
+            "y_min": min(all_ys) if all_ys else None,
+            "y_max": max(all_ys) if all_ys else None,
+        }
+
+        raw_claims = getattr(ax, "_danqing_claim_handles", None)
+        ax_claims = [dict(h) for h in raw_claims] if isinstance(raw_claims, list) else []
+        for h in ax_claims:
+            all_claim_handles.append({"ax_index": ax_index, **h})
+
+        if ax_clipped_count > 0:
+            clipping_hits.append(
+                {
+                    "ax_index": ax_index,
+                    "clipped_points_count": ax_clipped_count,
+                    "xlim": xlim,
+                    "ylim": ylim,
+                    "data_bounds": data_bounds,
+                    "detail": (
+                        f"Axes[{ax_index}] clips {ax_clipped_count} plotted data point(s) outside "
+                        f"xlim={xlim}, ylim={ylim} (data_bounds={data_bounds})"
+                    ),
+                }
+            )
+
+        axes_geometries.append(
+            {
+                "ax_index": ax_index,
+                "ax_strings": ax_strings,
+                "tick_labels": {"x": x_ticks, "y": y_ticks},
+                "xlim": xlim,
+                "ylim": ylim,
+                "xscale": xscale,
+                "yscale": yscale,
+                "scatter_series": scatter_series,
+                "line_series": line_series,
+                "bar_series": bar_series,
+                "data_bounds": data_bounds,
+                "clipped_points_count": ax_clipped_count,
+                "claim_handles": ax_claims,
+            }
+        )
 
     for fl in getattr(fig, "legends", []):
         _add_artist("legend_title", fl.get_title())
@@ -253,7 +561,7 @@ def extract_figure_canvas_manifest(
     )
 
     manifest: dict[str, Any] = {
-        "schema_version": "danqing.canvas_manifest.v1.0",
+        "schema_version": "danqing.canvas_manifest.v2.0",
         "slide_num": slide_num,
         "fig_width_in": round(fig_w_in, 4),
         "fig_height_in": round(fig_h_in, 4),
@@ -268,6 +576,9 @@ def extract_figure_canvas_manifest(
         "internal_jargon_hits": internal_jargon_hits,
         "species_ortholog_hits": species_ortholog_hits,
         "collision_report": collision_report,
+        "axes_geometries": axes_geometries,
+        "clipping_hits": clipping_hits,
+        "claim_handles": all_claim_handles,
     }
     if nomenclature_report is not None:
         manifest["nomenclature_report"] = nomenclature_report
@@ -288,6 +599,7 @@ def savefig_verified(
     slide_num: int | None = None,
     nomenclature_profile: str | None = None,
     glossary: dict[str, str] | str | Path | None = None,
+    allow_axis_clipping: bool = False,
     **savefig_kwargs: Any,
 ) -> dict[str, Any]:
     """Audit live Matplotlib canvas before saving; optionally auto-repair layout & emit `<out>.canvas.json`."""
@@ -321,6 +633,11 @@ def savefig_verified(
     if manifest["collision_report"].get("collision_count", 0) > 0:
         first_c = manifest["collision_report"]["collisions"][0]
         blocking_errors.append(f"Artist collision ({first_c.get('rule')}): {first_c.get('detail')}")
+    if not allow_axis_clipping and manifest.get("clipping_hits"):
+        first_clip = manifest["clipping_hits"][0]
+        blocking_errors.append(
+            f"SILENT_OUTLIER_CLIPPING: {first_clip.get('detail', 'Plotted data points clipped outside axis limits')}"
+        )
     min_obs = manifest["min_eff_pt_observed"]
     if min_obs is not None and min_obs < float(min_eff_pt) - 1e-6:
         blocking_errors.append(

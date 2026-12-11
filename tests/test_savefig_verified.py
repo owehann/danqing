@@ -29,7 +29,7 @@ def test_savefig_verified_writes_canvas_manifest_for_clean_figure(tmp_path: Path
     manifest_file = tmp_path / "clean_slide.png.canvas.json"
     assert manifest_file.exists()
     loaded = json.loads(manifest_file.read_text(encoding="utf-8"))
-    assert loaded["schema_version"] == "danqing.canvas_manifest.v1.0"
+    assert loaded["schema_version"] == "danqing.canvas_manifest.v2.0"
     assert loaded["slide_num"] == 12
     assert loaded["strict_passed"] is True
     assert "Human TCGA-LIHC Cohort Validation" in loaded["canvas_strings"]
