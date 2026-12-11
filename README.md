@@ -66,19 +66,26 @@ Scientists and students shouldn't lose hours tweaking hex codes, re-running plot
 
 ---
 
-## What's New in v1.3.0 — R + Python Closed-Loop Auto-Repair, Hybrid Mechanism Schematics, Micro-Graphic Tables & SciTruth-Visual-Bench v2.0
+## What's New in v1.4.0 — Zero-Staging Multimodal Repair, Live Nano Banana 3 Sprites & Gold Classic 20K
 
 <div align="center">
-  <img src="./assets/scitruth_visual_bench_v2_showcase.png" alt="SciTruth-Visual-Bench v2.0 Automated Audit Showcase — Before vs After (Danqing v1.3.0)" width="880" />
+  <img src="./assets/scitruth_visual_bench_v2_showcase.png" alt="SciTruth-Visual-Bench v2.0 Zero-Staging Automated Audit Showcase — Before vs After (Danqing v1.4.0)" width="880" />
 </div>
 
 <br/>
 
-- **Closed-Loop R (`ggplot2`) & Python (`matplotlib`) Auto-Repair (`script_repair.py` + `svg_canvas_forensics.py`)**: Detects projected font floor violations (`< 7.0 pt`), multi-`<tspan>` text collisions, outlined SVG glyph overlaps, raw snake-case variable labels (`decodeification`), statistical honesty triggers, and `APCA < 45` contrast issues via vector/PDF canvas forensics and iteratively repairs the source plotting script.
-- **Hybrid Vector + Sprite Mechanism Schematics (`schematic_engine.py`)**: Validates biological circuit JSON graphs, binds entity colors from the default registry (`APCA >= 45`), supports optional **Nano Banana 3** raster sprite generation (with deterministic vector fallbacks), and renders collision-free layered SVG circuits.
-- **Micro-Graphic Three-Line Tables (`table_micrographics.py`)**: Compiles SVG, LaTeX (`booktabs` + `tikz`), and `.docx` three-line tables embedding inline `ci_forest` odds-ratio intervals, `progress_bar` score tracks, and `quantile_heatcell` tiles.
-- **Deliverable Profiles & 3-Slide Prototype Gate (`deliverable_router.py`)**: Routes outputs across `P1–P5` profiles (`P1_REPRO_AUDIT`, `P2_EXECUTIVE_KEYNOTE`, `P3_JOURNAL_PRINT_FIG`, `P4_FULL_MANUSCRIPT`, `P5_FAST_EXPLORATION`) and gates prototype slide decks before full deck compilation.
-- **20-Case `SciTruth-Visual-Bench v2.0` (`benchmarks/scitruth_visual_bench_20.py`)**: Across 20 public cases (`8` R `ggplot2`, `8` Python `matplotlib`, `2` hybrid schematics, `2` micro-graphic tables), deterministic pass rates improve from **`0.25 -> 1.00`** (zero-collision) and **`0.00 -> 1.00`** (statistical honesty, variable de-codeification, entity color consistency `APCA >= 45`, and projected font floor `>= 7.0 pt`). Paired live evaluation via **Google Gemini 4 (`Carbon / Neon / Hydrogen`) + Nano Banana 3** (`gemini-4-neon`, `4/4` win rate across all 4 modalities) improves mean publication readiness from **`2.875 -> 7.575 / 10`** (R Paired Slope `3.5 -> 7.0`, Python Spatial Map `2.0 -> 9.3`, Hybrid Schematic `3.0 -> 7.0`, Micro-Graphic Table `3.0 -> 7.0`) at **`$0.014261` (`~$0.015/paper`)**.
+- **R + Python Statistical Honesty Auditors & Multimodal Closed-Loop Repair (`visual_hygiene.py` + `script_repair.py`)**: Detects small-N naked bar plots (`N <= 30`), truncated non-zero bar baselines, dominant-class compression (`> 50%` crushing `< 5%` minor subsets), dual y-axes (`sec.axis` / `twinx`), and forest plots missing CI bars across both R (`audit_r_plotting_script`) and Python (`audit_plotting_script`). Sends rendered PNGs + source code + deterministic SVG/honesty/VLM diagnostics to **Google Gemini 4 (`gemini-4-neon`)** with strict data-preservation rollback guards (`_verify_data_preservation`) and bundle-to-script synthesis (`compile_figure_script_from_bundle` via `gemini-4-carbon`).
+- **Live Zero-Text Biological Sprite Pipeline & Hybrid Schematics (`schematic_engine.py`)**: Generates isolated biological icons via **Nano Banana 3 (`gemini-nano-banana-3`, fallback `gemini-3-pro-image`)**, removes perimeter background pixels via Euclidean alpha matting (`256 × 256` RGBA PNG), verifies zero text leakage via **`gemini-4-hydrogen`**, caches sprites by SHA-256 hash, and routes tier-skipping causal edges cleanly beneath node boxes.
+- **Automated Table Normalization (`table_micrographics.py`)**: Converts raw CSV/JSON summary tables into three-line SVG, LaTeX (`booktabs` + `tikz`), and `.docx` tables with inline `ci_forest`, `progress_bar`, and `quantile_heatcell` graphics (`normalize_raw_table_to_micrographic_spec`).
+- **Zero-Staging 20-Case `SciTruth-Visual-Bench v2.0` (`benchmarks/scitruth_visual_bench_20.py`)**: Evaluates 20 distinct flawed R (`8`), Python (`8`), schematic (`2`), and table (`2`) inputs where every `After` output is produced purely by automated Danqing pipelines under identical Before/After deterministic grading (`evaluate_case_deterministically`):
+  - Zero-collision rate: **`0.30 -> 0.85`** (`17/20`)
+  - Statistical honesty rate: **`0.40 -> 0.95`** (`19/20`)
+  - Projected font floor (`>= 7.0 pt`): **`0.20 -> 0.95`** (`19/20`)
+  - Variable de-codeification rate: **`0.00 -> 0.90`** (`18/20`)
+  - Entity color consistency (`ENTITY_COLOR_REGISTRY` + `APCA >= 45`): **`0.65 -> 1.00`** (`20/20`)
+  - Strict overall pass rate: **`0.00 -> 0.85`** (`17/20`)
+  - Blinded A/B `gemini-4-neon` comparative evaluation: **`20/20` wins**, improving mean score from **`2.15 -> 9.29 / 10`**, with realistic projected full-manuscript cost **`~$0.202 / paper`** (6 figures + 2 tables + VLM audits).
+- **Reproducible `Gold Classic 20K` Dataset (`benchmarks/gold_classic_20k/`)**: Packages the compressed `20,000`-PMCID open-access manifest (`>= 137` citations each, `0` split overlap across `LEARN_16000 / DEV_2000 / VAL_2000`) aligned with empirical norms across **`98,606` figures** (`15,933` TCGA figures) via `verify_gold_classic_20k.py`.
 
 ---
 
@@ -126,7 +133,7 @@ Click **Manuscript Match (`论文配色定调`)** in the studio sidebar to selec
 
 ## 🤖 Agent Plugin, CLI, Native Plot Hooks & CI Action
 
-Danqing (`v1.3.0`) ships as a **Google Antigravity Plugin** ([`plugin.json`](./plugin.json) + [`mcp_config.json`](./mcp_config.json) + [`skills/danqing/SKILL.md`](./skills/danqing/SKILL.md)), a **16-tool MCP server** (`danqing-mcp` / `python -m danqing.mcp_server`), a **10-subcommand CLI** (`danqing inspect`, `recolor`, `compile-layout`, `audit-table`, `audit-cross-modal`, `audit-manuscript`, `compile-manuscript`, `verify-cert`, `audit-visual`, `audit-vlm`), Matplotlib/`ggplot2` hooks, and a reusable GitHub CI Action ([`action.yml`](./action.yml)):
+Danqing (`v1.4.0`) ships as a **Google Antigravity Plugin** ([`plugin.json`](./plugin.json) + [`mcp_config.json`](./mcp_config.json) + [`skills/danqing/SKILL.md`](./skills/danqing/SKILL.md)), a **16-tool MCP server** (`danqing-mcp` / `python -m danqing.mcp_server`), a **10-subcommand CLI** (`danqing inspect`, `recolor`, `compile-layout`, `audit-table`, `audit-cross-modal`, `audit-manuscript`, `compile-manuscript`, `verify-cert`, `audit-visual`, `audit-vlm`), Matplotlib/`ggplot2` hooks, and a reusable GitHub CI Action ([`action.yml`](./action.yml)):
 
 ### 16 Deterministic MCP Tools (`danqing_mcp`)
 - **Figure & Style Engine**: `danqing_open_studio`, `danqing_inspect_figure`, `danqing_match_manuscript_palettes`, `danqing_recolor_figure` (`APCA >= 45`, `4 × 4 pt` micro-apertures, `/DqPT*` & `/DqDS*`, gated Rank-2 `O7` fluorescence LUT), `danqing_list_styles`, `danqing_list_palettes`, `danqing_app_preview`, `danqing_app_export`
@@ -161,7 +168,7 @@ Created and maintained by **Xinyin Han** ([@owehann](https://github.com/owehann)
   author       = {Han, Xinyin},
   title        = {{Danqing: Lossless Scientific Figure, Table \& Manuscript Gatekeeper Studio}},
   year         = {2026},
-  version      = {1.3.0},
+  version      = {1.4.0},
   url          = {https://github.com/owehann/danqing},
   license      = {Apache-2.0}
 }

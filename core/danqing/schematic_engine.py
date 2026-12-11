@@ -514,11 +514,19 @@ def auto_normalize_mechanism_graph(
         re.IGNORECASE,
     )
 
-    def _clean_txt(val: Any) -> str:
+    def _clean_txt(val: Any, *, title_case: bool = False) -> str:
         s = stage_re.sub("", str(val or "").strip())
         for tok in re.findall(r"\b[A-Za-z][A-Za-z0-9]*_[A-Za-z0-9_]+\b", s):
             s = s.replace(tok, _humanize_identifier(tok, active_glossary))
         s = s.replace("->", "→").replace(">=", "≥").replace("<=", "≤")
+        if title_case and s:
+            words = []
+            for w in s.split():
+                if any(c.isupper() for c in w) or len(w) <= 2:
+                    words.append(w)
+                else:
+                    words.append(w[0].upper() + w[1:])
+            s = " ".join(words)
         return s.strip()
 
     norm_nodes: list[dict[str, Any]] = []
@@ -548,7 +556,7 @@ def auto_normalize_mechanism_graph(
 
     return {
         **raw_graph,
-        "title": _clean_txt(raw_graph.get("title")),
+        "title": _clean_txt(raw_graph.get("title"), title_case=True),
         "nodes": norm_nodes,
         "edges": norm_edges,
     }
@@ -587,42 +595,47 @@ def render_mechanism_schematic_svg(
         by_tier[nd["tier"]].append(nd)
 
     max_rows = max((len(v) for v in by_tier.values()), default=1)
+    node_tier_by_id = {nd["id"]: nd["tier"] for nd in nodes}
+    has_skip_edges = any(
+        abs(node_tier_by_id.get(ed["target"], 0) - node_tier_by_id.get(ed["source"], 0)) > 1
+        for ed in edges
+    )
     w_pt = float(width_in) * 72.0
+    pad_x = 20.0
+    top_title_h = 36.0 if validated["title"] else 14.0
+    bottom_pad = 54.0 if has_skip_edges else 20.0
     if height_in is None:
-        h_pt = max(210.0, 74.0 + max_rows * 86.0)
+        h_pt = max(210.0, 74.0 + max_rows * 86.0 + (36.0 if has_skip_edges else 0.0))
         height_in = h_pt / 72.0
     else:
         h_pt = float(height_in) * 72.0
-
-    pad_x = 10.0
-    top_title_h = 34.0 if validated["title"] else 14.0
-    bottom_pad = 16.0
-    usable_w = w_pt - 2.0 * pad_x
     usable_h = h_pt - top_title_h - bottom_pad
 
     n_tiers = len(tiers)
     card_h = 66.0
 
-    # Compute per-node horizontal box width with generous breathing room, then balance inter-tier arrow gutters
+    # Compute per-node horizontal box width with generous breathing room, then expand canvas if multi-tier labels require wider gutters
     node_want_w: dict[str, float] = {}
     col_w: dict[int, float] = {}
     for t_val in tiers:
         max_w_t = 122.0
         for nd in by_tier[t_val]:
-            want_w = max(122.0, len(nd["label"]) * 7.2 + 28.0)
+            want_w = max(122.0, len(nd["label"]) * 7.2 + 30.0)
             node_want_w[nd["id"]] = want_w
             if want_w > max_w_t:
                 max_w_t = want_w
         col_w[t_val] = max_w_t
 
-    min_gutter = 48.0 if n_tiers > 1 else 0.0
+    max_edge_lbl_w = max((len(ed["label"]) * 0.56 * font_pt + 18.0 for ed in edges if ed.get("label")), default=52.0)
+    min_gutter = max(56.0, max_edge_lbl_w) if n_tiers > 1 else 0.0
+    required_w_pt = 2.0 * pad_x + sum(col_w.values()) + min_gutter * max(0, n_tiers - 1)
+    if required_w_pt > w_pt:
+        w_pt = required_w_pt
+        width_in = w_pt / 72.0
+    usable_w = w_pt - 2.0 * pad_x
+
     if n_tiers > 1:
-        max_box_total = max(82.0 * n_tiers, usable_w - min_gutter * (n_tiers - 1))
-        total_col_w = sum(col_w.values())
-        if total_col_w > max_box_total and total_col_w > 0.0:
-            scale_f = max_box_total / total_col_w
-            col_w = {t_val: max(82.0, col_w[t_val] * scale_f) for t_val in tiers}
-        gutter = max(16.0, (usable_w - sum(col_w.values())) / float(n_tiers - 1))
+        gutter = max(min_gutter, (usable_w - sum(col_w.values())) / float(n_tiers - 1))
     else:
         col_w[tiers[0]] = min(col_w[tiers[0]], usable_w)
         gutter = 0.0
@@ -715,11 +728,38 @@ def render_mechanism_schematic_svg(
             f'{html.escape(nd["label"])}</text>'
         )
 
-    # Render causal edges strictly in inter-card gutter with optional label cleanly offset above the curve
+    # Render causal edges: adjacent-tier straight gutter edges vs lower-arc routing for tier-skipping edges
+    skip_idx = 0
+    max_card_y1 = max((p["y1"] for p in pos_map.values()), default=h_pt - bottom_pad)
     for e_idx, ed in enumerate(edges):
         sp = pos_map[ed["source"]]
         dp = pos_map[ed["target"]]
+        s_tier = node_tier_by_id.get(ed["source"], 0)
+        d_tier = node_tier_by_id.get(ed["target"], 0)
         rel = ed["relation"]
+        stroke = "#C85A53" if rel == "inhibits" else ("#64748B" if rel == "hypothesis" else "#1F2937")
+        dash = ' stroke-dasharray="4,3"' if rel == "hypothesis" else ""
+        marker = "url(#arrow-inh)" if rel == "inhibits" else ("url(#arrow-hyp)" if rel == "hypothesis" else "url(#arrow-act)")
+
+        if abs(d_tier - s_tier) > 1:
+            # Route cleanly beneath all node boxes so intermediate tiers are never crossed
+            arc_y = max_card_y1 + 24.0 + skip_idx * 18.0
+            skip_idx += 1
+            sx, sy = sp["cx"], sp["y1"] + 2.0
+            dx, dy = dp["cx"], dp["y1"] + 3.0
+            mx = 0.5 * (sx + dx)
+            svg_parts.append(
+                f'<path d="M {sx:.2f} {sy:.2f} C {sx:.2f} {arc_y:.2f}, {dx:.2f} {arc_y:.2f}, {dx:.2f} {dy:.2f}" '
+                f'fill="none" stroke="{stroke}" stroke-width="1.35"{dash} marker-end="{marker}"/>'
+            )
+            if ed["label"]:
+                svg_parts.append(
+                    f'<text x="{mx:.2f}" y="{arc_y + 11.0:.2f}" font-family="Arial, Helvetica, sans-serif" '
+                    f'font-size="{font_pt:.1f}pt" fill="{stroke}" text-anchor="middle">'
+                    f'{html.escape(ed["label"])}</text>'
+                )
+            continue
+
         if sp["cx"] < dp["cx"] - 5.0:
             sx, sy = sp["x1"] + 2.0, sp["cy"]
             dx, dy = dp["x0"] - 3.0, dp["cy"]
@@ -733,16 +773,13 @@ def render_mechanism_schematic_svg(
 
         mx = 0.5 * (sx + dx)
         my = 0.5 * (sy + dy)
-        stroke = "#C85A53" if rel == "inhibits" else ("#64748B" if rel == "hypothesis" else "#1F2937")
-        dash = ' stroke-dasharray="4,3"' if rel == "hypothesis" else ""
-        marker = "url(#arrow-inh)" if rel == "inhibits" else ("url(#arrow-hyp)" if rel == "hypothesis" else "url(#arrow-act)")
         svg_parts.append(
             f'<path d="M {sx:.2f} {sy:.2f} C {mx:.2f} {sy:.2f}, {mx:.2f} {dy:.2f}, {dx:.2f} {dy:.2f}" '
             f'fill="none" stroke="{stroke}" stroke-width="1.35"{dash} marker-end="{marker}"/>'
         )
         if ed["label"]:
             # Offset edge label safely clear of arrow path
-            ly = my - 8.5 if (e_idx % 2 == 0) else my + 13.5
+            ly = my - 10.5 if (e_idx % 2 == 0) else my + 15.0
             svg_parts.append(
                 f'<text x="{mx:.2f}" y="{ly:.2f}" font-family="Arial, Helvetica, sans-serif" '
                 f'font-size="{font_pt:.1f}pt" fill="{stroke}" text-anchor="middle">'

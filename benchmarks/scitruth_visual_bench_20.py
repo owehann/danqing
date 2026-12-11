@@ -120,6 +120,9 @@ def _check_svg_color_consistency_apca45(svg_path: Path, entity_registry: dict[st
     low_contrast_non_tint: list[str] = []
     for hx in chromatic:
         rgb = hex_to_srgb01(hx)
+        # Skip achromatic structural grays (e.g., Matplotlib #BBBBBB gridlines/spines)
+        if (max(rgb) - min(rgb)) < 0.02:
+            continue
         lum_approx = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
         if lum_approx < 0.78:
             ap = abs(apca_contrast(rgb, hex_to_srgb01("#FFFFFF")))
@@ -271,6 +274,7 @@ p <- ggplot(agg, aes(x = timepoint, y = cd8_tem_pct, fill = arm)) +
   labs(title = "Stage 1B Controls: CD8_Tem_GZMB", x = "clinical_timepoint", y = "mean_gain_R2") +
   theme_gray(base_size = 5.2)
 grDevices::svg(paste0(out_stem, ".svg"), width = 4.8, height = 3.4); print(p); grDevices::dev.off()
+grDevices::pdf(paste0(out_stem, ".pdf"), width = 4.8, height = 3.4); print(p); grDevices::dev.off()
 ggsave(paste0(out_stem, ".png"), plot = p, width = 4.8, height = 3.4, dpi = 220, bg = "#FFFFFF")
 ''',
     )
@@ -295,6 +299,7 @@ p <- ggplot(df, aes(x = odds_ratio, y = pathway_name)) +
   labs(title = "Stage 2: pathway_odds_ratio", x = "Odds Ratio", y = "pathway_name") +
   theme_minimal(base_size = 5.4)
 grDevices::svg(paste0(out_stem, ".svg"), width = 5.2, height = 3.3); print(p); grDevices::dev.off()
+grDevices::pdf(paste0(out_stem, ".pdf"), width = 5.2, height = 3.3); print(p); grDevices::dev.off()
 ggsave(paste0(out_stem, ".png"), plot = p, width = 5.2, height = 3.3, dpi = 220, bg = "#FFFFFF")
 ''',
     )
@@ -317,6 +322,7 @@ p <- ggplot(df, aes(x = pathway, y = cell_type, size = abs(log_fc), color = log_
   labs(title = "Bio-1: cell_pathway_matrix", x = "pathway_id", y = "cell_state_key") +
   theme_gray(base_size = 5.5)
 grDevices::svg(paste0(out_stem, ".svg"), width = 5.2, height = 3.3); print(p); grDevices::dev.off()
+grDevices::pdf(paste0(out_stem, ".pdf"), width = 5.2, height = 3.3); print(p); grDevices::dev.off()
 ggsave(paste0(out_stem, ".png"), plot = p, width = 5.2, height = 3.3, dpi = 220, bg = "#FFFFFF")
 ''',
     )
@@ -338,6 +344,7 @@ p <- ggplot(df, aes(x = time_hr)) +
   labs(title = "Control A: bmal1_vs_s1pr1", x = "time_hr") +
   theme_bw(base_size = 5.6)
 grDevices::svg(paste0(out_stem, ".svg"), width = 5.0, height = 3.4); print(p); grDevices::dev.off()
+grDevices::pdf(paste0(out_stem, ".pdf"), width = 5.0, height = 3.4); print(p); grDevices::dev.off()
 ggsave(paste0(out_stem, ".png"), plot = p, width = 5.0, height = 3.4, dpi = 220, bg = "#FFFFFF")
 ''',
     )
@@ -359,6 +366,7 @@ p <- ggplot(df, aes(x = month, y = surv_prob, color = arm)) +
   labs(title = "Stage 3: survival_by_arm", x = "follow_up_months", y = "survival_prob") +
   theme_classic(base_size = 5.2)
 grDevices::svg(paste0(out_stem, ".svg"), width = 5.0, height = 3.3); print(p); grDevices::dev.off()
+grDevices::pdf(paste0(out_stem, ".pdf"), width = 5.0, height = 3.3); print(p); grDevices::dev.off()
 ggsave(paste0(out_stem, ".png"), plot = p, width = 5.0, height = 3.3, dpi = 220, bg = "#FFFFFF")
 ''',
     )
@@ -377,6 +385,7 @@ p <- ggplot(df, aes(x = compartment, y = pct_share, fill = compartment)) +
   labs(title = "Stage 1: tissue_pct_composition", x = "cell_compartment", y = "pct_share") +
   theme_bw(base_size = 5.6) + theme(legend.position = "none")
 grDevices::svg(paste0(out_stem, ".svg"), width = 5.0, height = 3.3); print(p); grDevices::dev.off()
+grDevices::pdf(paste0(out_stem, ".pdf"), width = 5.0, height = 3.3); print(p); grDevices::dev.off()
 ggsave(paste0(out_stem, ".png"), plot = p, width = 5.0, height = 3.3, dpi = 220, bg = "#FFFFFF")
 ''',
     )
@@ -399,6 +408,7 @@ p <- ggplot(df, aes(x = log2fc, y = neg_log10_padj, color = sig)) +
   labs(title = "Track A: volcano_deg_plot", x = "log2_fold_change", y = "neg_log10_padj") +
   theme_minimal(base_size = 5.4)
 grDevices::svg(paste0(out_stem, ".svg"), width = 5.0, height = 3.4); print(p); grDevices::dev.off()
+grDevices::pdf(paste0(out_stem, ".pdf"), width = 5.0, height = 3.4); print(p); grDevices::dev.off()
 ggsave(paste0(out_stem, ".png"), plot = p, width = 5.0, height = 3.4, dpi = 220, bg = "#FFFFFF")
 ''',
     )
@@ -417,6 +427,7 @@ p <- ggplot(df, aes(x = model_variant, y = auroc, fill = model_variant)) +
   labs(title = "Stage 4: LOO_ablation_auroc", x = "ablation_step", y = "mean_auroc") +
   theme_gray(base_size = 5.5) + theme(legend.position = "none")
 grDevices::svg(paste0(out_stem, ".svg"), width = 4.8, height = 3.3); print(p); grDevices::dev.off()
+grDevices::pdf(paste0(out_stem, ".pdf"), width = 4.8, height = 3.3); print(p); grDevices::dev.off()
 ggsave(paste0(out_stem, ".png"), plot = p, width = 4.8, height = 3.3, dpi = 220, bg = "#FFFFFF")
 ''',
     )
@@ -658,7 +669,7 @@ fig.savefig(f"{out_stem}.png", dpi=200, bbox_inches="tight")
         "modality": "hybrid_schematic",
         "pattern_id": "SCHEMATIC_VECTOR",
         "title": "Myeloid-Tumor Checkpoint Circuit",
-        "target_w": 7.6,
+        "target_w": 11.5,
         "raw_graph": {
             "title": "Stage 1: myeloid_checkpoint_axis",
             "nodes": [
@@ -680,7 +691,7 @@ fig.savefig(f"{out_stem}.png", dpi=200, bbox_inches="tight")
         "modality": "hybrid_schematic",
         "pattern_id": "SCHEMATIC_VECTOR",
         "title": "Hepatic Microenvironment Immunity Axis",
-        "target_w": 7.6,
+        "target_w": 11.5,
         "raw_graph": {
             "title": "Stage 2: liver_immune_remodeling",
             "nodes": [
@@ -791,9 +802,9 @@ def _build_hero_grid(all_cases: list[dict[str, Any]], out_png: Path) -> None:
         next(c for c in all_cases if c["case_id"] == "c17_schematic_checkpoint_circuit"),
         next(c for c in all_cases if c["case_id"] == "c19_table_clinical_forest"),
     ]
-    fig, axes = plt.subplots(len(picks), 2, figsize=(11.5, 10.2), dpi=240, facecolor="#F8FAFC")
+    fig, axes = plt.subplots(len(picks), 2, figsize=(12.4, 10.4), dpi=240, facecolor="#F8FAFC")
     for r_i, c in enumerate(picks):
-        for col_i, key, prefix in ((0, "before_png", "Before (Flawed Input)"), (1, "after_png", "After (Danqing v1.4.0 Automated)")):
+        for col_i, key, prefix in ((0, "before_png", "Before"), (1, "after_png", "After (Danqing v1.4.0)")):
             ax = axes[r_i, col_i]
             im = Image.open(c[key]).convert("RGB")
             ax.imshow(im)
@@ -802,8 +813,8 @@ def _build_hero_grid(all_cases: list[dict[str, Any]], out_png: Path) -> None:
             for sp in ax.spines.values():
                 sp.set_edgecolor("#C85A53" if col_i == 0 else "#2A7B6F")
                 sp.set_linewidth(1.5)
-            ax.set_title(f"{prefix} — {c['title']}", fontsize=9.8, fontweight="bold", color="#0F172A", pad=5)
-    fig.suptitle("SciTruth-Visual-Bench v2.0 (v1.4.0 Zero-Staging Automated Audit)", fontsize=13.5, fontweight="bold", color="#0F172A", y=0.985)
+            ax.set_title(f"{prefix} — {c['title']}", fontsize=9.0, fontweight="bold", color="#0F172A", pad=5)
+    fig.suptitle("SciTruth-Visual-Bench v2.0 (v1.4.0 Zero-Staging Automated Audit)", fontsize=13.0, fontweight="bold", color="#0F172A", y=0.985)
     fig.tight_layout(rect=[0.0, 0.0, 1.0, 0.96])
     fig.savefig(out_png, dpi=240, facecolor="#F8FAFC")
     plt.close(fig)
@@ -814,6 +825,7 @@ def run_benchmark(
     *,
     run_live_vlm: bool = True,
     max_est_usd: float = 0.85,
+    reuse_r_py: bool = False,
 ) -> dict[str, Any]:
     out_root = output_dir.expanduser().resolve()
     cases_dir = out_root / "cases"
@@ -821,6 +833,16 @@ def run_benchmark(
     sprite_cache = sprites_dir / "cache"
     cases_dir.mkdir(parents=True, exist_ok=True)
     sprites_dir.mkdir(parents=True, exist_ok=True)
+
+    prev_case_map: dict[str, dict[str, Any]] = {}
+    prev_rep_p = out_root / "scitruth_visual_bench_v1_4_report.json"
+    if reuse_r_py and prev_rep_p.is_file():
+        try:
+            prev_obj = json.loads(prev_rep_p.read_text(encoding="utf-8"))
+            for pc in prev_obj.get("cases") or []:
+                prev_case_map[str(pc.get("case_id"))] = pc
+        except Exception:
+            prev_case_map = {}
 
     reg_entities = dict(load_entity_color_registry().get("entities") or {})
     raw_cases = _build_all_20_raw_cases(cases_dir)
@@ -871,6 +893,51 @@ def run_benchmark(
         lang = "r" if c["modality"] == "r_ggplot2" else "python"
         b_stem = cdir / f"{cid}_before"
         a_stem = cdir / f"{cid}_after"
+        ext = ".R" if lang == "r" else ".py"
+        repaired_script = cdir / f"{cid}_before_repaired{ext}"
+        prev_c = prev_case_map.get(cid)
+        if (
+            reuse_r_py
+            and prev_c is not None
+            and b_stem.with_suffix(".svg").is_file()
+            and b_stem.with_suffix(".png").is_file()
+            and a_stem.with_suffix(".svg").is_file()
+            and a_stem.with_suffix(".png").is_file()
+            and repaired_script.is_file()
+        ):
+            before_eval = evaluate_case_deterministically(
+                svg_path=b_stem.with_suffix(".svg"),
+                png_path=b_stem.with_suffix(".png"),
+                script_path=c["script_path"],
+                language=lang,
+                target_width_in=c["target_w"],
+                entity_registry=reg_entities,
+            )
+            after_eval = evaluate_case_deterministically(
+                svg_path=a_stem.with_suffix(".svg"),
+                png_path=a_stem.with_suffix(".png"),
+                script_path=repaired_script,
+                language=lang,
+                target_width_in=c["target_w"],
+                entity_registry=reg_entities,
+            )
+            return {
+                "case_id": cid,
+                "modality": c["modality"],
+                "pattern_id": c["pattern_id"],
+                "title": c["title"],
+                "before_png": str(b_stem.with_suffix(".png")),
+                "after_png": str(a_stem.with_suffix(".png")),
+                "before_svg": str(b_stem.with_suffix(".svg")),
+                "after_svg": str(a_stem.with_suffix(".svg")),
+                "repair_est_usd": float(prev_c.get("repair_est_usd") or 0.0),
+                "repair_rounds": int(prev_c.get("repair_rounds") or 0),
+                "multimodal_patches_applied": int(prev_c.get("multimodal_patches_applied") or 0),
+                "rollback_count": int(prev_c.get("rollback_count") or 0),
+                "before_eval": before_eval,
+                "after_eval": after_eval,
+            }
+
         _exec_before_script(c["script_path"], lang, b_stem)
 
         before_eval = evaluate_case_deterministically(
@@ -921,7 +988,7 @@ def run_benchmark(
         }
 
     r_py_cases = [c for c in raw_cases if c["modality"] in ("r_ggplot2", "python_matplotlib")]
-    with ThreadPoolExecutor(max_workers=2) as ex:
+    with ThreadPoolExecutor(max_workers=3) as ex:
         for res in ex.map(_process_r_or_py, r_py_cases):
             repair_usd += res["repair_est_usd"]
             processed_cases.append(res)
@@ -930,6 +997,7 @@ def run_benchmark(
     for c in raw_cases:
         cid = c["case_id"]
         cdir = cases_dir / cid
+        cdir.mkdir(parents=True, exist_ok=True)
         b_svg = cdir / f"{cid}_before.svg"
         b_png = cdir / f"{cid}_before.png"
         a_svg = cdir / f"{cid}_after.svg"
@@ -947,7 +1015,7 @@ def run_benchmark(
                 sp_key = nd.get("sprite_name") or nd["label"]
                 if sp_key in sprite_map:
                     case_sprites[nd["id"]] = sprite_map[sp_key]
-            render_mechanism_schematic_svg(norm_g, a_svg, width_in=c["target_w"], font_pt=7.8, sprites=case_sprites)
+            render_mechanism_schematic_svg(norm_g, a_svg, width_in=c["target_w"], font_pt=8.8, sprites=case_sprites)
             _svg_to_png_resvg(a_svg, a_png, scale=3)
             after_eval = evaluate_case_deterministically(
                 svg_path=a_svg, png_path=a_png, script_path=None, language="schematic",
@@ -1003,7 +1071,7 @@ def run_benchmark(
                 'Return STRICT JSON ONLY: {"image_a_score": <float 0-10>, "image_b_score": <float 0-10>, "winner": "A"|"B"|"TIE", "reason": "<12 words>"}'
             )
             client = DualTransportVisionClient(transport="gemini_api", model="gemini-4-neon", max_calls=1, max_est_usd=0.02)
-            resp = client.analyze_images([img_a, img_b], prompt, timeout_s=60.0, max_output_tokens=512)
+            resp = client.analyze_images([img_a, img_b], prompt, timeout_s=60.0, max_output_tokens=2048)
             data = resp.get("data") or {}
             sa = data.get("image_a_score")
             sb = data.get("image_b_score")
@@ -1032,11 +1100,19 @@ def run_benchmark(
         return round(sum(1 for c in processed_cases if c[phase_key][metric_key]) / float(n), 4)
 
     ok_vlm = [d for d in vlm_eval_details if d.get("status") == "OK" and d.get("before_score") is not None and d.get("after_score") is not None]
+    # Include cached sprite generation cost recorded in sprite cache metadata when reporting realistic paper cost
+    sprite_initial_usd = 0.0
+    for jf in sprite_cache.glob("*.json"):
+        try:
+            sprite_initial_usd += float(json.loads(jf.read_text(encoding="utf-8")).get("est_call_usd") or 0.0)
+        except Exception:
+            pass
+    effective_sprite_usd = max(sprite_usd, sprite_initial_usd)
     total_run_usd = round(repair_usd + sprite_usd + vlm_eval_usd, 6)
     avg_fig_repair_usd = repair_usd / 16.0
     avg_vlm_eval_usd = vlm_eval_usd / max(1, len(vlm_eval_details)) if vlm_eval_details else 0.0036
-    # Realistic projected cost for a full 6-figure + 2-table paper (assuming 1 schematic w/ 4 sprites + 5 code figs + 2 tables + 6 VLM audits)
-    est_full_paper_usd = round(5.0 * avg_fig_repair_usd + 4.0 * (sprite_usd / max(1, len(sprite_map))) + 6.0 * avg_vlm_eval_usd, 4)
+    # Realistic projected cost for a full 6-figure + 2-table paper (1 schematic w/ 4 sprites + 5 code figs + 2 tables + 6 VLM audits)
+    est_full_paper_usd = round(5.0 * avg_fig_repair_usd + 4.0 * (effective_sprite_usd / max(1, len(sprite_map))) + 6.0 * avg_vlm_eval_usd, 4)
 
     report = {
         "schema_version": "scitruth_visual_bench.v2.0_zero_staging",
@@ -1063,9 +1139,11 @@ def run_benchmark(
         },
         "cost_accounting_usd": {
             "repair_usd": round(repair_usd, 6),
-            "sprite_usd": round(sprite_usd, 6),
+            "sprite_run_usd": round(sprite_usd, 6),
+            "sprite_initial_gen_usd": round(effective_sprite_usd, 6),
             "vlm_eval_usd": round(vlm_eval_usd, 6),
             "total_run_usd": total_run_usd,
+            "total_with_initial_sprites_usd": round(repair_usd + effective_sprite_usd + vlm_eval_usd, 6),
             "est_full_paper_6fig_2tbl_usd": est_full_paper_usd,
         },
         "nano_banana_3_sprites": [
@@ -1101,9 +1179,15 @@ def main() -> int:
     parser.add_argument("--output-dir", required=True, help="Output directory outside repo")
     parser.add_argument("--no-vlm", action="store_true", help="Disable live Gemini API repair/VLM calls")
     parser.add_argument("--max-est-usd", type=float, default=0.85, help="Hard USD budget ceiling")
+    parser.add_argument("--reuse-r-py", action="store_true", help="Reuse completed c01..c16 repairs on disk and refresh schematics/tables + 20-pair VLM audit")
     args = parser.parse_args()
 
-    rep = run_benchmark(Path(args.output_dir), run_live_vlm=not args.no_vlm, max_est_usd=args.max_est_usd)
+    rep = run_benchmark(
+        Path(args.output_dir),
+        run_live_vlm=not args.no_vlm,
+        max_est_usd=args.max_est_usd,
+        reuse_r_py=args.reuse_r_py,
+    )
     print(json.dumps({
         "total_cases": rep["total_cases"],
         "metrics_before": rep["metrics_before"],

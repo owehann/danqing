@@ -407,6 +407,13 @@ def _repair_r_script_deterministically(
                 out,
                 count=1,
             )
+    if '".svg"' in out and '".pdf"' not in out and "grDevices::svg" in out:
+        out = re.sub(
+            r"(grDevices::svg\([^\n]+\))",
+            lambda m: m.group(1) + "\n" + m.group(1).replace("grDevices::svg(", "grDevices::pdf(").replace('".svg"', '".pdf"'),
+            out,
+            count=1,
+        )
     return out
 
 
@@ -602,8 +609,9 @@ def _call_gemini_multimodal_patch(
     """Send rendered PNG + exemplars + source code + deterministic findings to Gemini 4 for structured repair."""
     api_hint = (
         "In R: read out_stem <- Sys.getenv('DANQING_OUT_STEM'); NEVER use svglite (not installed). "
-        "Save BOTH vector SVG and 300 DPI PNG via grDevices::svg(paste0(out_stem, '.svg'), width=w, height=h) + print(p) + grDevices::dev.off() "
-        "AND ggplot2::ggsave(paste0(out_stem, '.png'), plot=p, width=w, height=h, dpi=300, bg='#FFFFFF'). "
+        "Save ALL THREE files: vector SVG via grDevices::svg(paste0(out_stem, '.svg'), width=w, height=h); print(p); grDevices::dev.off(), "
+        "companion PDF via grDevices::pdf(paste0(out_stem, '.pdf'), width=w, height=h); print(p); grDevices::dev.off(), "
+        "AND 300 DPI PNG via ggplot2::ggsave(paste0(out_stem, '.png'), plot=p, width=w, height=h, dpi=300, bg='#FFFFFF'). "
         "Note if danqing_r_bridge.R is sourced, you may also call ggsave_danqing(p, out_stem, width_mm=..., height_mm=..., dpi=300)."
         if language == "r"
         else "In Python: read out_stem = os.environ['DANQING_OUT_STEM']; set plt.rcParams['svg.fonttype'] = 'none'; "
