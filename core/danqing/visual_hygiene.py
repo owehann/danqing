@@ -98,6 +98,26 @@ _INTERNAL_AUDIT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("Anti-Leniency", re.compile(r"\banti[- ]leniency\b", re.IGNORECASE)),
     ("Clean7", re.compile(r"\bclean7\b", re.IGNORECASE)),
     ("Admissible", re.compile(r"\badmissible\b", re.IGNORECASE)),
+    (
+        "L0_L4_ARCH",
+        re.compile(
+            r"\bL0\s*[-–—]+\s*L[1-4]\b|\bL[0-4]\s+(?:Raw\s+Read[- ]?Only|Claim[- ]?Bound|Frozen\s+Foundations?)\b",
+            re.IGNORECASE,
+        ),
+    ),
+    ("DYNAMIC_CLAIMS", re.compile(r"\bDynamic\s+Claims?\b", re.IGNORECASE)),
+    (
+        "NULL_TAGGED_CLAIMS",
+        re.compile(
+            r"\bNull[- ]?Tagged\s+Claims?\b|\b\d[\d,]*\s+(?:Dynamic\s+|Null[- ]?(?:Tagged\s+)?)?Claims\b",
+            re.IGNORECASE,
+        ),
+    ),
+    ("LEDGER_VERIFIED", re.compile(r"\bLedger[- ]?Verified\b|\bCLAIMS_LEDGER\b", re.IGNORECASE)),
+    ("BRACKET_RESOLVED", re.compile(r"\[[^\]\n]{1,40}\bRESOLVED\b\]", re.IGNORECASE)),
+    ("CLEAN_COHORT_INTERNAL", re.compile(r"\bClean[- ]?(?:[1-9]\d?)\b", re.IGNORECASE)),
+    ("WAVE_INTERNAL", re.compile(r"\bWave\s+[1-9]\b", re.IGNORECASE)),
+    ("SAP_VERSION_INTERNAL", re.compile(r"\bSAP\s+v\d+(?:\.\d+)?\b", re.IGNORECASE)),
 )
 
 _MOUSE_ONLY_UPPER_GENES: dict[str, str] = {
@@ -280,6 +300,16 @@ _P10_INTERNAL_JOBID_LEAK_RE = re.compile(
     r"(?i)(?:\b(?:job[_\s-]?id\s*[:=]?\s*\d{4,}|(?:job|pbs|slurm|run)[_\s-]?#?\d{5,})\b|"
     r"\b(?:clean-\d+|guard\s+r\d+-\d+)\b)|"
     r"\b(?:[BST]\d{1,2}_\d{2}|[ST]\d{2}_[A-Za-z][A-Za-z0-9_]*|Step[_\s]\d{2}_[A-Za-z0-9]+)\b"
+)
+_P11_RELAXED_010_RE = re.compile(
+    r"(?i)\b(?:bh[- ]?fdr|fdr|padj|p[\s_-]?adj|q|p)\s*<=?\s*0?\.10?\b(?!\d)"
+)
+_P11_BORDERLINE_FDR_RE = re.compile(
+    r"(?i)\b(?:bh[- ]?fdr|fdr|padj|p[\s_-]?adj|q|q[\s_-]?val(?:ue)?)\s*=\s*0?\.0[5-9]\d*\b"
+)
+_P11_EFFECT_RATIO_RE = re.compile(
+    r"(?i:\bhazard\s+ratio\b|\bodds\s+ratio\b|\brelative\s+risk\b|\brisk\s+ratio\b|\bhedges['’]?\s*g\b)"
+    r"|(?:\b(?:HR|OR|aHR|aOR|mOR)\b)"
 )
 
 
@@ -785,8 +815,12 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                 "yticks": None,
                 "xticks": None,
                 "has_overlay_points": False,
+                "boxplot_line": None,
                 "boxplot_flier_clipped_line": None,
                 "boxplot_literal_vals": [],
+                "has_scatter_or_point": False,
+                "has_ci_line": False,
+                "legend_texts": [],
                 "xlabel_texts": [],
                 "ylabel_texts": [],
                 "title_texts": [],
@@ -1284,12 +1318,16 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
         elif fn in ("errorbar", "hlines", "vlines"):
             st["bar_has_err"] = True
             st["has_points_or_lines"] = True
+            st["has_ci_line"] = True
             has_ci_geom = True
         elif fn in ("scatter", "plot", "boxplot", "bxp", "violinplot", "stripplot", "swarmplot"):
             st["has_points_or_lines"] = True
             if fn in ("scatter", "stripplot", "swarmplot"):
                 st["has_overlay_points"] = True
+                st["has_scatter_or_point"] = True
             if fn in ("boxplot", "bxp"):
+                if st["boxplot_line"] is None:
+                    st["boxplot_line"] = ln
                 showfliers_n = kw.get("showfliers")
                 fliersize_v = _eval_num(kw.get("fliersize"))
                 if (isinstance(showfliers_n, ast.Constant) and showfliers_n.value is False) or (
@@ -1307,8 +1345,14 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                             sub_seq = _extract_literal_float_seq(sub)
                             if sub_seq:
                                 st["boxplot_literal_vals"].extend(sub_seq)
-            if fn == "plot" and not ("marker" in kw or (len(node.args) >= 3 and "o" in (_eval_str(node.args[2]) or ""))):
-                has_ci_geom = True
+            if fn == "plot":
+                fmt_arg = _eval_str(node.args[2]) if len(node.args) >= 3 else ""
+                has_marker_plot = ("marker" in kw) or any(m in (fmt_arg or "") for m in ("o", "s", "D", "^", "v", "d", "*"))
+                if has_marker_plot:
+                    st["has_scatter_or_point"] = True
+                else:
+                    st["has_ci_line"] = True
+                    has_ci_geom = True
         elif fn in ("twinx", "twiny"):
             st["twinx_line"] = ln
         elif fn in ("axvline", "vline"):
@@ -1547,6 +1591,8 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                     )
         elif fn in ("text", "annotate", "bar_label"):
             st["data_label_texts"].extend(_collect_strings(node))
+        elif fn == "legend":
+            st["legend_texts"].extend(_collect_strings(node))
 
         if fn in _TEXT_PLOTTING_CALLS:
             for s_ln, s_val in _collect_strings(node):
@@ -1796,6 +1842,67 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                         "detail": f"Survival/probability x-axis on {recv} sets negative lower bound xlim=({x0}, {x1}){scope_tag}",
                     }
                 )
+
+        if st["boxplot_line"] is not None and not st["has_overlay_points"]:
+            findings.append(
+                {
+                    "rule_code": "NAKED_BOXPLOT_NO_POINTS",
+                    "severity": "CRITICAL",
+                    "line": st["boxplot_line"],
+                    "file": p.name,
+                    "detail": (
+                        f"Naked boxplot on {recv} lacks overlaid individual observations "
+                        f"(scatter/stripplot/swarmplot){scope_tag}"
+                    ),
+                }
+            )
+
+        if st["bar_line"] is not None or st["barh_line"] is not None or st["has_scatter_or_point"]:
+            for txt_ln, txt_s in (
+                st["title_texts"]
+                + st["xlabel_texts"]
+                + st["ylabel_texts"]
+                + st["legend_texts"]
+                + st["data_label_texts"]
+            ):
+                if (
+                    (_P11_RELAXED_010_RE.search(txt_s) or _P11_BORDERLINE_FDR_RE.search(txt_s))
+                    and not _has_comment_tag(lines, txt_ln, txt_ln, "# EXPLORATORY_TREND_THRESHOLD_DECLARED:")
+                ):
+                    findings.append(
+                        {
+                            "rule_code": "RELAXED_FDR_010_HIGHLIGHT",
+                            "severity": "CRITICAL",
+                            "line": txt_ln,
+                            "file": p.name,
+                            "detail": (
+                                f"Relaxed/borderline FDR/q threshold ({txt_s!r}) on {recv} bar/scatter plot "
+                                f"without '# EXPLORATORY_TREND_THRESHOLD_DECLARED:'{scope_tag}"
+                            ),
+                        }
+                    )
+                    break
+
+        eff_ctx_ln = next(
+            (t_ln for t_ln, t_s in (st["xlabel_texts"] + st["ylabel_texts"] + st["title_texts"]) if _P11_EFFECT_RATIO_RE.search(t_s)),
+            None,
+        )
+        if (
+            eff_ctx_ln is not None
+            and (st["bar_line"] is not None or st["barh_line"] is not None or st["has_scatter_or_point"])
+            and not (st["bar_has_err"] or st["has_ci_line"])
+        ):
+            findings.append(
+                {
+                    "rule_code": "EFFECT_RATIO_WITHOUT_CI",
+                    "severity": "CRITICAL",
+                    "line": eff_ctx_ln,
+                    "file": p.name,
+                    "detail": (
+                        f"Effect-size/ratio plot on {recv} lacks confidence-interval errorbar/hlines/vlines{scope_tag}"
+                    ),
+                }
+            )
 
         if st["boxplot_flier_clipped_line"] is not None:
             bx_ln = st["boxplot_flier_clipped_line"]
@@ -2558,13 +2665,133 @@ def _box_area(b: tuple[float, float, float, float]) -> float:
     return max(0.0, b[2] - b[0]) * max(0.0, b[3] - b[1])
 
 
+def _text_has_opaque_bg(t: Any) -> bool:
+    """Return True if a Matplotlib Text artist has a visible opaque background bbox mask (alpha >= 0.7)."""
+    bp = t.get_bbox_patch() if hasattr(t, "get_bbox_patch") else None
+    if bp is None:
+        return False
+    if hasattr(bp, "get_visible") and not bp.get_visible():
+        return False
+    fc = bp.get_facecolor() if hasattr(bp, "get_facecolor") else None
+    if fc is None or fc == "none":
+        return False
+    try:
+        from matplotlib.colors import to_rgba  # noqa: PLC0415
+
+        rgba = to_rgba(fc)
+        if float(rgba[3]) < 0.7:
+            return False
+    except Exception:
+        return False
+    alpha = bp.get_alpha() if hasattr(bp, "get_alpha") else None
+    if alpha is not None and float(alpha) < 0.7:
+        return False
+    return True
+
+
+def _patch_full_display_bbox(patch: Any, renderer: Any) -> tuple[float, float, float, float] | None:
+    """Compute exact display pixel bbox of a Patch, taking the outer union with its mutated boxstyle path."""
+    boxes: list[tuple[float, float, float, float]] = []
+    try:
+        wb = _bbox_tuple(patch.get_window_extent(renderer))
+        if all(np.isfinite(wb)):
+            boxes.append(wb)
+    except Exception:
+        pass
+    try:
+        ext = patch.get_path().transformed(patch.get_transform()).get_extents()
+        pb = _bbox_tuple(ext)
+        if all(np.isfinite(pb)):
+            boxes.append(pb)
+    except Exception:
+        pass
+    if not boxes:
+        return None
+    x0 = min(b[0] for b in boxes)
+    y0 = min(b[1] for b in boxes)
+    x1 = max(b[2] for b in boxes)
+    y1 = max(b[3] for b in boxes)
+    return (x0, y0, x1, y1)
+
+
+def _clip_segment_to_bbox(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    bbox: tuple[float, float, float, float],
+) -> tuple[tuple[float, float], tuple[float, float]] | None:
+    """Liang-Barsky clipping of line segment p0->p1 to axis-aligned bbox (x0, y0, x1, y1)."""
+    x0, y0 = p0
+    x1, y1 = p1
+    dx = x1 - x0
+    dy = y1 - y0
+    t0, t1 = 0.0, 1.0
+    for p, q in (
+        (-dx, x0 - bbox[0]),
+        (dx, bbox[2] - x0),
+        (-dy, y0 - bbox[1]),
+        (dy, bbox[3] - y0),
+    ):
+        if abs(p) < 1e-12:
+            if q < 0.0:
+                return None
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return None
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return None
+                if r < t1:
+                    t1 = r
+    return ((x0 + t0 * dx, y0 + t0 * dy), (x0 + t1 * dx, y0 + t1 * dy))
+
+
+def _segment_intersects_bbox(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    bbox: tuple[float, float, float, float],
+    pad_px: float = 0.5,
+) -> bool:
+    expanded = (bbox[0] - pad_px, bbox[1] - pad_px, bbox[2] + pad_px, bbox[3] + pad_px)
+    return _clip_segment_to_bbox(p0, p1, expanded) is not None
+
+
+def _line_display_points(line: Any, ax: Any) -> np.ndarray | None:
+    """Convert a Matplotlib Line2D's vertices into display pixel coordinates."""
+    try:
+        xdata = line.get_xdata()
+        ydata = line.get_ydata()
+        try:
+            xs = np.asarray(xdata, dtype=np.float64).ravel()
+        except (TypeError, ValueError):
+            xs = np.asarray(ax.convert_xunits(xdata), dtype=np.float64).ravel()
+        try:
+            ys = np.asarray(ydata, dtype=np.float64).ravel()
+        except (TypeError, ValueError):
+            ys = np.asarray(ax.convert_yunits(ydata), dtype=np.float64).ravel()
+        n = min(len(xs), len(ys))
+        if n < 2:
+            return None
+        pts = np.column_stack([xs[:n], ys[:n]])
+        disp = line.get_transform().transform(pts)
+        if not np.all(np.isfinite(disp)):
+            return None
+        return disp
+    except Exception:
+        return None
+
+
 def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]:
-    """Deterministically detect artist overlaps and card overflows on a live Matplotlib Figure.
+    """Deterministically detect artist overlaps, reference-line/bracket strikes, and patch border clips.
 
     Draws the canvas (`fig.canvas.draw()`) and inspects `get_window_extent(renderer)` across:
-      - `Text` artists (`ax.texts`, `fig.texts`, `ax.title`, axes labels)
+      - `Text` & `Annotation` artists (`ax.texts`, `fig.texts`, `ax.title`, axes labels)
       - `Legend` boxes (`ax.get_legend()`, `fig.legends`)
-      - `FancyBboxPatch` borders (text overflowing enclosing card border + patch overlaps)
+      - `FancyBboxPatch` & `Rectangle` borders (text overflow, overlaps, and `PATCH_BORDER_CLIPPED`)
+      - `Line2D` reference lines (`axvline`/`axhline`/spans) and horizontal significance brackets
       - `PathCollection` individual scatter dots (per-offset bounding boxes)
       - `BarContainer` individual bar rectangles
       - `LineCollection` segments (e.g., error bars)
@@ -2574,13 +2801,17 @@ def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]
     try:
         from matplotlib.collections import LineCollection, PathCollection  # noqa: PLC0415
         from matplotlib.container import BarContainer  # noqa: PLC0415
-        from matplotlib.patches import FancyBboxPatch  # noqa: PLC0415
+        from matplotlib.patches import FancyBboxPatch, Rectangle  # noqa: PLC0415
+        from matplotlib.transforms import BlendedGenericTransform  # noqa: PLC0415
     except ImportError as exc:  # pragma: no cover
         raise ImportError("matplotlib is required for check_figure_collisions") from exc
 
     fig.canvas.draw()
     renderer = fig.canvas.get_renderer()
-    pad = max(0.0, float(min_pad_px))
+    base_pad = max(0.0, float(min_pad_px))
+    dpi_scale = max(1.0, float(fig.dpi) / 100.0)
+    pad = base_pad * dpi_scale
+    fig_bb = _bbox_tuple(fig.bbox)
     collisions: list[dict[str, Any]] = []
 
     def _add(rule: str, kind_a: str, kind_b: str, detail: str) -> None:
@@ -2594,19 +2825,21 @@ def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]
             }
         )
 
-    free_texts: list[tuple[str, tuple[float, float, float, float]]] = []
+    free_texts: list[tuple[str, tuple[float, float, float, float], Any, bool]] = []
     all_titles_labels: list[tuple[str, tuple[float, float, float, float], Any]] = []
     legends: list[tuple[str, tuple[float, float, float, float], Any]] = []
     cards: list[tuple[str, tuple[float, float, float, float]]] = []
     colorbars: list[tuple[str, tuple[float, float, float, float], Any]] = []
     data_boxes: list[tuple[str, tuple[float, float, float, float], Any]] = []
+    # (rule_code, line_label, p0, p1, owner_ax)
+    ref_and_bracket_segs: list[tuple[str, str, tuple[float, float], tuple[float, float], Any]] = []
 
     # Figure-level texts, legends, and card patches
     for idx, t in enumerate(getattr(fig, "texts", []) or []):
         if t.get_visible() and str(t.get_text() or "").strip():
             bb = _bbox_tuple(t.get_window_extent(renderer))
             if _bbox_valid(bb):
-                free_texts.append((f"fig.text[{idx}]:{t.get_text()[:24]!r}", bb))
+                free_texts.append((f"fig.text[{idx}]:{t.get_text()[:24]!r}", bb, None, _text_has_opaque_bg(t)))
 
     for idx, leg in enumerate(getattr(fig, "legends", []) or []):
         if leg.get_visible():
@@ -2614,11 +2847,27 @@ def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]
             if _bbox_valid(bb):
                 legends.append((f"fig.legend[{idx}]", bb, None))
 
+    fig_bg_patch = getattr(fig, "patch", None)
     for idx, patch in enumerate(getattr(fig, "patches", []) or []):
-        if isinstance(patch, FancyBboxPatch) and patch.get_visible():
-            bb = _bbox_tuple(patch.get_window_extent(renderer))
-            if _bbox_valid(bb):
-                cards.append((f"fig.card[{idx}]", bb))
+        if patch is fig_bg_patch or not patch.get_visible():
+            continue
+        if isinstance(patch, (FancyBboxPatch, Rectangle)):
+            bb = _patch_full_display_bbox(patch, renderer)
+            if bb is not None and _bbox_valid(bb):
+                if isinstance(patch, FancyBboxPatch):
+                    cards.append((f"fig.card[{idx}]", bb))
+                if (
+                    bb[0] < fig_bb[0] - 1.0
+                    or bb[2] > fig_bb[2] + 1.0
+                    or bb[1] < fig_bb[1] - 1.0
+                    or bb[3] > fig_bb[3] + 1.0
+                ):
+                    _add(
+                        "PATCH_BORDER_CLIPPED",
+                        f"fig.patch[{idx}]",
+                        "fig.bbox",
+                        f"Figure patch fig.patch[{idx}] extends outside figure canvas bounds",
+                    )
 
     for ax_idx, ax in enumerate(fig.axes):
         if not ax.get_visible():
@@ -2629,6 +2878,10 @@ def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]
             if _bbox_valid(cbb):
                 colorbars.append((f"colorbar[{ax_idx}]", cbb, ax))
             continue
+
+        ax_bb = _bbox_tuple(ax.get_window_extent(renderer))
+        ax_w = max(1.0, ax_bb[2] - ax_bb[0])
+        ax_h = max(1.0, ax_bb[3] - ax_bb[1])
 
         # Titles & axis labels
         for t_role, t_art in (
@@ -2648,7 +2901,9 @@ def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]
             if t.get_visible() and str(t.get_text() or "").strip():
                 bb = _bbox_tuple(t.get_window_extent(renderer))
                 if _bbox_valid(bb):
-                    free_texts.append((f"ax[{ax_idx}].text[{t_idx}]:{t.get_text()[:24]!r}", bb))
+                    free_texts.append(
+                        (f"ax[{ax_idx}].text[{t_idx}]:{t.get_text()[:24]!r}", bb, ax, _text_has_opaque_bg(t))
+                    )
 
         # Legend
         leg = ax.get_legend()
@@ -2657,21 +2912,119 @@ def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]
             if _bbox_valid(bb):
                 legends.append((f"ax[{ax_idx}].legend", bb, ax))
 
-        # Card patches (FancyBboxPatch)
-        for p_idx, patch in enumerate(ax.patches):
-            if isinstance(patch, FancyBboxPatch) and patch.get_visible():
-                bb = _bbox_tuple(patch.get_window_extent(renderer))
-                if _bbox_valid(bb):
-                    cards.append((f"ax[{ax_idx}].card[{p_idx}]", bb))
-
-        # BarContainer individual bar rects
+        # BarContainer individual bar rects (also collect ids to exclude from card/patch clip check)
+        bar_rect_ids: set[int] = set()
         for c_idx, cont in enumerate(ax.containers):
             if isinstance(cont, BarContainer):
                 for b_idx, rect in enumerate(cont.patches):
+                    bar_rect_ids.add(id(rect))
                     if rect.get_visible():
                         bb = _bbox_tuple(rect.get_window_extent(renderer))
                         if _bbox_valid(bb):
                             data_boxes.append((f"ax[{ax_idx}].bar[{c_idx}:{b_idx}]", bb, ax))
+
+        # Card / box patches (FancyBboxPatch & non-bar non-span Rectangle)
+        ax_bg_patch = getattr(ax, "patch", None)
+        for p_idx, patch in enumerate(ax.patches):
+            if patch is ax_bg_patch or id(patch) in bar_rect_ids or not patch.get_visible():
+                continue
+            if not isinstance(patch, (FancyBboxPatch, Rectangle)):
+                continue
+            if isinstance(patch, Rectangle) and not isinstance(patch, FancyBboxPatch):
+                # Exclude axhspan / axvspan blended-transform background bands
+                if isinstance(patch.get_data_transform(), BlendedGenericTransform):
+                    continue
+            bb = _patch_full_display_bbox(patch, renderer)
+            if bb is None or not _bbox_valid(bb):
+                continue
+            if isinstance(patch, FancyBboxPatch):
+                cards.append((f"ax[{ax_idx}].card[{p_idx}]", bb))
+            clipped_ax = bool(patch.get_clip_on()) and (
+                bb[0] < ax_bb[0] - 1.0
+                or bb[2] > ax_bb[2] + 1.0
+                or bb[1] < ax_bb[1] - 1.0
+                or bb[3] > ax_bb[3] + 1.0
+            )
+            clipped_fig = (
+                bb[0] < fig_bb[0] - 1.0
+                or bb[2] > fig_bb[2] + 1.0
+                or bb[1] < fig_bb[1] - 1.0
+                or bb[3] > fig_bb[3] + 1.0
+            )
+            if clipped_ax or clipped_fig:
+                _add(
+                    "PATCH_BORDER_CLIPPED",
+                    f"ax[{ax_idx}].patch[{p_idx}]",
+                    f"ax[{ax_idx}].bbox" if clipped_ax else "fig.bbox",
+                    (
+                        f"Patch border ax[{ax_idx}].patch[{p_idx}] (including boxstyle pad) "
+                        f"is clipped outside {'axes' if clipped_ax else 'figure'} bounds"
+                    ),
+                )
+
+        # Reference lines (axvline/axhline/spans) and horizontal significance brackets
+        for l_idx, line in enumerate(getattr(ax, "lines", []) or []):
+            if not line.get_visible():
+                continue
+            ls_str = str(line.get_linestyle() or "")
+            if ls_str in ("None", "none", "", " "):
+                continue
+            disp = _line_display_points(line, ax)
+            if disp is None or len(disp) < 2:
+                continue
+            is_blended = line.get_transform() is not ax.transData
+            if is_blended:
+                for k_seg in range(len(disp) - 1):
+                    p0 = (float(disp[k_seg, 0]), float(disp[k_seg, 1]))
+                    p1 = (float(disp[k_seg + 1, 0]), float(disp[k_seg + 1, 1]))
+                    clipped = _clip_segment_to_bbox(p0, p1, ax_bb) if line.get_clip_on() else (p0, p1)
+                    if clipped is not None:
+                        seg_len = float(np.hypot(clipped[1][0] - clipped[0][0], clipped[1][1] - clipped[0][1]))
+                        if seg_len >= 6.0:
+                            ref_and_bracket_segs.append(
+                                (
+                                    "REF_LINE_TEXT_COLLISION",
+                                    f"ax[{ax_idx}].refline[{l_idx}]",
+                                    clipped[0],
+                                    clipped[1],
+                                    ax,
+                                )
+                            )
+            elif len(disp) == 2:
+                p0 = (float(disp[0, 0]), float(disp[0, 1]))
+                p1 = (float(disp[1, 0]), float(disp[1, 1]))
+                clipped = _clip_segment_to_bbox(p0, p1, ax_bb) if line.get_clip_on() else (p0, p1)
+                if clipped is not None:
+                    cx0, cy0 = clipped[0]
+                    cx1, cy1 = clipped[1]
+                    dx = abs(cx1 - cx0)
+                    dy = abs(cy1 - cy0)
+                    if dx <= 1.5 and dy >= 0.40 * ax_h:
+                        ref_and_bracket_segs.append(
+                            ("REF_LINE_TEXT_COLLISION", f"ax[{ax_idx}].refline[{l_idx}]", clipped[0], clipped[1], ax)
+                        )
+                    elif dy <= 1.5 and dx >= 0.85 * ax_w:
+                        ref_and_bracket_segs.append(
+                            ("REF_LINE_TEXT_COLLISION", f"ax[{ax_idx}].refline[{l_idx}]", clipped[0], clipped[1], ax)
+                        )
+                    elif dy <= 1.5 and dx >= 6.0:
+                        ref_and_bracket_segs.append(
+                            ("TEXT_BRACKET_COLLISION", f"ax[{ax_idx}].bracket[{l_idx}]", clipped[0], clipped[1], ax)
+                        )
+            elif len(disp) == 4:
+                # Standard U-shaped 4-point significance bracket: [(x0, y0), (x0, y1), (x1, y1), (x1, y0)]
+                dx_left = abs(float(disp[1, 0] - disp[0, 0]))
+                dx_right = abs(float(disp[3, 0] - disp[2, 0]))
+                dy_top = abs(float(disp[2, 1] - disp[1, 1]))
+                dx_top = abs(float(disp[2, 0] - disp[1, 0]))
+                if dx_left <= 1.5 and dx_right <= 1.5 and dy_top <= 1.5 and dx_top >= 6.0:
+                    p0 = (float(disp[1, 0]), float(disp[1, 1]))
+                    p1 = (float(disp[2, 0]), float(disp[2, 1]))
+                    clipped = _clip_segment_to_bbox(p0, p1, ax_bb) if line.get_clip_on() else (p0, p1)
+                    if clipped is not None:
+                        ref_and_bracket_segs.append(
+                            ("TEXT_BRACKET_COLLISION", f"ax[{ax_idx}].bracket[{l_idx}]", clipped[0], clipped[1], ax)
+                        )
 
         # PathCollection (scatter dots) & LineCollection (errorbars)
         for col_idx, col in enumerate(ax.collections):
@@ -2743,14 +3096,14 @@ def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]
 
     # Pairwise free Text vs Text
     for i in range(len(free_texts)):
-        na, ba = free_texts[i]
+        na, ba, _, _ = free_texts[i]
         for j in range(i + 1, len(free_texts)):
-            nb, bb = free_texts[j]
+            nb, bb, _, _ = free_texts[j]
             if _boxes_collide(ba, bb, pad_px=pad):
                 _add("TEXT_COLLISION", na, nb, f"Overlapping text labels: {na} vs {nb}")
 
     # Free Text vs Title/Axis labels
-    for na, ba in free_texts:
+    for na, ba, _, _ in free_texts:
         for nb, bb, _ in all_titles_labels:
             if _boxes_collide(ba, bb, pad_px=pad):
                 _add("TEXT_TITLE_COLLISION", na, nb, f"Text overlaps title/axis label: {na} vs {nb}")
@@ -2763,8 +3116,26 @@ def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]
             if _boxes_collide(ba, bb, pad_px=0.0):
                 _add("TITLE_LABEL_COLLISION", na, nb, f"Title/label collision: {na} vs {nb}")
 
+    # Reference lines / significance brackets vs unmasked Text artists
+    for seg_rule, seg_name, p0, p1, seg_ax in ref_and_bracket_segs:
+        for nt, bt, t_ax, has_opaque_bg in free_texts:
+            if has_opaque_bg:
+                continue
+            if t_ax is not None and t_ax is not seg_ax:
+                continue
+            if _segment_intersects_bbox(p0, p1, bt, pad_px=0.5):
+                _add(
+                    seg_rule,
+                    nt,
+                    seg_name,
+                    (
+                        f"Text {nt} is struck by {'reference line' if seg_rule == 'REF_LINE_TEXT_COLLISION' else 'significance bracket'} "
+                        f"{seg_name} without opaque background mask"
+                    ),
+                )
+
     # Card patch containment (text overflow) + card vs card overlap
-    for na, ba in free_texts:
+    for na, ba, _, _ in free_texts:
         area_t = max(1e-6, _box_area(ba))
         cx = 0.5 * (ba[0] + ba[2])
         cy = 0.5 * (ba[1] + ba[3])
@@ -2797,7 +3168,7 @@ def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]
             nl2, bl2, _ = legends[j]
             if _boxes_collide(bl, bl2, pad_px=pad):
                 _add("LEGEND_COLLISION", nl, nl2, f"Legends overlap: {nl} vs {nl2}")
-        for nt, bt in free_texts:
+        for nt, bt, _, _ in free_texts:
             if _boxes_collide(bl, bt, pad_px=pad):
                 _add("LEGEND_TEXT_COLLISION", nl, nt, f"Legend {nl} collides with {nt}")
         for na, ba, _ in all_titles_labels:
@@ -2813,7 +3184,7 @@ def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]
 
     # Colorbar vs free texts and main titles/labels
     for nc, bc, cbar_ax in colorbars:
-        for nt, bt in free_texts:
+        for nt, bt, _, _ in free_texts:
             if _boxes_collide(bc, bt, pad_px=pad):
                 _add("COLORBAR_TEXT_COLLISION", nc, nt, f"Colorbar {nc} collides with {nt}")
         for na, ba, owner_ax in all_titles_labels:
@@ -2821,7 +3192,7 @@ def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]
                 _add("COLORBAR_LABEL_COLLISION", nc, na, f"Colorbar {nc} collides with {na}")
 
     # Free Text vs Data artists (PathCollection dots, BarContainer bars, LineCollection errorbars)
-    for nt, bt in free_texts:
+    for nt, bt, _, _ in free_texts:
         for nd, bd, _ in data_boxes:
             if _boxes_collide(bt, bd, pad_px=pad):
                 _add("TEXT_DATA_COLLISION", nt, nd, f"Text {nt} overlaps data artist {nd}")
@@ -2829,7 +3200,8 @@ def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]
 
     return {
         "passed": len(collisions) == 0,
-        "min_pad_px": pad,
+        "min_pad_px": base_pad,
+        "effective_pad_px": round(pad, 3),
         "collision_count": len(collisions),
         "collisions": collisions,
     }

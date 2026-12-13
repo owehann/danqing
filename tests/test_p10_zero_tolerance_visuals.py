@@ -21,7 +21,8 @@ from danqing.visual_hygiene import (
 
 
 def test_p10_version_manifest_header_and_exact_10_cli_subcommands(tmp_path: Path) -> None:
-    assert danqing.__version__ == "2.0.0"
+    major, minor = (int(x) for x in danqing.__version__.split(".")[:2])
+    assert (major, minor) >= (2, 0)
 
     parser = _build_parser()
     subparsers_action = next(
@@ -150,9 +151,11 @@ def test_p10_gate2_raster_plot_bypass_and_microscopy_exemptions(tmp_path: Path) 
     plt.close(fig_he)
     assert m_he["raster_bypass_hits"] == []
 
-    # Exemption 3: 2D scalar matrix heatmap
+    # Exemption 3: 2D scalar matrix heatmap (with colorbar for P11 compliance)
     fig_hm, ax_hm = plt.subplots(figsize=(9.2, 4.5), dpi=120)
-    ax_hm.imshow(np.arange(25, dtype=float).reshape(5, 5), cmap="viridis")
+    im_hm = ax_hm.imshow(np.arange(25, dtype=float).reshape(5, 5), cmap="viridis")
+    cb_hm = fig_hm.colorbar(im_hm, ax=ax_hm)
+    cb_hm.ax.tick_params(labelsize=8.5)
     ax_hm.set_title("Feature Matrix", fontsize=10.5, fontweight="bold")
     ax_hm.tick_params(labelsize=8.5)
     m_hm = savefig_verified(fig_hm, tmp_path / "raster_ok_2d.png", target_width_in=9.2, strict=True)

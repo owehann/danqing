@@ -7,6 +7,7 @@ Usage:
 
 from __future__ import annotations
 
+import colorsys
 import hashlib
 import json
 import math
@@ -21,6 +22,7 @@ from .auto_repair import repair_figure_layout
 from .palettes import get_palette
 from .visual_hygiene import (
     _INTERNAL_AUDIT_PATTERNS,
+    _patch_full_display_bbox,
     check_figure_collisions,
     check_publication_nomenclature,
     check_species_symbol_coherence,
@@ -69,6 +71,37 @@ _POS_POLARITY_TERMS = frozenset(
 )
 _NEG_POLARITY_TERMS = frozenset(
     {"negative", "neg", "down", "left", "depleted", "lower", "decrease", "loss"}
+)
+_BOLD_FONTWEIGHT_NAMES = frozenset(
+    {"bold", "semibold", "demibold", "demi", "heavy", "extra bold", "extrabold", "ultrabold", "black"}
+)
+_RELAXED_010_THRESH_RE = re.compile(
+    r"(?i)\b(?:bh[- ]?fdr|fdr|padj|p[\s_-]?adj|q|p)\s*<=?\s*0?\.10?\b(?!\d)"
+)
+_BORDERLINE_FDR_VAL_RE = re.compile(
+    r"(?i)\b(?:bh[- ]?fdr|fdr|padj|p[\s_-]?adj|q|q[\s_-]?val(?:ue)?)\s*=\s*0?\.0[5-9]\d*\b"
+)
+_EFFECT_RATIO_AXIS_RE = re.compile(
+    r"(?i:\bhazard\s+ratio\b|\bodds\s+ratio\b|\brelative\s+risk\b|\brisk\s+ratio\b|\bhedges['’]?\s*g\b)"
+    r"|(?:\b(?:HR|OR|aHR|aOR|mOR)\b)"
+)
+_COLORBAR_TEXT_KEY_RE = re.compile(
+    r"(?i)\b(?:colorbar|color\s*=|color\s+scale|z[- ]?score|log2fc|expression|key:)\b"
+)
+_COLOR_GROUP_KEY_RE = re.compile(
+    r"(?i)\b(?:key:|legend|lighter\s+box|darker\s+box|blue\s*=|orange\s*=|red\s*=|teal\s*=|green\s*=|purple\s*=|pre[- ]?tx.*post[- ]?tx)\b"
+)
+_TIME_PRE_RE = re.compile(
+    r"(?i)\b(?:pre(?:[- _]?tx)?|baseline|pb1|t0|day\s*0|week\s*0|untreated)\b"
+)
+_TIME_POST_RE = re.compile(
+    r"(?i)\b(?:post(?:[- _]?tx)?|on[- _]?tx|pb2|follow[- _]?up|treated|3m\s*post)\b"
+)
+_TRUNCATED_TICK_RE = re.compile(
+    r"(?:_$|[_-](?:Ak|STA|Be|Bet|Si|Sig|Sign|Signa|Signal|Path|Pathw|Pathwa|"
+    r"Inflam|Interf|Glycol|Apopto|Hypox|Angiog|Epith|Mesen|Oxidat|Cytok|Chemok|Phosp|Phosph|"
+    r"Activ|Inhib|Regul|Metab|Respon|Transd|Express)$)"
+    r"|(?:\b(?:PI3K_Ak|JAK_STA|NFkB_|TGF_Be|WNT_Bet|Hedgeho|Apoptos|Glycoly|Hypoxi|Inflamm|Interfe)\b)"
 )
 
 _COLUMN_WIDTH_MM: dict[str, float] = {
@@ -273,6 +306,125 @@ def _polarity_sign(term: str) -> int:
     return 0
 
 
+def _artist_is_bold(artist: Any) -> bool:
+    weight = artist.get_fontweight() if hasattr(artist, "get_fontweight") else None
+    if weight is None or isinstance(weight, bool):
+        return False
+    if isinstance(weight, (int, float)):
+        return float(weight) >= 600.0
+    ws = str(weight).strip().lower()
+    try:
+        return float(ws) >= 600.0
+    except ValueError:
+        return ws in _BOLD_FONTWEIGHT_NAMES
+
+
+def _to_rgba_tuple(color: Any) -> tuple[float, float, float, float] | None:
+    if color is None:
+        return None
+    try:
+        from matplotlib.colors import to_rgba  # noqa: PLC0415
+
+        r, g, b, a = to_rgba(color)
+        return (float(r), float(g), float(b), float(a))
+    except Exception:
+        return None
+
+
+def _rgba_is_chromatic(color: Any) -> bool:
+    rgba = _to_rgba_tuple(color)
+    if rgba is None or rgba[3] <= 0.05:
+        return False
+    _, sat, val = colorsys.rgb_to_hsv(rgba[0], rgba[1], rgba[2])
+    return (sat > 0.25) and (val > 0.25)
+
+
+def _distinct_chromatic_rgbs(colors: list[Any], min_dist: float = 0.15) -> list[tuple[float, float, float]]:
+    reps: list[tuple[float, float, float]] = []
+    for c in colors:
+        rgba = _to_rgba_tuple(c)
+        if rgba is None or rgba[3] <= 0.05:
+            continue
+        _, sat, val = colorsys.rgb_to_hsv(rgba[0], rgba[1], rgba[2])
+        if sat <= 0.25 or val <= 0.25:
+            continue
+        rgb = (rgba[0], rgba[1], rgba[2])
+        if all(
+            math.sqrt((rgb[0] - r0) ** 2 + (rgb[1] - g0) ** 2 + (rgb[2] - b0) ** 2) > min_dist
+            for r0, g0, b0 in reps
+        ):
+            reps.append(rgb)
+    return reps
+
+
+def _is_closed_axis_aligned_rect(verts: Any, codes: Any = None) -> bool:
+    try:
+        arr = np.asarray(verts, dtype=np.float64)
+    except Exception:
+        return False
+    if arr.ndim != 2 or arr.shape[1] < 2 or len(arr) < 4 or len(arr) > 8:
+        return False
+    pts = arr[:, :2]
+    if codes is not None:
+        try:
+            c_arr = np.asarray(codes).ravel()
+            if len(c_arr) == len(pts):
+                # Drop Matplotlib Path.CLOSEPOLY (79) dummy closing vertex
+                pts = pts[c_arr != 79]
+        except Exception:
+            pass
+    if len(pts) < 4 or not np.all(np.isfinite(pts)):
+        return False
+    uniq_pts = {(round(float(x), 5), round(float(y), 5)) for x, y in pts}
+    if len(uniq_pts) != 4:
+        return False
+    xs = sorted({p[0] for p in uniq_pts})
+    ys = sorted({p[1] for p in uniq_pts})
+    return len(xs) == 2 and len(ys) == 2 and (xs[1] - xs[0]) > 1e-9 and (ys[1] - ys[0]) > 1e-9
+
+
+def _detect_boxplot_boxes(ax: Any, bar_patch_ids: set[int]) -> tuple[int, list[Any]]:
+    """Detect boxplot boxes (both patch_artist=True PathPatch/Polygon and patch_artist=False Line2D)."""
+    from matplotlib.patches import FancyBboxPatch, PathPatch, Polygon, Rectangle  # noqa: PLC0415
+
+    n_2pt_axis_lines = 0
+    rect_line_count = 0
+    for line in getattr(ax, "lines", []) or []:
+        if hasattr(line, "get_visible") and not line.get_visible():
+            continue
+        if line.get_transform() is not ax.transData:
+            continue
+        x_vals = _coerce_float_array(line.get_xdata(), ax.convert_xunits)
+        y_vals = _coerce_float_array(line.get_ydata(), ax.convert_yunits)
+        if not x_vals or not y_vals or len(x_vals) != len(y_vals):
+            continue
+        if len(x_vals) == 2:
+            if abs(x_vals[1] - x_vals[0]) <= 1e-9 or abs(y_vals[1] - y_vals[0]) <= 1e-9:
+                n_2pt_axis_lines += 1
+        elif 4 <= len(x_vals) <= 6:
+            verts = np.column_stack([x_vals, y_vals])
+            if _is_closed_axis_aligned_rect(verts):
+                rect_line_count += 1
+
+    ax_bg = getattr(ax, "patch", None)
+    box_facecolors: list[Any] = []
+    for patch in getattr(ax, "patches", []) or []:
+        if patch is ax_bg or id(patch) in bar_patch_ids or not patch.get_visible():
+            continue
+        if isinstance(patch, (FancyBboxPatch, Rectangle)):
+            continue
+        if isinstance(patch, (PathPatch, Polygon)):
+            path = patch.get_path()
+            if path is not None and _is_closed_axis_aligned_rect(path.vertices, path.codes):
+                box_facecolors.append(patch.get_facecolor())
+
+    if box_facecolors and n_2pt_axis_lines >= max(3, 2 * len(box_facecolors)):
+        return len(box_facecolors), box_facecolors
+    if rect_line_count >= 1 and n_2pt_axis_lines >= max(3, 3 * rect_line_count):
+        return rect_line_count, []
+    return 0, []
+
+
 def extract_figure_canvas_manifest(
     fig: Any,
     *,
@@ -283,16 +435,19 @@ def extract_figure_canvas_manifest(
     glossary: dict[str, str] | str | Path | None = None,
 ) -> dict[str, Any]:
     """Extract live rendered Matplotlib text, projected font metrics, v2.0 vector geometries, collisions, and P10 audits."""
-    from matplotlib.collections import PathCollection  # noqa: PLC0415
-    from matplotlib.container import BarContainer  # noqa: PLC0415
+    from matplotlib.collections import LineCollection, PathCollection  # noqa: PLC0415
+    from matplotlib.container import BarContainer, ErrorbarContainer  # noqa: PLC0415
+    from matplotlib.patches import FancyBboxPatch, Rectangle  # noqa: PLC0415
     from matplotlib.quiver import Quiver  # noqa: PLC0415
     from matplotlib.ticker import FixedFormatter  # noqa: PLC0415
+    from matplotlib.transforms import BlendedGenericTransform  # noqa: PLC0415
 
     fig.canvas.draw()
     renderer = fig.canvas.get_renderer()
     fig_w_in = max(0.25, float(fig.get_size_inches()[0]))
     fig_h_in = max(0.25, float(fig.get_size_inches()[1]))
     scale = float(target_width_in) / fig_w_in
+    fig_bb = (float(fig.bbox.x0), float(fig.bbox.y0), float(fig.bbox.x1), float(fig.bbox.y1))
 
     entries: list[dict[str, Any]] = []
     seen_ids: set[int] = set()
@@ -314,6 +469,7 @@ def extract_figure_canvas_manifest(
                 "text": txt,
                 "raw_pt": round(raw_pt, 3),
                 "eff_pt": eff_pt,
+                "is_bold": _artist_is_bold(artist),
             }
         )
 
@@ -332,6 +488,30 @@ def extract_figure_canvas_manifest(
     panel_order_hits: list[dict[str, Any]] = []
     semantic_polarity_hits: list[dict[str, Any]] = []
     main_axes_records: list[dict[str, Any]] = []
+    axes_color_meta: list[dict[str, Any]] = []
+
+    # P11-8b: Figure-level patch border clipping
+    fig_bg_patch = getattr(fig, "patch", None)
+    for fp_idx, fpatch in enumerate(getattr(fig, "patches", []) or []):
+        if fpatch is fig_bg_patch or not fpatch.get_visible():
+            continue
+        if isinstance(fpatch, (FancyBboxPatch, Rectangle)):
+            fbb = _patch_full_display_bbox(fpatch, renderer)
+            if fbb is not None and (
+                fbb[0] < fig_bb[0] - 1.0
+                or fbb[2] > fig_bb[2] + 1.0
+                or fbb[1] < fig_bb[1] - 1.0
+                or fbb[3] > fig_bb[3] + 1.0
+            ):
+                clipping_hits.append(
+                    {
+                        "rule_code": "PATCH_BORDER_CLIPPED",
+                        "severity": "HIGH",
+                        "ax_index": None,
+                        "patch_index": fp_idx,
+                        "detail": f"Figure patch fig.patch[{fp_idx}] extends outside figure canvas bounds",
+                    }
+                )
 
     fig_suptitle_str = ""
     if getattr(fig, "_suptitle", None) is not None and fig._suptitle.get_visible():
@@ -439,10 +619,20 @@ def extract_figure_canvas_manifest(
         bar_series: list[dict[str, Any]] = []
         bar_rects_vertical: list[tuple[float, float, float, float]] = []  # (center, width, baseline, height)
         bar_rects_horizontal: list[tuple[float, float, float, float]] = []  # (center, height, baseline, width)
+        bar_patch_ids: set[int] = set()
+        ax_bar_facecolors: list[Any] = []
+        ax_scatter_facecolors: list[Any] = []
+        has_colormapped_scatter = False
+        has_visible_line_collection = False
+        has_errorbar_container = any(isinstance(c, ErrorbarContainer) for c in getattr(ax, "containers", []))
 
         # Scatter series (PathCollection strictly bound to ax.transData via offset_transform or transform)
         for coll in getattr(ax, "collections", []):
             if hasattr(coll, "get_visible") and not coll.get_visible():
+                continue
+            if isinstance(coll, LineCollection):
+                if coll.get_segments():
+                    has_visible_line_collection = True
                 continue
             if isinstance(coll, Quiver):
                 # P10-4: Unphysical quiver harpoon arrow detection
@@ -540,6 +730,24 @@ def extract_figure_canvas_manifest(
             all_ys.extend(ys_p)
             clipped = sum(1 for px, py in pts if _is_clipped(px, py))
             ax_clipped_count += clipped
+            c_arr = coll.get_array()
+            if c_arr is not None:
+                try:
+                    c_vals = np.asarray(c_arr, dtype=np.float64).ravel()
+                    c_fin = c_vals[np.isfinite(c_vals)]
+                    if c_fin.size > 1 and len(np.unique(np.round(c_fin, 6))) > 1:
+                        has_colormapped_scatter = True
+                except Exception:
+                    pass
+            fcs = coll.get_facecolors()
+            if fcs is not None and len(fcs) > 0:
+                for fc_row in fcs[:2000]:
+                    ax_scatter_facecolors.append(fc_row)
+            else:
+                ecs = coll.get_edgecolors()
+                if ecs is not None and len(ecs) > 0:
+                    for ec_row in ecs[:2000]:
+                        ax_scatter_facecolors.append(ec_row)
             scatter_series.append(
                 {
                     "n_points": len(pts),
@@ -607,6 +815,8 @@ def extract_figure_canvas_manifest(
             baselines: list[float] = []
             bar_clipped = 0
             for rect in patches:
+                bar_patch_ids.add(id(rect))
+                ax_bar_facecolors.append(rect.get_facecolor())
                 rx = float(rect.get_x())
                 ry = float(rect.get_y())
                 rw = float(rect.get_width())
@@ -1144,9 +1354,241 @@ def extract_figure_canvas_manifest(
                     }
                 )
 
-        # Collect main axis layout metadata for P10-5 panel tag ordering check
         ax_pos = ax.get_position()
         ax_disp_bb = ax.get_window_extent(renderer)
+        ax_bb_tuple = (
+            float(ax_disp_bb.x0),
+            float(ax_disp_bb.y0),
+            float(ax_disp_bb.x1),
+            float(ax_disp_bb.y1),
+        )
+
+        # P11-8b: PATCH_BORDER_CLIPPED for axes FancyBboxPatch / non-bar non-span Rectangle
+        ax_bg_patch = getattr(ax, "patch", None)
+        for p_idx, patch in enumerate(getattr(ax, "patches", []) or []):
+            if patch is ax_bg_patch or id(patch) in bar_patch_ids or not patch.get_visible():
+                continue
+            if not isinstance(patch, (FancyBboxPatch, Rectangle)):
+                continue
+            if isinstance(patch, Rectangle) and not isinstance(patch, FancyBboxPatch):
+                if isinstance(patch.get_data_transform(), BlendedGenericTransform):
+                    continue
+            pbb = _patch_full_display_bbox(patch, renderer)
+            if pbb is None:
+                continue
+            clipped_ax_p = bool(patch.get_clip_on()) and (
+                pbb[0] < ax_bb_tuple[0] - 1.0
+                or pbb[2] > ax_bb_tuple[2] + 1.0
+                or pbb[1] < ax_bb_tuple[1] - 1.0
+                or pbb[3] > ax_bb_tuple[3] + 1.0
+            )
+            clipped_fig_p = (
+                pbb[0] < fig_bb[0] - 1.0
+                or pbb[2] > fig_bb[2] + 1.0
+                or pbb[1] < fig_bb[1] - 1.0
+                or pbb[3] > fig_bb[3] + 1.0
+            )
+            if clipped_ax_p or clipped_fig_p:
+                clipping_hits.append(
+                    {
+                        "rule_code": "PATCH_BORDER_CLIPPED",
+                        "severity": "HIGH",
+                        "ax_index": ax_index,
+                        "patch_index": p_idx,
+                        "detail": (
+                            f"Axes[{ax_index}] patch[{p_idx}] border (including boxstyle pad) "
+                            f"is clipped outside {'axes' if clipped_ax_p else 'figure'} bounds"
+                        ),
+                    }
+                )
+
+        # P11-7a: RELAXED_FDR_010_HIGHLIGHT
+        relaxed_010_match = next(
+            (s for s in ax_strings if _RELAXED_010_THRESH_RE.search(s) or _BORDERLINE_FDR_VAL_RE.search(s)),
+            None,
+        )
+        if relaxed_010_match is not None and (ax_bar_facecolors or ax_scatter_facecolors):
+            has_chromatic_series = any(_rgba_is_chromatic(c) for c in ax_bar_facecolors) or any(
+                _rgba_is_chromatic(c) for c in ax_scatter_facecolors
+            )
+            if has_chromatic_series:
+                stat_graphics_hits.append(
+                    {
+                        "rule_code": "RELAXED_FDR_010_HIGHLIGHT",
+                        "severity": "CRITICAL",
+                        "ax_index": ax_index,
+                        "matched_text": relaxed_010_match,
+                        "detail": (
+                            f"Axes[{ax_index}] highlights bar/scatter series in chromatic color under relaxed/borderline "
+                            f"significance label ({relaxed_010_match!r}); reserve chromatic highlight for q/FDR < 0.05"
+                        ),
+                    }
+                )
+
+        # P11-7b: NAKED_BOXPLOT_NO_POINTS
+        n_boxplot_boxes, boxplot_facecolors = _detect_boxplot_boxes(ax, bar_patch_ids)
+        if n_boxplot_boxes >= 1 and len(scatter_series) == 0:
+            stat_graphics_hits.append(
+                {
+                    "rule_code": "NAKED_BOXPLOT_NO_POINTS",
+                    "severity": "CRITICAL",
+                    "ax_index": ax_index,
+                    "n_boxes": n_boxplot_boxes,
+                    "detail": (
+                        f"Axes[{ax_index}] renders {n_boxplot_boxes} naked boxplot(s) without overlaid "
+                        f"individual observation PathCollection scatter points"
+                    ),
+                }
+            )
+
+        # P11-7c: EFFECT_RATIO_WITHOUT_CI
+        eff_hdr = " ".join(s for s in (ax_xlabel_txt, ax_ylabel_txt, ax_title_txt) if s)
+        if eff_hdr and _EFFECT_RATIO_AXIS_RE.search(eff_hdr):
+            point_estimates: list[tuple[float, float]] = []
+            for sc_s in scatter_series:
+                for px, py in sc_s["points"]:
+                    point_estimates.append((float(px), float(py)))
+            for ls_s in line_series:
+                if ls_s["marker"] not in ("None", "none", "", " "):
+                    for px, py in ls_s["points"]:
+                        point_estimates.append((float(px), float(py)))
+            has_point_or_bar = bool(point_estimates) or bool(bar_series)
+            if has_point_or_bar:
+                has_bar_err = any(b["has_errorbar"] for b in bar_series)
+                has_2pt_whisker = False
+                tol_x = 1e-4 * max(1.0, x_hi - x_lo)
+                tol_y = 1e-4 * max(1.0, y_hi - y_lo)
+                for ls_s in line_series:
+                    pts_l = ls_s["points"]
+                    if len(pts_l) != 2:
+                        continue
+                    (lx0, ly0), (lx1, ly1) = pts_l[0], pts_l[1]
+                    is_h_seg = abs(ly1 - ly0) <= tol_y and abs(lx1 - lx0) > tol_x
+                    is_v_seg = abs(lx1 - lx0) <= tol_x and abs(ly1 - ly0) > tol_y
+                    if not (is_h_seg or is_v_seg):
+                        continue
+                    if not point_estimates:
+                        has_2pt_whisker = True
+                        break
+                    for px, py in point_estimates:
+                        if is_h_seg and abs(ly0 - py) <= 0.05 * max(1.0, y_hi - y_lo) and (min(lx0, lx1) - tol_x <= px <= max(lx0, lx1) + tol_x):
+                            has_2pt_whisker = True
+                            break
+                        if is_v_seg and abs(lx0 - px) <= 0.05 * max(1.0, x_hi - x_lo) and (min(ly0, ly1) - tol_y <= py <= max(ly0, ly1) + tol_y):
+                            has_2pt_whisker = True
+                            break
+                    if has_2pt_whisker:
+                        break
+                if not (has_visible_line_collection or has_errorbar_container or has_bar_err or has_2pt_whisker):
+                    stat_graphics_hits.append(
+                        {
+                            "rule_code": "EFFECT_RATIO_WITHOUT_CI",
+                            "severity": "CRITICAL",
+                            "ax_index": ax_index,
+                            "detail": (
+                                f"Axes[{ax_index}] plots effect-size/ratio estimates ({eff_hdr!r}) "
+                                f"without confidence-interval errorbar or whisker segments"
+                            ),
+                        }
+                    )
+
+        # P11-7d: TRIVIAL_ZERO_VARIANCE_HERO_BAR
+        ax_area_frac = float(ax_pos.width) * float(ax_pos.height)
+        all_bar_mags = [abs(v) for b in bar_series for v in b["values"]]
+        if ax_area_frac > 0.25 and len(all_bar_mags) == 2:
+            if min(all_bar_mags) <= 1e-9 and max(all_bar_mags) > 1e-9:
+                stat_graphics_hits.append(
+                    {
+                        "rule_code": "TRIVIAL_ZERO_VARIANCE_HERO_BAR",
+                        "severity": "HIGH",
+                        "ax_index": ax_index,
+                        "area_fraction": round(ax_area_frac, 4),
+                        "bar_magnitudes": [round(v, 4) for v in all_bar_mags],
+                        "detail": (
+                            f"Axes[{ax_index}] devotes {ax_area_frac * 100:.1f}% of figure area (> 25%) to a "
+                            f"trivial 2-bar plot with one zero bar ({all_bar_mags})"
+                        ),
+                    }
+                )
+
+        # P11-9b: CHRONOLOGICAL_ORDER_INVERSION & P11-9c: TRUNCATED_TICK_LABEL
+        for t_axis_name, t_labels in (("x", x_ticks), ("y", y_ticks)):
+            time_groups: dict[str, list[tuple[str, int, str]]] = {}
+            for t_idx, t_lbl in enumerate(t_labels):
+                if _TRUNCATED_TICK_RE.search(t_lbl):
+                    stat_graphics_hits.append(
+                        {
+                            "rule_code": "TRUNCATED_TICK_LABEL",
+                            "severity": "HIGH",
+                            "ax_index": ax_index,
+                            "axis": t_axis_name,
+                            "label": t_lbl,
+                            "detail": f"Axes[{ax_index}] {t_axis_name}-tick label {t_lbl!r} appears truncated mid-token",
+                        }
+                    )
+                has_pre = bool(_TIME_PRE_RE.search(t_lbl))
+                has_post = bool(_TIME_POST_RE.search(t_lbl))
+                if has_pre and not has_post:
+                    pref = re.sub(r"\s+", " ", _TIME_PRE_RE.sub("", t_lbl)).strip(" -_:()").lower()
+                    time_groups.setdefault(pref, []).append(("PRE", t_idx, t_lbl))
+                elif has_post and not has_pre:
+                    pref = re.sub(r"\s+", " ", _TIME_POST_RE.sub("", t_lbl)).strip(" -_:()").lower()
+                    time_groups.setdefault(pref, []).append(("POST", t_idx, t_lbl))
+            for pref_k, items in time_groups.items():
+                pre_items = [it for it in items if it[0] == "PRE"]
+                post_items = [it for it in items if it[0] == "POST"]
+                if pre_items and post_items:
+                    min_post = min(post_items, key=lambda it: it[1])
+                    max_pre = max(pre_items, key=lambda it: it[1])
+                    if min_post[1] < max_pre[1]:
+                        stat_graphics_hits.append(
+                            {
+                                "rule_code": "CHRONOLOGICAL_ORDER_INVERSION",
+                                "severity": "CRITICAL",
+                                "ax_index": ax_index,
+                                "axis": t_axis_name,
+                                "group_prefix": pref_k,
+                                "post_label": min_post[2],
+                                "pre_label": max_pre[2],
+                                "detail": (
+                                    f"Axes[{ax_index}] {t_axis_name}-axis places POST label {min_post[2]!r} "
+                                    f"(idx={min_post[1]}) before matching PRE label {max_pre[2]!r} (idx={max_pre[1]})"
+                                ),
+                            }
+                        )
+                        break
+
+        # Collect per-axis color/legend metadata for P11-9a (evaluated after all axes & legends)
+        has_2d_heatmap = False
+        for img_c in getattr(ax, "images", []) or []:
+            if hasattr(img_c, "get_visible") and not img_c.get_visible():
+                continue
+            raw_c = img_c.get_array()
+            if raw_c is not None and np.asarray(raw_c).ndim == 2:
+                has_2d_heatmap = True
+                break
+        non_num_ticks = max(
+            sum(1 for t in x_ticks if not _is_numeric_tick_label(t)),
+            sum(1 for t in y_ticks if not _is_numeric_tick_label(t)),
+        )
+        axes_color_meta.append(
+            {
+                "ax_index": ax_index,
+                "has_2d_heatmap": has_2d_heatmap,
+                "has_colormapped_scatter": has_colormapped_scatter,
+                "n_boxplot_boxes": n_boxplot_boxes,
+                "boxplot_facecolors": boxplot_facecolors,
+                "n_bar_containers": len(bar_series),
+                "bar_facecolors": ax_bar_facecolors,
+                "n_scatter_series": len(scatter_series),
+                "scatter_facecolors": ax_scatter_facecolors,
+                "scatter_total_pts": sum(s["n_points"] for s in scatter_series),
+                "non_numeric_tick_count": non_num_ticks,
+                "has_ax_legend": bool(leg is not None and (not hasattr(leg, "get_visible") or leg.get_visible())),
+            }
+        )
+
+        # Collect main axis layout metadata for P10-5 panel tag ordering check
         ax_panel_tag: str | None = None
         for t_cand in (getattr(ax, "_left_title", None), getattr(ax, "title", None)):
             if t_cand is not None and (not hasattr(t_cand, "get_visible") or t_cand.get_visible()):
@@ -1210,6 +1652,51 @@ def extract_figure_canvas_manifest(
         _add_artist("legend_title", fl.get_title())
         for lt in fl.get_texts():
             _add_artist("legend_text", lt)
+
+    # P11-9a: MISSING_COLORBAR_OR_LEGEND across all axes
+    has_any_colorbar = any(
+        a.get_visible() and (getattr(a, "_colorbar", None) is not None or a.get_label() == "<colorbar>")
+        for a in fig.get_axes()
+    )
+    has_fig_legend = any(not hasattr(fl, "get_visible") or fl.get_visible() for fl in getattr(fig, "legends", []))
+    all_canvas_blob = "\n".join(e["text"] for e in entries)
+    has_cbar_key_text = bool(_COLORBAR_TEXT_KEY_RE.search(all_canvas_blob))
+    has_group_key_text = bool(_COLOR_GROUP_KEY_RE.search(all_canvas_blob))
+    for cm in axes_color_meta:
+        ax_i = cm["ax_index"]
+        ax_has_leg = bool(cm["has_ax_legend"]) or has_fig_legend
+        if (cm["has_2d_heatmap"] or cm["has_colormapped_scatter"]) and not has_any_colorbar and not ax_has_leg and not has_cbar_key_text:
+            stat_graphics_hits.append(
+                {
+                    "rule_code": "MISSING_COLORBAR_OR_LEGEND",
+                    "severity": "HIGH",
+                    "ax_index": ax_i,
+                    "detail": (
+                        f"Axes[{ax_i}] renders a 2D heatmap or colormapped scatter without a colorbar or scale key"
+                    ),
+                }
+            )
+            continue
+        if not ax_has_leg and not has_group_key_text:
+            multi_box = cm["n_boxplot_boxes"] >= 2 and len(_distinct_chromatic_rgbs(cm["boxplot_facecolors"])) >= 2
+            multi_bar = cm["n_bar_containers"] >= 2 and len(_distinct_chromatic_rgbs(cm["bar_facecolors"])) >= 2
+            multi_sc_rgbs = len(_distinct_chromatic_rgbs(cm["scatter_facecolors"]))
+            multi_sc = (cm["n_scatter_series"] >= 2 and multi_sc_rgbs >= 2) or (
+                cm["n_scatter_series"] == 1
+                and multi_sc_rgbs >= 2
+                and (cm["non_numeric_tick_count"] == 0 or cm["scatter_total_pts"] > cm["non_numeric_tick_count"])
+            )
+            if multi_box or multi_bar or multi_sc:
+                stat_graphics_hits.append(
+                    {
+                        "rule_code": "MISSING_COLORBAR_OR_LEGEND",
+                        "severity": "HIGH",
+                        "ax_index": ax_i,
+                        "detail": (
+                            f"Axes[{ax_i}] encodes >= 2 distinct chromatic series/groups without a legend or color key"
+                        ),
+                    }
+                )
 
     # P10-3c: ZERO_ROUNDED_PVALUE_TEXT across all rendered Text artists
     for e in entries:
@@ -1304,6 +1791,8 @@ def extract_figure_canvas_manifest(
     eff_pts = [e["eff_pt"] for e in entries if e["eff_pt"] > 0]
     min_eff_pt = round(min(eff_pts), 3) if eff_pts else None
     median_eff_pt = round(statistics.median(eff_pts), 3) if eff_pts else None
+    n_bold = sum(1 for e in entries if e.get("is_bold"))
+    bold_ratio_observed = round(n_bold / len(entries), 4) if entries else 0.0
 
     canvas_strings = [e["text"] for e in entries]
     cjk_leaks = [
@@ -1343,6 +1832,7 @@ def extract_figure_canvas_manifest(
         "scale_factor": round(scale, 4),
         "min_eff_pt_observed": min_eff_pt,
         "median_eff_pt_observed": median_eff_pt,
+        "bold_ratio_observed": bold_ratio_observed,
         "text_artist_count": len(entries),
         "canvas_strings": canvas_strings,
         "text_entries": entries,
@@ -1372,6 +1862,8 @@ def savefig_verified(
     *,
     target_width_in: float = 9.2,
     min_eff_pt: float = 7.0,
+    min_median_eff_pt: float = 7.6,
+    max_bold_ratio: float = 0.75,
     min_pad_px: float = 2.0,
     auto_repair: bool = False,
     strict: bool = True,
@@ -1386,21 +1878,33 @@ def savefig_verified(
     """Audit live Matplotlib canvas before saving; optionally auto-repair layout & emit `<out>.canvas.json`."""
     out_p = Path(out_path)
     repair_report: dict[str, Any] | None = None
-    if auto_repair:
-        repair_report = repair_figure_layout(
+    orig_dpi = float(fig.dpi)
+    eval_dpi = savefig_kwargs.get("dpi")
+    switched_dpi = False
+    try:
+        if isinstance(eval_dpi, (int, float)) and float(eval_dpi) > 0 and abs(float(eval_dpi) - orig_dpi) > 1e-6:
+            fig.set_dpi(float(eval_dpi))
+            switched_dpi = True
+        if auto_repair:
+            repair_report = repair_figure_layout(
+                fig,
+                target_width_in=target_width_in,
+                min_eff_pt=min_eff_pt,
+                min_median_eff_pt=min_median_eff_pt,
+                min_pad_px=min_pad_px,
+            )
+        manifest = extract_figure_canvas_manifest(
             fig,
             target_width_in=target_width_in,
-            min_eff_pt=min_eff_pt,
+            slide_num=slide_num,
             min_pad_px=min_pad_px,
+            nomenclature_profile=nomenclature_profile,
+            glossary=glossary,
         )
-    manifest = extract_figure_canvas_manifest(
-        fig,
-        target_width_in=target_width_in,
-        slide_num=slide_num,
-        min_pad_px=min_pad_px,
-        nomenclature_profile=nomenclature_profile,
-        glossary=glossary,
-    )
+    finally:
+        if switched_dpi:
+            fig.set_dpi(orig_dpi)
+
     if repair_report is not None:
         manifest["auto_repair_report"] = repair_report
 
@@ -1413,9 +1917,17 @@ def savefig_verified(
         blocking_errors.append(manifest["species_ortholog_hits"][0]["detail"])
     if manifest["collision_report"].get("collision_count", 0) > 0:
         first_c = manifest["collision_report"]["collisions"][0]
-        blocking_errors.append(f"Artist collision ({first_c.get('rule')}): {first_c.get('detail')}")
-    if not allow_axis_clipping and manifest.get("clipping_hits"):
-        first_clip = manifest["clipping_hits"][0]
+        c_rule = first_c.get("rule_code") or first_c.get("rule")
+        blocking_errors.append(f"Artist collision ({c_rule}): {first_c.get('detail')}")
+    all_clips = manifest.get("clipping_hits") or []
+    patch_clips = [h for h in all_clips if h.get("rule_code") == "PATCH_BORDER_CLIPPED"]
+    data_clips = [h for h in all_clips if h.get("rule_code") != "PATCH_BORDER_CLIPPED"]
+    if patch_clips:
+        blocking_errors.append(
+            f"PATCH_BORDER_CLIPPED: {patch_clips[0].get('detail', 'Patch border clipped outside axes/figure bounds')}"
+        )
+    if not allow_axis_clipping and data_clips:
+        first_clip = data_clips[0]
         blocking_errors.append(
             f"SILENT_OUTLIER_CLIPPING: {first_clip.get('detail', 'Plotted data points clipped outside axis limits')}"
         )
@@ -1436,6 +1948,20 @@ def savefig_verified(
     if min_obs is not None and min_obs < float(min_eff_pt) - 1e-6:
         blocking_errors.append(
             f"Projected font below floor: min_eff_pt={min_obs:.2f} < {float(min_eff_pt):.2f} pt"
+        )
+    median_obs = manifest.get("median_eff_pt_observed")
+    if median_obs is not None and median_obs < float(min_median_eff_pt) - 1e-6:
+        blocking_errors.append(
+            f"PROJECTED_MEDIAN_FONT_BELOW_FLOOR: median_eff_pt={median_obs:.2f} < {float(min_median_eff_pt):.2f} pt"
+        )
+    bold_obs = manifest.get("bold_ratio_observed")
+    if (
+        bold_obs is not None
+        and int(manifest.get("text_artist_count", 0)) >= 5
+        and bold_obs > float(max_bold_ratio) + 1e-6
+    ):
+        blocking_errors.append(
+            f"BOLD_RATIO_OVERLOAD: bold_ratio={bold_obs:.2%} > {float(max_bold_ratio):.0%}"
         )
     if nomenclature_report := manifest.get("nomenclature_report"):
         if nomenclature_report.get("enforced"):

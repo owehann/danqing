@@ -14,7 +14,7 @@ from typing import Any
 
 import numpy as np
 
-from .visual_hygiene import check_figure_collisions
+from .visual_hygiene import _clip_segment_to_bbox, _line_display_points, check_figure_collisions
 
 
 def _bbox_tuple(bbox: Any) -> tuple[float, float, float, float]:
@@ -94,10 +94,16 @@ def _measure_border_clips(
     }
 
 
-def _lift_typography_floor(fig: Any, target_width_in: float, min_eff_pt: float) -> list[str]:
+def _lift_typography_floor(
+    fig: Any,
+    target_width_in: float,
+    min_eff_pt: float,
+    min_median_eff_pt: float = 7.6,
+) -> list[str]:
     fig_w_in = max(0.25, float(fig.get_size_inches()[0]))
     scale = float(target_width_in) / fig_w_in
-    req_raw = (float(min_eff_pt) + 0.15) / max(0.1, scale)
+    target_floor = max(float(min_eff_pt), float(min_median_eff_pt))
+    req_raw = (target_floor + 0.15) / max(0.1, scale)
     lifted = 0
 
     def _lift(art: Any, extra: float = 0.0) -> None:
@@ -282,7 +288,8 @@ def _resolve_text_collisions(fig: Any, renderer: Any, pad_px: float) -> int:
     fig_w_px = float(fig.get_size_inches()[0]) * dpi
     fig_h_px = float(fig.get_size_inches()[1]) * dpi
     edge_margin = 10.0
-    check_pad = float(pad_px) + 1.5
+    eff_pad = float(pad_px) * max(1.0, dpi / 100.0)
+    check_pad = eff_pad + 1.5
 
     angles_deg = (
         90.0, 45.0, 135.0, -90.0, -45.0, -135.0, 0.0, 180.0,
@@ -365,6 +372,26 @@ def _resolve_text_collisions(fig: Any, renderer: Any, pad_px: float) -> int:
                     y1 = float(np.max(disp_seg[:, 1]))
                     fixed_obstacles.append(("errbar", (x0 - 0.5, y0 - 0.5, x1 + 0.5, y1 + 0.5)))
 
+        for line in getattr(ax, "lines", []) or []:
+            if not line.get_visible():
+                continue
+            ls_str = str(line.get_linestyle() or "")
+            if ls_str in ("None", "none", "", " "):
+                continue
+            if line.get_transform() is not ax.transData:
+                disp_ln = _line_display_points(line, ax)
+                if disp_ln is not None and len(disp_ln) >= 2:
+                    for k_seg in range(len(disp_ln) - 1):
+                        p0 = (float(disp_ln[k_seg, 0]), float(disp_ln[k_seg, 1]))
+                        p1 = (float(disp_ln[k_seg + 1, 0]), float(disp_ln[k_seg + 1, 1]))
+                        clipped = _clip_segment_to_bbox(p0, p1, ax_bb) if line.get_clip_on() else (p0, p1)
+                        if clipped is not None:
+                            lx0 = min(clipped[0][0], clipped[1][0])
+                            ly0 = min(clipped[0][1], clipped[1][1])
+                            lx1 = max(clipped[0][0], clipped[1][0])
+                            ly1 = max(clipped[0][1], clipped[1][1])
+                            fixed_obstacles.append(("refline", (lx0 - 0.5, ly0 - 0.5, lx1 + 0.5, ly1 + 0.5)))
+
         tick_obstacles: list[tuple[float, float, float, float]] = []
         for tk in list(ax.xaxis.get_ticklabels()) + list(ax.yaxis.get_ticklabels()):
             if tk.get_visible() and str(tk.get_text() or "").strip():
@@ -380,13 +407,13 @@ def _resolve_text_collisions(fig: Any, renderer: Any, pad_px: float) -> int:
             if not _bbox_valid(ba):
                 continue
 
-            colliding_bars = [ob for kind, ob in fixed_obstacles if kind == "bar" and _overlap_boxes(ba, ob, pad_px=pad_px)]
-            colliding_errs = [ob for kind, ob in fixed_obstacles if kind == "errbar" and _overlap_boxes(ba, ob, pad_px=pad_px)]
+            colliding_bars = [ob for kind, ob in fixed_obstacles if kind == "bar" and _overlap_boxes(ba, ob, pad_px=eff_pad)]
+            colliding_errs = [ob for kind, ob in fixed_obstacles if kind == "errbar" and _overlap_boxes(ba, ob, pad_px=eff_pad)]
             has_text_hit = any(
-                jdx != idx and _bbox_valid(bb) and _overlap_boxes(ba, bb, pad_px=pad_px)
+                jdx != idx and _bbox_valid(bb) and _overlap_boxes(ba, bb, pad_px=eff_pad)
                 for jdx, bb in enumerate(text_boxes)
             )
-            has_obs_hit = any(_overlap_boxes(ba, ob, pad_px=pad_px) for _, ob in fixed_obstacles)
+            has_obs_hit = any(_overlap_boxes(ba, ob, pad_px=eff_pad) for _, ob in fixed_obstacles)
             if not has_text_hit and not has_obs_hit:
                 continue
 
@@ -528,6 +555,7 @@ def repair_figure_layout(
     *,
     target_width_in: float = 9.2,
     min_eff_pt: float = 7.0,
+    min_median_eff_pt: float = 7.6,
     min_pad_px: float = 2.0,
     border_pad_px: float = 6.0,
     max_iters: int = 12,
@@ -538,7 +566,14 @@ def repair_figure_layout(
     before_clip = _measure_border_clips(fig, fig.canvas.get_renderer(), border_pad_px=border_pad_px)
     actions: list[str] = []
 
-    actions.extend(_lift_typography_floor(fig, target_width_in=target_width_in, min_eff_pt=min_eff_pt))
+    actions.extend(
+        _lift_typography_floor(
+            fig,
+            target_width_in=target_width_in,
+            min_eff_pt=min_eff_pt,
+            min_median_eff_pt=min_median_eff_pt,
+        )
+    )
     fig.canvas.draw()
     actions.extend(_resolve_ticks(fig, fig.canvas.get_renderer()))
     fig.canvas.draw()

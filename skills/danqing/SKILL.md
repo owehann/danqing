@@ -6,7 +6,7 @@ description: >-
   hygiene (`audit-visual`), detect micrograph duplications, verify tables/Source Data
   (SPRITE, GRIM, CM1-CM4), and compile publication-ready manuscript bundles. Includes
   3,434 verified palettes, OKLCH Style Engine, Manuscript Match, 16-tool MCP server
-  (`danqing_mcp`), 10-subcommand CLI, P10 zero-tolerance canvas gates, and interactive Web Studio.
+  (`danqing_mcp`), 10-subcommand CLI, P10/P11 zero-tolerance canvas gates, and interactive Web Studio.
 ---
 
 # Danqing (丹青) — Scientific Figure, Forensics & Visual Hygiene Skill
@@ -25,7 +25,7 @@ When `danqing_mcp` is enabled (`danqing-mcp` or `python -m danqing.mcp_server`),
 - **Layout & Table Forensics**: `danqing_compile_layout`, `danqing_audit_layout`, `danqing_compile_table`, `danqing_audit_table` (`GRIM`, `k`-item `Analytic-GRIMMER`, `SPRITE`, `Bhatia-Davis`, `statcheck`).
 - **Cross-Modal & Manuscript Gatekeeper**: `danqing_audit_cross_modal`, `danqing_audit_manuscript` (`M1` homology, `M2` typography shrinkage, `M3` `G0–G6`/5-axis + `image_forensics`, `M4` table/prose forensics, `M5` `CM1–CM4`), `danqing_compile_manuscript`, `danqing_verify_certificate`.
 
-## 2. CLI (`10` Subcommands) & P3/P5/P10 Forensics
+## 2. CLI (`10` Subcommands) & P3/P5/P10/P11 Forensics
 
 - **Subcommands**: `danqing {inspect, recolor, compile-layout, audit-table, audit-cross-modal, audit-manuscript, compile-manuscript, verify-cert, audit-visual, audit-vlm}`
 - **Image Duplication Gate (`P3-1`)**: `danqing inspect FIG.pdf --audit-images --all-pages` runs offline `8x8` DCT `pHash` + 8-dihedral `ZNCC` + gradient-structure splice forensics (`image_forensics`).
@@ -49,12 +49,16 @@ When `danqing_mcp` is enabled (`danqing-mcp` or `python -m danqing.mcp_server`),
   # ... build figure ...
   dqmpl.bind_claim(ax, "C01", metric="log2FC", value=2.03, p_value=0.004, label="Cohort A", direction="positive", scale="log2fc", expected_zone="positive", min_cells=50, lopo_max_p=0.012)
   manifest = dqmpl.savefig_verified(fig, "fig1.pdf", target_width_in=9.2, strict=True)
-  # Emits fig1.pdf.canvas.json (`danqing.canvas_manifest.v2.0`, `interlock_level="p10_zero_tolerance"`) with
-  # `axes_geometries[]`, `claim_handles[]`, `SILENT_OUTLIER_CLIPPING`, and 6 P10 blocking hit arrays
-  # (`label_omission_hits`, `raster_bypass_hits`, `stat_graphics_hits`, `quiver_hits`, `panel_order_hits`, `semantic_polarity_hits`).
+  # Emits fig1.pdf.canvas.json (`danqing.canvas_manifest.v2.0`) with `bold_ratio_observed`,
+  # `min_median_eff_pt >= 7.6`, `max_bold_ratio <= 0.75`, `axes_geometries[]`, `claim_handles[]`,
+  # `SILENT_OUTLIER_CLIPPING`, `PATCH_BORDER_CLIPPED`, `REF_LINE_TEXT_COLLISION`, `TEXT_BRACKET_COLLISION`,
+  # and P10/P11 hit arrays (`label_omission_hits`, `raster_bypass_hits`, `stat_graphics_hits` including
+  # `RELAXED_FDR_010_HIGHLIGHT`, `NAKED_BOXPLOT_NO_POINTS`, `EFFECT_RATIO_WITHOUT_CI`,
+  # `TRIVIAL_ZERO_VARIANCE_HERO_BAR`, `MISSING_COLORBAR_OR_LEGEND`, `CHRONOLOGICAL_ORDER_INVERSION`,
+  # `TRUNCATED_TICK_LABEL`; `quiver_hits`, `panel_order_hits`, `semantic_polarity_hits`).
   dqmpl.export_r_ggplot_hook("danqing_theme_hook.R")
   ```
-  `audit-visual` also enforces P9/P10 Python & R plotting AST rules: `HARDCODED_PLOT_STAT_ARRAY`, `RELAXED_PVAL_SIGNIFICANCE_COLORING`, `SILENT_BOXPLOT_FLIER_CLIPPING`, `MIXED_INCOMPATIBLE_STAT_AXIS`, `STRIDED_CATEGORY_LABEL_OMISSION`, `RASTER_PLOT_BYPASS`, `ZERO_ROUNDED_PVALUE_TEXT`, `NEGATIVE_PROBABILITY_SURVIVAL_AXIS`, `INTERNAL_JOBID_OR_SCRIPT_LEAK`, and `NON_DETERMINISTIC_PYTHON_HASH` (Python).
+  `audit-visual` also enforces P9/P10/P11 Python & R plotting AST rules (`HARDCODED_PLOT_STAT_ARRAY`, `RELAXED_PVAL_SIGNIFICANCE_COLORING`, `RELAXED_FDR_010_HIGHLIGHT`, `SILENT_BOXPLOT_FLIER_CLIPPING`, `NAKED_BOXPLOT_NO_POINTS`, `EFFECT_RATIO_WITHOUT_CI`, `MIXED_INCOMPATIBLE_STAT_AXIS`, `STRIDED_CATEGORY_LABEL_OMISSION`, `RASTER_PLOT_BYPASS`, `ZERO_ROUNDED_PVALUE_TEXT`, `NEGATIVE_PROBABILITY_SURVIVAL_AXIS`, `INTERNAL_JOBID_OR_SCRIPT_LEAK`, `NON_DETERMINISTIC_PYTHON_HASH`) and the synchronized P11 public-jargon firewall (`L0_L4_ARCH`, `DYNAMIC_CLAIMS`, `NULL_TAGGED_CLAIMS`, `LEDGER_VERIFIED`, `BRACKET_RESOLVED`, `CLEAN_COHORT_INTERNAL`, `WAVE_INTERNAL`, `SAP_VERSION_INTERNAL`).
 
 - **Studio**: Cloud `https://danqing.onrender.com` · Local `./scripts/start_studio.sh --restart` (`lsof -tiTCP:8765 -sTCP:LISTEN` safe cleanup only).
 - **CI Action**: `uses: owehann/danqing@v1` (`action.yml`).
