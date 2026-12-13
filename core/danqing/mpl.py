@@ -28,6 +28,48 @@ from .visual_hygiene import (
 from .visual_kb import load_entity_color_registry
 
 _CJK_CANVAS_RE = re.compile(r"[\u4e00-\u9fff\u3400-\u4dbf]")
+_NUMERIC_TICK_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?%?$")
+_MICROSCOPY_EXEMPT_RE = re.compile(
+    r"(?i)(?:h\s*&\s*e|\bhe\b|\bhistolog\w*|\bmicroscop\w*|\bbrightfield\b|\bihc\b|"
+    r"\bmif\b|\bcodex\b|\bimmunofluorescen\w*|\btissue\b|\bpatholog\w*|\bheatmap\b|"
+    r"\bmatrix\b|\bspatial\b|\bstaining\b|\bconfocal\b|\bfluorescen\w*|\bwestern\b|"
+    r"\bblot\b|\bmicrograph\b)"
+)
+_PROB_SURV_AXIS_RE = re.compile(
+    r"(?i)(?:\bsurvival\b|\bkm\b|\bkaplan\b|\bprobability\b|\bproportion\b|\bfraction\b|"
+    r"\bpercent(?:age)?\b|%|\bcumulative\s+incidence\b)"
+)
+_SIGNED_METRIC_AXIS_RE = re.compile(
+    r"(?i)(?:\blog2?\b|\bz[- ]?score\b|\bdelta\b|Δ|\bchange\b|\bdiff(?:erence)?\b|"
+    r"\bcorrelat\w*\b|\bresidual\b|\bsigned\b|\bshift\b|\bnet\b|\bfold\b)"
+)
+_COMPOSITION_SUM_RE = re.compile(
+    r"(?i)(?:\bcomposition\b|\bbreakdown\b|\bshare\b|%\s*of\s*(?:total|cells|samples|patients|all|cohort)|"
+    r"\bproportion\s+of\s+(?:total|cells|all)|\bcell[- ]?type\s+proportion)"
+)
+_ZERO_ROUNDED_PVAL_RE = re.compile(
+    r"(?i)\b(?:p|pval|p[\s_-]?val(?:ue)?|fdr|padj|p[\s_-]?adj|q|q[\s_-]?val(?:ue)?)\s*=\s*0\.0+\b(?!\s*[eE])"
+)
+_PANEL_TAG_EXACT_RE = re.compile(r"^([A-Z])[\.)]?$")
+_PANEL_TAG_PREFIX_RE = re.compile(r"^([A-Z])(?:\.\s+|\)\s+|:\s+|\s{2,})")
+_LOPO_STABLE_ZONE_RE = re.compile(
+    r"(?i)(?:\blopo\s+stable\b|\bstable\s*\(\s*(?:lopo\s*)?(?:max\s*)?p\s*<\s*0\.05\s*\)|"
+    r"\bpassed\s+lopo\b|\blopo\s+passed\b|\blopo\s+robust\b)"
+)
+_LOPO_TEXT_PVAL_RE = re.compile(
+    r"(?i)\blopo\b[^;\n]{0,36}?(?:max[\s_]*)?p\s*[:=]\s*(0?\.\d+|1(?:\.0+)?)"
+)
+_LOG2FC_TEXT_RE = re.compile(r"(?i)\blog2\s*_?\s*fc\s*[:=]\s*([+-]?\d+(?:\.\d+)?)")
+_LINEAR_FC_TEXT_RE = re.compile(
+    r"(?i)(?:\b(?:linear\s*)?(?:fc|fold[\s_-]?change)\s*[:=]\s*(\d+(?:\.\d+)?)\s*[x×]?|"
+    r"\b(\d+(?:\.\d+)?)\s*[x×]\b)"
+)
+_POS_POLARITY_TERMS = frozenset(
+    {"positive", "pos", "up", "right", "enriched", "higher", "increase", "gain"}
+)
+_NEG_POLARITY_TERMS = frozenset(
+    {"negative", "neg", "down", "left", "depleted", "lower", "decrease", "loss"}
+)
 
 _COLUMN_WIDTH_MM: dict[str, float] = {
     "single": 88.0,
@@ -151,8 +193,13 @@ def bind_claim(
     value: float | None = None,
     p_value: float | None = None,
     label: str = "",
+    direction: str = "",
+    scale: str = "",
+    expected_zone: str = "",
+    min_cells: int | None = None,
+    lopo_max_p: float | None = None,
 ) -> dict[str, Any]:
-    """Attach a traceable ClaimHandle to a Matplotlib Axes for `danqing.canvas_manifest.v2.0`."""
+    """Attach a traceable ClaimHandle to a Matplotlib Axes for `danqing.canvas_manifest.v2.0` (P10)."""
     handles = getattr(ax, "_danqing_claim_handles", None)
     if not isinstance(handles, list):
         handles = []
@@ -163,6 +210,11 @@ def bind_claim(
         "value": float(value) if value is not None else None,
         "p_value": float(p_value) if p_value is not None else None,
         "label": str(label),
+        "direction": str(direction),
+        "scale": str(scale),
+        "expected_zone": str(expected_zone),
+        "min_cells": int(min_cells) if min_cells is not None else None,
+        "lopo_max_p": float(lopo_max_p) if lopo_max_p is not None else None,
     }
     handles.append(handle)
     return handle
@@ -205,6 +257,22 @@ def _clean_artist_label(artist: Any) -> str:
     return "" if lbl.startswith("_") else lbl
 
 
+def _is_numeric_tick_label(txt: str) -> bool:
+    s = str(txt or "").strip().replace("\u2212", "-")
+    if not s:
+        return False
+    return bool(_NUMERIC_TICK_RE.match(s))
+
+
+def _polarity_sign(term: str) -> int:
+    t = str(term or "").strip().lower()
+    if t in _POS_POLARITY_TERMS:
+        return 1
+    if t in _NEG_POLARITY_TERMS:
+        return -1
+    return 0
+
+
 def extract_figure_canvas_manifest(
     fig: Any,
     *,
@@ -214,11 +282,14 @@ def extract_figure_canvas_manifest(
     nomenclature_profile: str | None = None,
     glossary: dict[str, str] | str | Path | None = None,
 ) -> dict[str, Any]:
-    """Extract live rendered Matplotlib text, projected font metrics, v2.0 vector geometries, collisions, and audits."""
+    """Extract live rendered Matplotlib text, projected font metrics, v2.0 vector geometries, collisions, and P10 audits."""
     from matplotlib.collections import PathCollection  # noqa: PLC0415
     from matplotlib.container import BarContainer  # noqa: PLC0415
+    from matplotlib.quiver import Quiver  # noqa: PLC0415
+    from matplotlib.ticker import FixedFormatter  # noqa: PLC0415
 
     fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
     fig_w_in = max(0.25, float(fig.get_size_inches()[0]))
     fig_h_in = max(0.25, float(fig.get_size_inches()[1]))
     scale = float(target_width_in) / fig_w_in
@@ -254,10 +325,23 @@ def extract_figure_canvas_manifest(
     axes_geometries: list[dict[str, Any]] = []
     clipping_hits: list[dict[str, Any]] = []
     all_claim_handles: list[dict[str, Any]] = []
+    label_omission_hits: list[dict[str, Any]] = []
+    raster_bypass_hits: list[dict[str, Any]] = []
+    stat_graphics_hits: list[dict[str, Any]] = []
+    quiver_hits: list[dict[str, Any]] = []
+    panel_order_hits: list[dict[str, Any]] = []
+    semantic_polarity_hits: list[dict[str, Any]] = []
+    main_axes_records: list[dict[str, Any]] = []
+
+    fig_suptitle_str = ""
+    if getattr(fig, "_suptitle", None) is not None and fig._suptitle.get_visible():
+        fig_suptitle_str = str(fig._suptitle.get_text() or "").strip()
 
     for ax_index, ax in enumerate(fig.get_axes()):
         for role_attr, getter in (
             ("ax_title", getattr(ax, "title", None)),
+            ("ax_title", getattr(ax, "_left_title", None)),
+            ("ax_title", getattr(ax, "_right_title", None)),
             ("xlabel", ax.xaxis.get_label() if hasattr(ax, "xaxis") else None),
             ("ylabel", ax.yaxis.get_label() if hasattr(ax, "yaxis") else None),
         ):
@@ -279,15 +363,26 @@ def extract_figure_canvas_manifest(
             continue
 
         ax_strings: list[str] = []
-        for art in (
-            getattr(ax, "title", None),
-            ax.xaxis.get_label() if hasattr(ax, "xaxis") else None,
-            ax.yaxis.get_label() if hasattr(ax, "yaxis") else None,
+        ax_title_txt = ""
+        ax_xlabel_txt = ""
+        ax_ylabel_txt = ""
+        for role_k, art in (
+            ("title", getattr(ax, "title", None)),
+            ("left_title", getattr(ax, "_left_title", None)),
+            ("right_title", getattr(ax, "_right_title", None)),
+            ("xlabel", ax.xaxis.get_label() if hasattr(ax, "xaxis") else None),
+            ("ylabel", ax.yaxis.get_label() if hasattr(ax, "yaxis") else None),
         ):
             if art is not None and (not hasattr(art, "get_visible") or art.get_visible()):
                 s = str(art.get_text() if hasattr(art, "get_text") else "").strip()
                 if s:
                     ax_strings.append(s)
+                    if role_k == "title":
+                        ax_title_txt = s
+                    elif role_k == "xlabel":
+                        ax_xlabel_txt = s
+                    elif role_k == "ylabel":
+                        ax_ylabel_txt = s
         for t in getattr(ax, "texts", []):
             if (not hasattr(t, "get_visible") or t.get_visible()):
                 s = str(t.get_text() if hasattr(t, "get_text") else "").strip()
@@ -342,10 +437,80 @@ def extract_figure_canvas_manifest(
         scatter_series: list[dict[str, Any]] = []
         line_series: list[dict[str, Any]] = []
         bar_series: list[dict[str, Any]] = []
+        bar_rects_vertical: list[tuple[float, float, float, float]] = []  # (center, width, baseline, height)
+        bar_rects_horizontal: list[tuple[float, float, float, float]] = []  # (center, height, baseline, width)
 
         # Scatter series (PathCollection strictly bound to ax.transData via offset_transform or transform)
         for coll in getattr(ax, "collections", []):
             if hasattr(coll, "get_visible") and not coll.get_visible():
+                continue
+            if isinstance(coll, Quiver):
+                # P10-4: Unphysical quiver harpoon arrow detection
+                try:
+                    u_arr = np.asarray(coll.U, dtype=np.float64).ravel()
+                    v_arr = np.asarray(coll.V, dtype=np.float64).ravel()
+                except Exception:
+                    u_arr = np.array([], dtype=np.float64)
+                    v_arr = np.array([], dtype=np.float64)
+                has_masked_invalid = False
+                umask = getattr(coll, "Umask", None)
+                if umask is not None:
+                    try:
+                        has_masked_invalid = bool(np.any(np.asarray(umask, dtype=bool)))
+                    except Exception:
+                        has_masked_invalid = False
+                if u_arr.size > 0 and (
+                    has_masked_invalid or not np.all(np.isfinite(u_arr)) or not np.all(np.isfinite(v_arr))
+                ):
+                    quiver_hits.append(
+                        {
+                            "rule_code": "UNPHYSICAL_QUIVER_HARPOON_ARROWS",
+                            "severity": "CRITICAL",
+                            "ax_index": ax_index,
+                            "detail": f"Axes[{ax_index}] Quiver contains non-finite (NaN/Inf) U/V vectors",
+                        }
+                    )
+                elif u_arr.size > 0:
+                    ax_bb = ax.get_window_extent(renderer)
+                    ax_diag_px = max(1.0, math.hypot(float(ax_bb.width), float(ax_bb.height)))
+                    q_tr = coll.get_transform()
+                    spans_px: list[float] = []
+                    for qpath in coll.get_paths() or []:
+                        verts = qpath.vertices
+                        if verts is not None and len(verts) >= 2:
+                            tverts = q_tr.transform(np.asarray(verts, dtype=np.float64))
+                            if np.all(np.isfinite(tverts)):
+                                sp = math.hypot(
+                                    float(np.max(tverts[:, 0]) - np.min(tverts[:, 0])),
+                                    float(np.max(tverts[:, 1]) - np.min(tverts[:, 1])),
+                                )
+                                if sp > 0.0:
+                                    spans_px.append(sp)
+                    max_ratio = (max(spans_px) / ax_diag_px) if spans_px else 0.0
+                    med_px = float(np.median(spans_px)) if spans_px else 0.0
+                    outlier_ratio = (max(spans_px) / med_px) if med_px > 1e-6 else 0.0
+                    # Also check raw data span when scale_units == 'xy'
+                    data_diag = max(1e-9, math.hypot(x_hi - x_lo, y_hi - y_lo))
+                    mags = np.hypot(u_arr, v_arr)
+                    q_scale = float(coll.scale) if getattr(coll, "scale", None) not in (None, 0) else None
+                    data_ratio = 0.0
+                    if getattr(coll, "scale_units", None) == "xy" and q_scale is not None and q_scale > 0:
+                        data_ratio = float(np.max(mags)) / (q_scale * data_diag)
+                    eff_ratio = max(max_ratio, data_ratio)
+                    if eff_ratio > 0.35 or (outlier_ratio > 15.0 and eff_ratio > 0.25):
+                        quiver_hits.append(
+                            {
+                                "rule_code": "UNPHYSICAL_QUIVER_HARPOON_ARROWS",
+                                "severity": "CRITICAL",
+                                "ax_index": ax_index,
+                                "max_span_ratio": round(eff_ratio, 4),
+                                "outlier_ratio": round(outlier_ratio, 3),
+                                "detail": (
+                                    f"Axes[{ax_index}] Quiver arrow spans {eff_ratio * 100:.1f}% of axis diagonal "
+                                    f"(> 35% harpoon threshold; outlier_ratio={outlier_ratio:.1f}x)"
+                                ),
+                            }
+                        )
                 continue
             if not isinstance(coll, PathCollection):
                 continue
@@ -456,6 +621,7 @@ def extract_figure_canvas_manifest(
                     baselines.append(rx)
                     values.append(rw)
                     y_mid = ry + 0.5 * rh
+                    bar_rects_horizontal.append((y_mid, abs(rh), rx, rw))
                     val_lo, val_hi = min(x0, x1), max(x0, x1)
                     if (val_lo < x_lo - eps_x) or (val_hi > x_hi + eps_x) or (y_mid < y_lo - eps_y) or (y_mid > y_hi + eps_y):
                         bar_clipped += 1
@@ -463,6 +629,7 @@ def extract_figure_canvas_manifest(
                     baselines.append(ry)
                     values.append(rh)
                     x_mid = rx + 0.5 * rw
+                    bar_rects_vertical.append((x_mid, abs(rw), ry, rh))
                     val_lo, val_hi = min(y0, y1), max(y0, y1)
                     if (val_lo < y_lo - eps_y) or (val_hi > y_hi + eps_y) or (x_mid < x_lo - eps_x) or (x_mid > x_hi + eps_x):
                         bar_clipped += 1
@@ -505,6 +672,522 @@ def extract_figure_canvas_manifest(
                 }
             )
 
+        # P10-1: STRIDED_CATEGORY_LABEL_OMISSION
+        def _check_categorical_axis_omission(
+            axis_name: str,
+            axis_obj: Any,
+            tick_locs: Any,
+            tick_artists: list[Any],
+            lim_lo: float,
+            lim_hi: float,
+            bar_rects: list[tuple[float, float, float, float]],
+        ) -> None:
+            eps_l = 1e-6 * max(1.0, lim_hi - lim_lo)
+            inbounds_texts: list[str] = []
+            for pos_v, t_art in zip(tick_locs, tick_artists):
+                try:
+                    pv = float(pos_v)
+                except (TypeError, ValueError):
+                    continue
+                if not (lim_lo - eps_l <= pv <= lim_hi + eps_l):
+                    continue
+                if hasattr(t_art, "get_visible") and not t_art.get_visible():
+                    continue
+                inbounds_texts.append(str(t_art.get_text() or "").strip())
+
+            nonempty_inb = [s for s in inbounds_texts if s]
+            empty_count = len(inbounds_texts) - len(nonempty_inb)
+            has_non_numeric = any(not _is_numeric_tick_label(s) for s in nonempty_inb)
+            is_fixed_fmt = isinstance(axis_obj.get_major_formatter(), FixedFormatter)
+
+            # Distinct category bar positions (exclude contiguous touching histograms)
+            n_cat_bars = 0
+            if bar_rects:
+                uniq_centers = sorted({round(c, 3) for c, _, _, _ in bar_rects})
+                if len(uniq_centers) >= 4:
+                    mean_w = float(np.mean([w for _, w, _, _ in bar_rects]))
+                    gaps = [uniq_centers[i + 1] - uniq_centers[i] for i in range(len(uniq_centers) - 1)]
+                    mean_step = float(np.mean(gaps)) if gaps else 0.0
+                    is_touching_hist = (not has_non_numeric) and (mean_step <= mean_w * 1.02)
+                    if not is_touching_hist:
+                        n_cat_bars = len(uniq_centers)
+
+            # Case A: explicit alternating/thinned empty strings on categorical/fixed axis
+            if (
+                len(inbounds_texts) >= 4
+                and len(nonempty_inb) >= 2
+                and empty_count >= 2
+                and len(nonempty_inb) < 0.75 * len(inbounds_texts)
+                and (has_non_numeric or is_fixed_fmt or n_cat_bars >= 4)
+            ):
+                label_omission_hits.append(
+                    {
+                        "rule_code": "STRIDED_CATEGORY_LABEL_OMISSION",
+                        "severity": "CRITICAL",
+                        "ax_index": ax_index,
+                        "axis": axis_name,
+                        "n_ticks": len(inbounds_texts),
+                        "n_nonempty_labels": len(nonempty_inb),
+                        "detail": (
+                            f"Axes[{ax_index}] {axis_name}-axis omits categorical tick labels "
+                            f"({len(nonempty_inb)}/{len(inbounds_texts)} non-empty visible labels)"
+                        ),
+                    }
+                )
+                return
+
+            # Case B: strided categorical ticks fewer than categorical bars
+            if (
+                n_cat_bars >= 4
+                and len(nonempty_inb) >= 2
+                and len(nonempty_inb) < 0.75 * n_cat_bars
+                and (has_non_numeric or is_fixed_fmt)
+            ):
+                label_omission_hits.append(
+                    {
+                        "rule_code": "STRIDED_CATEGORY_LABEL_OMISSION",
+                        "severity": "CRITICAL",
+                        "ax_index": ax_index,
+                        "axis": axis_name,
+                        "n_bars": n_cat_bars,
+                        "n_nonempty_labels": len(nonempty_inb),
+                        "detail": (
+                            f"Axes[{ax_index}] {axis_name}-axis labels only {len(nonempty_inb)} of "
+                            f"{n_cat_bars} categorical bars (< 75% label coverage)"
+                        ),
+                    }
+                )
+
+        _check_categorical_axis_omission(
+            "x", ax.xaxis, ax.get_xticks(), list(ax.get_xticklabels()), x_lo, x_hi, bar_rects_vertical
+        )
+        _check_categorical_axis_omission(
+            "y", ax.yaxis, ax.get_yticks(), list(ax.get_yticklabels()), y_lo, y_hi, bar_rects_horizontal
+        )
+
+        # P10-2: RASTER_PLOT_BYPASS
+        ax_img_context = " ".join([ax_title_txt, ax_xlabel_txt, ax_ylabel_txt, fig_suptitle_str])
+        ax_microscopy_ok = bool(getattr(ax, "_danqing_microscopy_ok", False)) or bool(
+            _MICROSCOPY_EXEMPT_RE.search(ax_img_context)
+        )
+        for img_idx, img in enumerate(getattr(ax, "images", [])):
+            if hasattr(img, "get_visible") and not img.get_visible():
+                continue
+            if ax_microscopy_ok or bool(getattr(img, "_danqing_microscopy_ok", False)):
+                continue
+            img_lbl = _clean_artist_label(img)
+            if img_lbl and _MICROSCOPY_EXEMPT_RE.search(img_lbl):
+                continue
+            arr_raw = img.get_array()
+            if arr_raw is None:
+                continue
+            img_arr = np.asarray(arr_raw)
+            if img_arr.ndim == 2:
+                # 2D scalar matrix (heatmap / correlation matrix / scalar field) is exempt
+                continue
+            if img_arr.ndim == 3 and img_arr.shape[2] in (3, 4):
+                arr_f = img_arr.astype(np.float64)
+                if arr_f.size > 0 and float(np.nanmax(arr_f)) > 1.5:
+                    arr_f = arr_f / 255.0
+                if arr_f.shape[2] == 4:
+                    alpha = np.clip(arr_f[..., 3:4], 0.0, 1.0)
+                    rgb = np.clip(arr_f[..., :3], 0.0, 1.0) * alpha + (1.0 - alpha)
+                else:
+                    rgb = np.clip(arr_f[..., :3], 0.0, 1.0)
+                white_frac = float(np.mean(np.all(rgb >= 0.92, axis=-1))) if rgb.size > 0 else 0.0
+                raster_bypass_hits.append(
+                    {
+                        "rule_code": "RASTER_PLOT_BYPASS",
+                        "severity": "CRITICAL",
+                        "ax_index": ax_index,
+                        "image_index": img_idx,
+                        "shape": list(img_arr.shape),
+                        "white_bg_fraction": round(white_frac, 4),
+                        "detail": (
+                            f"Axes[{ax_index}] embeds RGB/RGBA raster image {tuple(img_arr.shape)} "
+                            f"(white_bg={white_frac * 100:.1f}%) via imshow() without microscopy exemption"
+                        ),
+                    }
+                )
+
+        # P10-3a: NEGATIVE_PROBABILITY_SURVIVAL_AXIS
+        y_ctx = ax_ylabel_txt or ax_title_txt
+        if y_ctx and _PROB_SURV_AXIS_RE.search(y_ctx) and not _SIGNED_METRIC_AXIS_RE.search(f"{ax_ylabel_txt} {ax_title_txt}"):
+            auto_y = bool(ax.get_autoscaley_on()) if hasattr(ax, "get_autoscaley_on") else False
+            if (not auto_y and y_lo < -0.02) or (y_lo < -0.06 * max(1.0, y_hi)):
+                stat_graphics_hits.append(
+                    {
+                        "rule_code": "NEGATIVE_PROBABILITY_SURVIVAL_AXIS",
+                        "severity": "CRITICAL",
+                        "ax_index": ax_index,
+                        "axis": "y",
+                        "ylim": ylim,
+                        "detail": (
+                            f"Axes[{ax_index}] survival/probability y-axis ({y_ctx!r}) extends below zero: "
+                            f"ylim=({ylim[0]:.3f}, {ylim[1]:.3f})"
+                        ),
+                    }
+                )
+        x_ctx = ax_xlabel_txt
+        if (
+            x_ctx
+            and _PROB_SURV_AXIS_RE.search(x_ctx)
+            and not _SIGNED_METRIC_AXIS_RE.search(f"{ax_xlabel_txt} {ax_title_txt}")
+        ):
+            auto_x = bool(ax.get_autoscalex_on()) if hasattr(ax, "get_autoscalex_on") else False
+            if (not auto_x and x_lo < -0.02) or (x_lo < -0.06 * max(1.0, x_hi)):
+                stat_graphics_hits.append(
+                    {
+                        "rule_code": "NEGATIVE_PROBABILITY_SURVIVAL_AXIS",
+                        "severity": "CRITICAL",
+                        "ax_index": ax_index,
+                        "axis": "x",
+                        "xlim": xlim,
+                        "detail": (
+                            f"Axes[{ax_index}] survival/probability x-axis ({x_ctx!r}) extends below zero: "
+                            f"xlim=({xlim[0]:.3f}, {xlim[1]:.3f})"
+                        ),
+                    }
+                )
+
+        # P10-3b: OVERLAPPING_PERCENTAGE_SUM_GT_100
+        def _check_pct_bar_sum(
+            orient: str,
+            rects: list[tuple[float, float, float, float]],
+            val_label: str,
+        ) -> None:
+            if not rects:
+                return
+            ctx_txt = f"{val_label} {ax_title_txt}"
+            is_pct = bool(re.search(r"(?i)(?:%|\bpercent(?:age)?\b)", ctx_txt))
+            is_prop = bool(re.search(r"(?i)(?:\bproportion\b|\bfraction\b|\bcomposition\b|\bbreakdown\b|\bshare\b)", ctx_txt))
+            if not (is_pct or is_prop):
+                return
+            pos_vals = [v for _, _, _, v in rects if v > 0]
+            if not pos_vals:
+                return
+            use_unit_scale = (not is_pct) and all(v <= 1.0 + 1e-6 for v in pos_vals)
+            limit_cap = 1.02 if use_unit_scale else 102.0
+
+            # Case 1: Stacked/overlapping bars at identical category coordinate
+            by_pos: dict[float, list[tuple[float, float]]] = {}
+            for center, _, base, val in rects:
+                if val > 0:
+                    by_pos.setdefault(round(center, 2), []).append((base, val))
+            for pos_k, stack_items in by_pos.items():
+                if len(stack_items) >= 2:
+                    s_val = sum(v for _, v in stack_items)
+                    if s_val > limit_cap:
+                        stat_graphics_hits.append(
+                            {
+                                "rule_code": "OVERLAPPING_PERCENTAGE_SUM_GT_100",
+                                "severity": "CRITICAL",
+                                "ax_index": ax_index,
+                                "orientation": orient,
+                                "sum_value": round(s_val, 3),
+                                "detail": (
+                                    f"Axes[{ax_index}] stacked {orient} bars at pos={pos_k} sum to "
+                                    f"{s_val:.1f}{'%' if not use_unit_scale else ''} (> {limit_cap:g})"
+                                ),
+                            }
+                        )
+                        return
+
+            # Case 2: Single-cohort composition/breakdown bar chart whose bars sum > 102%
+            same_orient_containers = [b for b in bar_series if b["orientation"] == orient]
+            if len(same_orient_containers) == 1 and len(pos_vals) >= 2 and _COMPOSITION_SUM_RE.search(ctx_txt):
+                s_val = sum(pos_vals)
+                if s_val > limit_cap:
+                    stat_graphics_hits.append(
+                        {
+                            "rule_code": "OVERLAPPING_PERCENTAGE_SUM_GT_100",
+                            "severity": "CRITICAL",
+                            "ax_index": ax_index,
+                            "orientation": orient,
+                            "sum_value": round(s_val, 3),
+                            "detail": (
+                                f"Axes[{ax_index}] composition/breakdown bars sum to "
+                                f"{s_val:.1f}{'%' if not use_unit_scale else ''} (> {limit_cap:g})"
+                            ),
+                        }
+                    )
+
+        _check_pct_bar_sum("vertical", bar_rects_vertical, ax_ylabel_txt)
+        _check_pct_bar_sum("horizontal", bar_rects_horizontal, ax_xlabel_txt)
+
+        # P10-6: Semantic polarity, LOPO stable zone & log2FC/linear FC conflation
+        ax_combined_text = "\n".join(ax_strings)
+        lopo_stable_claimed = bool(_LOPO_STABLE_ZONE_RE.search(ax_combined_text))
+        if lopo_stable_claimed:
+            failed_lopo_p: float | None = None
+            failed_claim_id = ""
+            for ch in ax_claims:
+                lp = ch.get("lopo_max_p")
+                if lp is not None and float(lp) >= 0.05:
+                    failed_lopo_p = float(lp)
+                    failed_claim_id = str(ch.get("claim_id") or "")
+                    break
+            if failed_lopo_p is None:
+                for m_lp in _LOPO_TEXT_PVAL_RE.finditer(ax_combined_text):
+                    try:
+                        pv = float(m_lp.group(1))
+                    except ValueError:
+                        continue
+                    if pv >= 0.05:
+                        failed_lopo_p = pv
+                        break
+            if failed_lopo_p is not None:
+                semantic_polarity_hits.append(
+                    {
+                        "rule_code": "LOPO_FAILED_IN_STABLE_ZONE",
+                        "severity": "CRITICAL",
+                        "ax_index": ax_index,
+                        "claim_id": failed_claim_id,
+                        "lopo_max_p": failed_lopo_p,
+                        "detail": (
+                            f"Axes[{ax_index}] asserts LOPO stability while lopo_max_p={failed_lopo_p:.4g} >= 0.05"
+                        ),
+                    }
+                )
+
+        # Extract printed log2FC and linear FC values from ax_strings
+        printed_log2fcs: list[float] = []
+        printed_linear_fcs: list[float] = []
+        for s_txt in ax_strings:
+            for m_l2 in _LOG2FC_TEXT_RE.finditer(s_txt):
+                try:
+                    printed_log2fcs.append(float(m_l2.group(1)))
+                except ValueError:
+                    pass
+            for m_fc in _LINEAR_FC_TEXT_RE.finditer(s_txt):
+                raw_g = m_fc.group(1) or m_fc.group(2)
+                if raw_g:
+                    try:
+                        fv = float(raw_g)
+                        if fv > 1.05:
+                            printed_linear_fcs.append(fv)
+                    except ValueError:
+                        pass
+
+        conflation_emitted = False
+        for ch in ax_claims:
+            sc_low = str(ch.get("scale") or "").strip().lower()
+            met_low = str(ch.get("metric") or "").strip().lower()
+            c_val = ch.get("value")
+            is_lin_fc = sc_low in ("linear_fc", "fc", "fold_change") or (
+                not sc_low and ("log2" not in met_low) and bool(re.search(r"(?:^fc$|linear_fc|fold_change)", met_low))
+            )
+            if is_lin_fc and c_val is not None and float(c_val) > 1.0:
+                lin_v = float(c_val)
+                exp_l2 = math.log2(lin_v)
+                for p_l2 in printed_log2fcs:
+                    if abs(abs(p_l2) - lin_v) <= 0.05 * lin_v + 0.05 and abs(abs(p_l2) - exp_l2) > 0.25:
+                        semantic_polarity_hits.append(
+                            {
+                                "rule_code": "LOG2FC_LINEAR_FC_CONFLATION",
+                                "severity": "CRITICAL",
+                                "ax_index": ax_index,
+                                "claim_id": str(ch.get("claim_id") or ""),
+                                "linear_fc": lin_v,
+                                "printed_log2fc": p_l2,
+                                "expected_log2fc": round(exp_l2, 4),
+                                "detail": (
+                                    f"Axes[{ax_index}] claim {ch.get('claim_id')} has linear FC={lin_v:g} "
+                                    f"(log2={exp_l2:.2f}), but canvas prints log2FC={p_l2:+g}"
+                                ),
+                            }
+                        )
+                        conflation_emitted = True
+                        break
+            if conflation_emitted:
+                break
+
+        if not conflation_emitted and printed_linear_fcs and printed_log2fcs:
+            for fc_v in printed_linear_fcs:
+                exp_l2 = math.log2(fc_v)
+                for p_l2 in printed_log2fcs:
+                    if abs(abs(p_l2) - exp_l2) > 0.35 and abs(abs(p_l2) - fc_v) < 0.35:
+                        semantic_polarity_hits.append(
+                            {
+                                "rule_code": "LOG2FC_LINEAR_FC_CONFLATION",
+                                "severity": "CRITICAL",
+                                "ax_index": ax_index,
+                                "linear_fc": fc_v,
+                                "printed_log2fc": p_l2,
+                                "expected_log2fc": round(exp_l2, 4),
+                                "detail": (
+                                    f"Axes[{ax_index}] prints linear FC={fc_v:g} (expected log2={exp_l2:.2f}) "
+                                    f"alongside conflicting log2FC={p_l2:+g}"
+                                ),
+                            }
+                        )
+                        conflation_emitted = True
+                        break
+                if conflation_emitted:
+                    break
+
+        # CLAIM_POLARITY_INVERSION
+        all_bar_vals: list[float] = [v for b in bar_series for v in b["values"]]
+        for ch in ax_claims:
+            cid = str(ch.get("claim_id") or "")
+            c_val = ch.get("value")
+            dir_s = _polarity_sign(str(ch.get("direction") or ""))
+            zone_s = _polarity_sign(str(ch.get("expected_zone") or ""))
+            exp_sign = zone_s or dir_s
+            polarity_hit_detail = ""
+
+            if c_val is not None and abs(float(c_val)) > 1e-9:
+                v_sign = 1 if float(c_val) > 0 else -1
+                if dir_s and dir_s != v_sign:
+                    polarity_hit_detail = (
+                        f"Axes[{ax_index}] claim {cid} value={float(c_val):+g} contradicts direction={ch.get('direction')!r}"
+                    )
+                elif zone_s and zone_s != v_sign:
+                    polarity_hit_detail = (
+                        f"Axes[{ax_index}] claim {cid} value={float(c_val):+g} contradicts expected_zone={ch.get('expected_zone')!r}"
+                    )
+
+            if not polarity_hit_detail and exp_sign:
+                z_low = str(ch.get("expected_zone") or "").strip().lower()
+                if all_bar_vals:
+                    if exp_sign > 0 and all(bv < -1e-6 for bv in all_bar_vals):
+                        polarity_hit_detail = (
+                            f"Axes[{ax_index}] claim {cid} expects positive/right zone but all plotted bars are negative ({all_bar_vals[:4]})"
+                        )
+                    elif exp_sign < 0 and all(bv > 1e-6 for bv in all_bar_vals):
+                        polarity_hit_detail = (
+                            f"Axes[{ax_index}] claim {cid} expects negative/left zone but all plotted bars are positive ({all_bar_vals[:4]})"
+                        )
+                elif scatter_series:
+                    s_xs = [pt[0] for sc in scatter_series for pt in sc["points"]]
+                    s_ys = [pt[1] for sc in scatter_series for pt in sc["points"]]
+                    check_x = z_low in ("right", "left") or (x_lo < 0 < x_hi and not (y_lo < 0 < y_hi))
+                    check_y = z_low in ("up", "down") or (y_lo < 0 < y_hi and not check_x)
+                    if check_x and s_xs:
+                        if exp_sign > 0 and all(px < -1e-6 for px in s_xs):
+                            polarity_hit_detail = (
+                                f"Axes[{ax_index}] claim {cid} expects positive/right placement but all scatter x-values are negative"
+                            )
+                        elif exp_sign < 0 and all(px > 1e-6 for px in s_xs):
+                            polarity_hit_detail = (
+                                f"Axes[{ax_index}] claim {cid} expects negative/left placement but all scatter x-values are positive"
+                            )
+                    elif check_y and s_ys:
+                        if exp_sign > 0 and all(py < -1e-6 for py in s_ys):
+                            polarity_hit_detail = (
+                                f"Axes[{ax_index}] claim {cid} expects positive/up placement but all scatter y-values are negative"
+                            )
+                        elif exp_sign < 0 and all(py > 1e-6 for py in s_ys):
+                            polarity_hit_detail = (
+                                f"Axes[{ax_index}] claim {cid} expects negative/down placement but all scatter y-values are positive"
+                            )
+
+            if not polarity_hit_detail and c_val is not None and abs(float(c_val)) > 0.05 and all_bar_vals:
+                cv = float(c_val)
+                has_same = any(abs(bv - cv) <= 0.05 * abs(cv) + 1e-6 for bv in all_bar_vals)
+                has_opp = any(abs(bv + cv) <= 0.05 * abs(cv) + 1e-6 for bv in all_bar_vals)
+                if has_opp and not has_same:
+                    polarity_hit_detail = (
+                        f"Axes[{ax_index}] claim {cid} value={cv:+g} is plotted with inverted sign ({-cv:+g})"
+                    )
+
+            if not polarity_hit_detail and c_val is not None and abs(float(c_val)) > 0.05 and printed_log2fcs:
+                met_low = str(ch.get("metric") or "").strip().lower()
+                sc_low = str(ch.get("scale") or "").strip().lower()
+                if "log2" in met_low or "log2" in sc_low:
+                    cv = float(c_val)
+                    if all((cv > 0 and pl < -0.05) or (cv < 0 and pl > 0.05) for pl in printed_log2fcs):
+                        polarity_hit_detail = (
+                            f"Axes[{ax_index}] claim {cid} log2FC={cv:+g} contradicts printed canvas log2FC={printed_log2fcs[0]:+g}"
+                        )
+
+            if polarity_hit_detail:
+                semantic_polarity_hits.append(
+                    {
+                        "rule_code": "CLAIM_POLARITY_INVERSION",
+                        "severity": "CRITICAL",
+                        "ax_index": ax_index,
+                        "claim_id": cid,
+                        "detail": polarity_hit_detail,
+                    }
+                )
+
+        # Also check printed log2FC text sign vs plotted bars even without bind_claim
+        if printed_log2fcs and all_bar_vals and not any(
+            h.get("rule_code") == "CLAIM_POLARITY_INVERSION" and h.get("ax_index") == ax_index
+            for h in semantic_polarity_hits
+        ):
+            if all(pl > 0.05 for pl in printed_log2fcs) and all(bv < -0.05 for bv in all_bar_vals):
+                semantic_polarity_hits.append(
+                    {
+                        "rule_code": "CLAIM_POLARITY_INVERSION",
+                        "severity": "CRITICAL",
+                        "ax_index": ax_index,
+                        "claim_id": "",
+                        "detail": (
+                            f"Axes[{ax_index}] prints positive log2FC={printed_log2fcs[0]:+g} "
+                            f"while plotted bars are strictly negative"
+                        ),
+                    }
+                )
+            elif all(pl < -0.05 for pl in printed_log2fcs) and all(bv > 0.05 for bv in all_bar_vals):
+                semantic_polarity_hits.append(
+                    {
+                        "rule_code": "CLAIM_POLARITY_INVERSION",
+                        "severity": "CRITICAL",
+                        "ax_index": ax_index,
+                        "claim_id": "",
+                        "detail": (
+                            f"Axes[{ax_index}] prints negative log2FC={printed_log2fcs[0]:+g} "
+                            f"while plotted bars are strictly positive"
+                        ),
+                    }
+                )
+
+        # Collect main axis layout metadata for P10-5 panel tag ordering check
+        ax_pos = ax.get_position()
+        ax_disp_bb = ax.get_window_extent(renderer)
+        ax_panel_tag: str | None = None
+        for t_cand in (getattr(ax, "_left_title", None), getattr(ax, "title", None)):
+            if t_cand is not None and (not hasattr(t_cand, "get_visible") or t_cand.get_visible()):
+                ts = str(t_cand.get_text() or "").strip()
+                m_ex = _PANEL_TAG_EXACT_RE.match(ts)
+                if m_ex:
+                    ax_panel_tag = m_ex.group(1)
+                    break
+                m_pr = _PANEL_TAG_PREFIX_RE.match(ts)
+                if m_pr:
+                    ax_panel_tag = m_pr.group(1)
+                    break
+        if ax_panel_tag is None:
+            for t_art in getattr(ax, "texts", []):
+                if hasattr(t_art, "get_visible") and not t_art.get_visible():
+                    continue
+                ts = str(t_art.get_text() or "").strip()
+                m_ex = _PANEL_TAG_EXACT_RE.match(ts)
+                if not m_ex:
+                    continue
+                tbb = t_art.get_window_extent(renderer)
+                tcx = 0.5 * (float(tbb.x0) + float(tbb.x1))
+                tcy = 0.5 * (float(tbb.y0) + float(tbb.y1))
+                near_tl = (
+                    tcx <= float(ax_disp_bb.x0) + 0.35 * max(1.0, float(ax_disp_bb.width))
+                    and tcy >= float(ax_disp_bb.y0) + 0.65 * max(1.0, float(ax_disp_bb.height))
+                )
+                if near_tl:
+                    ax_panel_tag = m_ex.group(1)
+                    break
+        main_axes_records.append(
+            {
+                "ax_index": ax_index,
+                "x0": float(ax_pos.x0),
+                "y0": float(ax_pos.y0),
+                "x1": float(ax_pos.x1),
+                "y1": float(ax_pos.y1),
+                "tag": ax_panel_tag,
+            }
+        )
+
         axes_geometries.append(
             {
                 "ax_index": ax_index,
@@ -527,6 +1210,96 @@ def extract_figure_canvas_manifest(
         _add_artist("legend_title", fl.get_title())
         for lt in fl.get_texts():
             _add_artist("legend_text", lt)
+
+    # P10-3c: ZERO_ROUNDED_PVALUE_TEXT across all rendered Text artists
+    for e in entries:
+        m_zp = _ZERO_ROUNDED_PVAL_RE.search(e["text"])
+        if m_zp:
+            stat_graphics_hits.append(
+                {
+                    "rule_code": "ZERO_ROUNDED_PVALUE_TEXT",
+                    "severity": "CRITICAL",
+                    "role": e["role"],
+                    "match": m_zp.group(0),
+                    "text": e["text"],
+                    "detail": (
+                        f"Literal zero-rounded p-value {m_zp.group(0)!r} in {e['role']} ({e['text']!r}); "
+                        f"report exact scientific notation or '< 0.001'"
+                    ),
+                }
+            )
+
+    # P10-5: PANEL_ORDER_OR_MISSING_TAG across multi-panel figures
+    if len(main_axes_records) >= 2:
+        fig_w_px = max(1.0, float(fig.bbox.width))
+        fig_h_px = max(1.0, float(fig.bbox.height))
+        for ft in getattr(fig, "texts", []):
+            if hasattr(ft, "get_visible") and not ft.get_visible():
+                continue
+            ts = str(ft.get_text() or "").strip()
+            m_ex = _PANEL_TAG_EXACT_RE.match(ts)
+            if not m_ex:
+                continue
+            ftbb = ft.get_window_extent(renderer)
+            fx = 0.5 * (float(ftbb.x0) + float(ftbb.x1)) / fig_w_px
+            fy = 0.5 * (float(ftbb.y0) + float(ftbb.y1)) / fig_h_px
+            best_rec = None
+            best_dist = 1e9
+            for rec in main_axes_records:
+                if rec["tag"] is not None:
+                    continue
+                dist = math.hypot(fx - rec["x0"], fy - rec["y1"])
+                if dist < best_dist:
+                    best_dist = dist
+                    best_rec = rec
+            if best_rec is not None and best_dist <= 0.22:
+                best_rec["tag"] = m_ex.group(1)
+
+        tagged_recs = [r for r in main_axes_records if r["tag"] is not None]
+        if tagged_recs:
+            untagged_recs = [r for r in main_axes_records if r["tag"] is None]
+            if untagged_recs:
+                panel_order_hits.append(
+                    {
+                        "rule_code": "PANEL_ORDER_OR_MISSING_TAG",
+                        "severity": "HIGH",
+                        "missing_ax_indices": [r["ax_index"] for r in untagged_recs],
+                        "found_tags": [r["tag"] for r in tagged_recs],
+                        "detail": (
+                            f"Multi-panel figure tags {len(tagged_recs)}/{len(main_axes_records)} main panels "
+                            f"(missing panel letters on axes {[r['ax_index'] for r in untagged_recs]})"
+                        ),
+                    }
+                )
+            if len(tagged_recs) >= 2:
+                # Sort in reading order: top-to-bottom rows (y1 tol 0.06), left-to-right (x0)
+                by_top = sorted(tagged_recs, key=lambda r: -r["y1"])
+                rows: list[list[dict[str, Any]]] = []
+                for rec in by_top:
+                    if not rows or abs(rec["y1"] - rows[-1][0]["y1"]) > 0.06:
+                        rows.append([rec])
+                    else:
+                        rows[-1].append(rec)
+                reading_order: list[dict[str, Any]] = []
+                for row in rows:
+                    reading_order.extend(sorted(row, key=lambda r: r["x0"]))
+                ordered_tags = [str(r["tag"]) for r in reading_order]
+                has_dup = len(set(ordered_tags)) < len(ordered_tags)
+                is_non_monotonic = any(
+                    ord(ordered_tags[i]) <= ord(ordered_tags[i - 1]) for i in range(1, len(ordered_tags))
+                )
+                if has_dup or is_non_monotonic:
+                    panel_order_hits.append(
+                        {
+                            "rule_code": "PANEL_ORDER_OR_MISSING_TAG",
+                            "severity": "HIGH",
+                            "reading_order_tags": ordered_tags,
+                            "detail": (
+                                f"Multi-panel tags out of reading order or duplicated: {ordered_tags} "
+                                f"(expected strictly increasing A, B, C... top-to-bottom, left-to-right)"
+                            ),
+                        }
+                    )
 
     eff_pts = [e["eff_pt"] for e in entries if e["eff_pt"] > 0]
     min_eff_pt = round(min(eff_pts), 3) if eff_pts else None
@@ -562,6 +1335,7 @@ def extract_figure_canvas_manifest(
 
     manifest: dict[str, Any] = {
         "schema_version": "danqing.canvas_manifest.v2.0",
+        "interlock_level": "p10_zero_tolerance",
         "slide_num": slide_num,
         "fig_width_in": round(fig_w_in, 4),
         "fig_height_in": round(fig_h_in, 4),
@@ -579,6 +1353,12 @@ def extract_figure_canvas_manifest(
         "axes_geometries": axes_geometries,
         "clipping_hits": clipping_hits,
         "claim_handles": all_claim_handles,
+        "label_omission_hits": label_omission_hits,
+        "raster_bypass_hits": raster_bypass_hits,
+        "stat_graphics_hits": stat_graphics_hits,
+        "quiver_hits": quiver_hits,
+        "panel_order_hits": panel_order_hits,
+        "semantic_polarity_hits": semantic_polarity_hits,
     }
     if nomenclature_report is not None:
         manifest["nomenclature_report"] = nomenclature_report
@@ -600,6 +1380,7 @@ def savefig_verified(
     nomenclature_profile: str | None = None,
     glossary: dict[str, str] | str | Path | None = None,
     allow_axis_clipping: bool = False,
+    allow_p10_warnings: bool = False,
     **savefig_kwargs: Any,
 ) -> dict[str, Any]:
     """Audit live Matplotlib canvas before saving; optionally auto-repair layout & emit `<out>.canvas.json`."""
@@ -638,6 +1419,19 @@ def savefig_verified(
         blocking_errors.append(
             f"SILENT_OUTLIER_CLIPPING: {first_clip.get('detail', 'Plotted data points clipped outside axis limits')}"
         )
+    if not allow_p10_warnings:
+        for hit_key in (
+            "label_omission_hits",
+            "raster_bypass_hits",
+            "stat_graphics_hits",
+            "quiver_hits",
+            "panel_order_hits",
+            "semantic_polarity_hits",
+        ):
+            for p10_hit in manifest.get(hit_key) or []:
+                blocking_errors.append(
+                    f"{p10_hit.get('rule_code', hit_key.upper())}: {p10_hit.get('detail', '')}"
+                )
     min_obs = manifest["min_eff_pt_observed"]
     if min_obs is not None and min_obs < float(min_eff_pt) - 1e-6:
         blocking_errors.append(

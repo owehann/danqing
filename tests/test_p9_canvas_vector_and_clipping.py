@@ -16,7 +16,8 @@ from danqing.visual_hygiene import audit_plotting_script, audit_r_plotting_scrip
 
 
 def test_version_bumped_to_1_5_0() -> None:
-    assert danqing.__version__ == "1.5.0"
+    major, minor = (int(x) for x in danqing.__version__.split(".")[:2])
+    assert (major, minor) >= (1, 5)
 
 
 def test_canvas_manifest_v2_geometries_bind_claim_and_transdata_guards(tmp_path: Path) -> None:

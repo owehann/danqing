@@ -247,6 +247,95 @@ _STAT_METRIC_FAMILY_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("AUROC", re.compile(r"\bAUROC\b|\bAUC\b(?=\s*[:=(]|$|\s)")),
 )
 
+_P10_MICROSCOPY_CUE_RE = re.compile(
+    r"(?i)(?:h\s*&\s*e|\bhe\b|he_|_he\b|\bhistolog\w*|\bmicroscop\w*|\bbrightfield\b|\bihc\b|"
+    r"\bmif\b|\bcodex\b|\bimmunofluorescen\w*|\btissue\b|\bpatholog\w*|\bconfocal\b|"
+    r"\bfluorescen\w*|\bwestern\b|\bblot\b|\bmicrograph\b|\bspatial\b|\bstaining\b|"
+    r"\bheatmap\b|\bmatrix\b)"
+)
+_P10_ZERO_ROUNDED_PVAL_RE = re.compile(
+    r"(?i)\b(?:p|pval|p[\s_-]?val(?:ue)?|fdr|padj|p[\s_-]?adj|q|q[\s_-]?val(?:ue)?)\s*=\s*0\.0+\b(?!\s*[eE])"
+)
+_P10_PVAL_FMT_STR_RE = re.compile(
+    r"(?i)\b(?:p|pval|p[\s_-]?val(?:ue)?|fdr|padj|p[\s_-]?adj|q|q[\s_-]?val(?:ue)?)\s*=\s*"
+    r"(?:%[-+0 #]*\d*\.[123]f|\{[^}]*:\s*\.[123]f\})"
+)
+_P10_PVAL_PREFIX_RE = re.compile(
+    r"(?i)\b(?:p|pval|p[\s_-]?val(?:ue)?|fdr|padj|p[\s_-]?adj|q|q[\s_-]?val(?:ue)?)\s*=\s*$"
+)
+_P10_PVAL_FLOOR_GUARD_RE = re.compile(
+    r"(?i)(?:<\s*(?:0\.0+1|1e-\d+|10\^)|\bformat_p\b|\bfmt_p\b|format\.pval|scales::pvalue|"
+    r"\bif\b[^\n]*<\s*0\.0|\bifelse\b[^\n]*<\s*0\.0)"
+)
+_P10_PROB_SURV_RE = re.compile(
+    r"(?i)(?:\bsurvival\b|\bkm\b|\bkaplan\b|\bprobability\b|\bproportion\b|\bfraction\b|"
+    r"\bpercent(?:age)?\b|%|\bcumulative\s+incidence\b|\bggsurvplot\b|\bsurvfit\b|"
+    r"\bKaplanMeierFitter\b)"
+)
+_P10_SIGNED_METRIC_RE = re.compile(
+    r"(?i)(?:\blog2?\b|\bz[- ]?score\b|\bdelta\b|Δ|\bchange\b|\bdiff(?:erence)?\b|"
+    r"\bcorrelat\w*\b|\bresidual\b|\bsigned\b|\bshift\b|\bnet\b|\bfold\b)"
+)
+_P10_INTERNAL_JOBID_LEAK_RE = re.compile(
+    r"(?i)(?:\b(?:job[_\s-]?id\s*[:=]?\s*\d{4,}|(?:job|pbs|slurm|run)[_\s-]?#?\d{5,})\b|"
+    r"\b(?:clean-\d+|guard\s+r\d+-\d+)\b)|"
+    r"\b(?:[BST]\d{1,2}_\d{2}|[ST]\d{2}_[A-Za-z][A-Za-z0-9_]*|Step[_\s]\d{2}_[A-Za-z0-9]+)\b"
+)
+
+
+def _has_floor_guard_nearby(lines: list[str], lineno: int, end_lineno: int | None) -> bool:
+    end_ln = end_lineno or lineno
+    for idx in range(max(1, lineno - 3), min(len(lines), end_ln + 2) + 1):
+        if _P10_PVAL_FLOOR_GUARD_RE.search(lines[idx - 1]):
+            return True
+    return False
+
+
+def _is_raster_read_call(node: ast.AST | None) -> bool:
+    if not isinstance(node, ast.Call):
+        return False
+    fn = _call_name(node)
+    if fn in ("imread", "load_image"):
+        return True
+    if fn == "open" and isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+        if node.func.value.id == "Image":
+            return True
+    if fn in ("array", "asarray", "convert") and node.args:
+        return _is_raster_read_call(node.args[0])
+    if isinstance(node.func, ast.Attribute) and _is_raster_read_call(node.func.value):
+        return True
+    return False
+
+
+def _is_strided_tick_expr(node: ast.AST | None) -> tuple[bool, str]:
+    """Detect strided category label/tick slicing like `labels[::2]` or `range(0, len(cats), 2)`."""
+    if node is None:
+        return False, ""
+    if isinstance(node, ast.Subscript) and isinstance(node.slice, ast.Slice):
+        step_v = _eval_num(node.slice.step)
+        if step_v is not None and abs(step_v) >= 2:
+            return True, f"sliced tick/label sequence with step={int(step_v)}"
+    if isinstance(node, ast.Call) and _call_name(node) in ("range", "arange") and len(node.args) >= 3:
+        step_v = _eval_num(node.args[2])
+        stop_const = _eval_num(node.args[1])
+        if step_v is not None and abs(step_v) >= 2 and stop_const is None:
+            return True, f"strided {_call_name(node)}(..., step={int(step_v)}) on dynamic category count"
+    if isinstance(node, ast.ListComp):
+        try:
+            comp_s = ast.unparse(node)
+        except Exception:
+            comp_s = ""
+        if re.search(r"%\s*[2-9]\b", comp_s) and ('""' in comp_s or "''" in comp_s):
+            return True, "modulo-thinned empty tick label comprehension"
+    if isinstance(node, (ast.List, ast.Tuple)):
+        seq = _eval_str_seq(node)
+        if seq is not None and len(seq) >= 4:
+            nonempty = [s for s in seq if s.strip()]
+            empty_n = len(seq) - len(nonempty)
+            if empty_n >= 2 and len(nonempty) >= 2 and len(nonempty) < 0.75 * len(seq):
+                return True, f"literal tick label list omits {empty_n}/{len(seq)} labels"
+    return False, ""
+
 
 def _extract_literal_float_seq(node: ast.AST | None) -> list[float] | None:
     """Extract a literal numeric list/tuple or `np.array([...])` sequence."""
@@ -700,8 +789,12 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                 "boxplot_literal_vals": [],
                 "xlabel_texts": [],
                 "ylabel_texts": [],
+                "title_texts": [],
+                "is_survival_plot": False,
                 "xtick_texts": [],
                 "ytick_texts": [],
+                "x_strided_range_line": None,
+                "y_strided_range_line": None,
                 "data_label_texts": [],
             },
         )
@@ -746,12 +839,73 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
     has_ci_geom = False
     forest_evidence_line: int | None = None
     csv_stats = _inspect_referenced_csv_stats(src, p.parent)
+    raster_image_vars: dict[str, tuple[int, str]] = {}  # var_name -> (line, source_snippet)
+    zero_pval_fmt_lines: set[int] = set()
+    strided_tick_lines: set[int] = set()
+    raster_bypass_lines: set[int] = set()
+    hash_lines: set[int] = set()
 
     for node, scope in _iter_nodes_with_scope(tree):
         if isinstance(node, ast.Constant) and isinstance(node.value, str):
             for ch in _MATH_UNICODE_GLYPHS:
                 if ch in node.value:
                     all_math_glyphs.append((getattr(node, "lineno", 1), ch))
+
+        # P10: Check f-strings for unguarded `p = {p:.2f}` zero-rounding
+        if isinstance(node, ast.JoinedStr):
+            ln_js = getattr(node, "lineno", 1)
+            end_ln_js = getattr(node, "end_lineno", ln_js)
+            if ln_js not in zero_pval_fmt_lines and not _has_floor_guard_nearby(lines, ln_js, end_ln_js):
+                for idx_v in range(len(node.values) - 1):
+                    cur_v = node.values[idx_v]
+                    nxt_v = node.values[idx_v + 1]
+                    if (
+                        isinstance(cur_v, ast.Constant)
+                        and isinstance(cur_v.value, str)
+                        and isinstance(nxt_v, ast.FormattedValue)
+                        and _P10_PVAL_PREFIX_RE.search(cur_v.value)
+                    ):
+                        fspec = _eval_str(nxt_v.format_spec) or ""
+                        if re.search(r"\.[123]f\b", fspec):
+                            zero_pval_fmt_lines.add(ln_js)
+                            findings.append(
+                                {
+                                    "rule_code": "ZERO_ROUNDED_PVALUE_TEXT",
+                                    "severity": "CRITICAL",
+                                    "line": ln_js,
+                                    "file": p.name,
+                                    "detail": (
+                                        f"Fixed-decimal p-value format ({fspec!r}) can print 'p = 0.00' without "
+                                        f"a '< 0.001' / '< 1e-' floor guard"
+                                    ),
+                                }
+                            )
+                            break
+
+        # P10: Check `%` formatting for `"p = %.2f" % p`
+        if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mod):
+            ln_mod = getattr(node, "lineno", 1)
+            end_ln_mod = getattr(node, "end_lineno", ln_mod)
+            fmt_s = _eval_str(node.left)
+            if (
+                fmt_s
+                and ln_mod not in zero_pval_fmt_lines
+                and _P10_PVAL_FMT_STR_RE.search(fmt_s)
+                and not _has_floor_guard_nearby(lines, ln_mod, end_ln_mod)
+            ):
+                zero_pval_fmt_lines.add(ln_mod)
+                findings.append(
+                    {
+                        "rule_code": "ZERO_ROUNDED_PVALUE_TEXT",
+                        "severity": "CRITICAL",
+                        "line": ln_mod,
+                        "file": p.name,
+                        "detail": (
+                            f"Fixed-decimal p-value format string {fmt_s!r} can render 'p = 0.00' without "
+                            f"a '< 0.001' / '< 1e-' floor guard"
+                        ),
+                    }
+                )
 
         if isinstance(node, ast.Compare):
             ln = getattr(node, "lineno", 1)
@@ -804,6 +958,17 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
         if isinstance(node, ast.Assign):
             ln_assign = getattr(node, "lineno", 1)
             end_ln_assign = getattr(node, "end_lineno", ln_assign)
+            if _is_raster_read_call(node.value) and not _has_comment_tag(
+                lines, ln_assign, end_ln_assign, "# MICROSCOPY_IMAGE_VERIFIED:"
+            ):
+                try:
+                    val_src = ast.unparse(node.value)
+                except Exception:
+                    val_src = ""
+                for tgt in node.targets:
+                    for tname in _collect_target_names(tgt):
+                        if not _P10_MICROSCOPY_CUE_RE.search(f"{tname} {val_src}"):
+                            raster_image_vars[tname] = (ln_assign, val_src)
             if not _has_comment_tag(lines, ln_assign, end_ln_assign, "# SIMULATION_ONLY:"):
                 for tgt in node.targets:
                     for tname in _collect_target_names(tgt):
@@ -914,6 +1079,82 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
         fn = _call_name(node)
         recv = _receiver_key(node)
         kw = _kwarg_map(node)
+        end_ln_call_top = getattr(node, "end_lineno", ln)
+
+        # P10: NON_DETERMINISTIC_PYTHON_HASH (built-in hash(...) outside __hash__)
+        if (
+            isinstance(node.func, ast.Name)
+            and node.func.id == "hash"
+            and scope != "__hash__"
+            and ln not in hash_lines
+            and not _has_comment_tag(lines, ln, end_ln_call_top, "# DETERMINISTIC_HASH_NOT_REQUIRED:")
+        ):
+            hash_lines.add(ln)
+            findings.append(
+                {
+                    "rule_code": "NON_DETERMINISTIC_PYTHON_HASH",
+                    "severity": "HIGH",
+                    "line": ln,
+                    "file": p.name,
+                    "detail": (
+                        "Built-in hash() is salted per process (PYTHONHASHSEED) and non-deterministic; "
+                        "use hashlib (e.g., hashlib.sha256) for reproducible jitter/seeds"
+                    ),
+                }
+            )
+
+        # P10: `.format(...)` unguarded fixed-decimal p-value check
+        if fn == "format" and isinstance(node.func, ast.Attribute) and ln not in zero_pval_fmt_lines:
+            fmt_s = _eval_str(node.func.value)
+            if (
+                fmt_s
+                and _P10_PVAL_FMT_STR_RE.search(fmt_s)
+                and not _has_floor_guard_nearby(lines, ln, end_ln_call_top)
+            ):
+                zero_pval_fmt_lines.add(ln)
+                findings.append(
+                    {
+                        "rule_code": "ZERO_ROUNDED_PVALUE_TEXT",
+                        "severity": "CRITICAL",
+                        "line": ln,
+                        "file": p.name,
+                        "detail": (
+                            f"Fixed-decimal p-value .format() template {fmt_s!r} can render 'p = 0.00' "
+                            f"without a '< 0.001' / '< 1e-' floor guard"
+                        ),
+                    }
+                )
+
+        # P10: RASTER_PLOT_BYPASS on ax.imshow(...) / plt.imshow(...)
+        if fn == "imshow" and ln not in raster_bypass_lines and not _has_comment_tag(
+            lines, ln, end_ln_call_top, "# MICROSCOPY_IMAGE_VERIFIED:"
+        ):
+            img_arg = node.args[0] if node.args else kw.get("X")
+            is_raster_img = False
+            raster_cue_str = ""
+            if _is_raster_read_call(img_arg):
+                is_raster_img = True
+                try:
+                    raster_cue_str = ast.unparse(img_arg)
+                except Exception:
+                    raster_cue_str = ""
+            elif isinstance(img_arg, ast.Name) and img_arg.id in raster_image_vars:
+                is_raster_img = True
+                raster_cue_str = f"{img_arg.id} {raster_image_vars[img_arg.id][1]}"
+            if is_raster_img and not _P10_MICROSCOPY_CUE_RE.search(raster_cue_str):
+                raster_bypass_lines.add(ln)
+                findings.append(
+                    {
+                        "rule_code": "RASTER_PLOT_BYPASS",
+                        "severity": "CRITICAL",
+                        "line": ln,
+                        "file": p.name,
+                        "detail": (
+                            f"{recv}.imshow() embeds a raster image file without microscopy cue or "
+                            f"'# MICROSCOPY_IMAGE_VERIFIED:'"
+                        ),
+                    }
+                )
 
         # Figsize extraction
         if fn in ("subplots", "subplot_mosaic", "figure", "Figure") and "figsize" in kw:
@@ -1086,7 +1327,17 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
         elif fn in ("set_xlim", "xlim"):
             lo, hi = _extract_lim_pair(node, is_y=False)
             st["xlim"] = (lo, hi, ln)
+        elif fn in ("set_title", "title") and node.args:
+            ts = _eval_str(node.args[0]) or ""
+            if ts:
+                st["title_texts"].append((ln, ts))
+        elif fn in ("plot_survival_function", "plot_cumulative_density", "KaplanMeierFitter"):
+            st["is_survival_plot"] = True
         elif fn == "set":
+            if "title" in kw:
+                ts = _eval_str(kw["title"]) or ""
+                if ts:
+                    st["title_texts"].append((ln, ts))
             if "ylim" in kw:
                 lo, hi = _extract_pair_from_node(kw["ylim"])
                 st["ylim"] = (lo, hi, ln)
@@ -1111,8 +1362,58 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                     st["x_unit01_line"] = ln
             if "xticklabels" in kw:
                 st["xtick_texts"].extend(_collect_strings(kw["xticklabels"]))
+                is_strided, reason = _is_strided_tick_expr(kw["xticklabels"])
+                if is_strided and ln not in strided_tick_lines:
+                    strided_tick_lines.add(ln)
+                    findings.append(
+                        {
+                            "rule_code": "STRIDED_CATEGORY_LABEL_OMISSION",
+                            "severity": "CRITICAL",
+                            "line": ln,
+                            "file": p.name,
+                            "detail": f"{recv}.set(xticklabels=...) drops category labels ({reason})",
+                        }
+                    )
             if "yticklabels" in kw:
                 st["ytick_texts"].extend(_collect_strings(kw["yticklabels"]))
+                is_strided, reason = _is_strided_tick_expr(kw["yticklabels"])
+                if is_strided and ln not in strided_tick_lines:
+                    strided_tick_lines.add(ln)
+                    findings.append(
+                        {
+                            "rule_code": "STRIDED_CATEGORY_LABEL_OMISSION",
+                            "severity": "CRITICAL",
+                            "line": ln,
+                            "file": p.name,
+                            "detail": f"{recv}.set(yticklabels=...) drops category labels ({reason})",
+                        }
+                    )
+            if "xticks" in kw:
+                is_strided, reason = _is_strided_tick_expr(kw["xticks"])
+                if is_strided and ln not in strided_tick_lines:
+                    strided_tick_lines.add(ln)
+                    findings.append(
+                        {
+                            "rule_code": "STRIDED_CATEGORY_LABEL_OMISSION",
+                            "severity": "CRITICAL",
+                            "line": ln,
+                            "file": p.name,
+                            "detail": f"{recv}.set(xticks=...) strides category ticks ({reason})",
+                        }
+                    )
+            if "yticks" in kw:
+                is_strided, reason = _is_strided_tick_expr(kw["yticks"])
+                if is_strided and ln not in strided_tick_lines:
+                    strided_tick_lines.add(ln)
+                    findings.append(
+                        {
+                            "rule_code": "STRIDED_CATEGORY_LABEL_OMISSION",
+                            "severity": "CRITICAL",
+                            "line": ln,
+                            "file": p.name,
+                            "detail": f"{recv}.set(yticks=...) strides category ticks ({reason})",
+                        }
+                    )
         elif fn in ("set_ylabel", "ylabel") and node.args:
             ys = _eval_str(node.args[0]) or ""
             if ys:
@@ -1131,8 +1432,32 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                 st["x_unit01_line"] = ln
         elif fn in ("set_xticklabels", "xticklabels") and node.args:
             st["xtick_texts"].extend(_collect_strings(node.args[0]))
+            is_strided, reason = _is_strided_tick_expr(node.args[0])
+            if is_strided and ln not in strided_tick_lines:
+                strided_tick_lines.add(ln)
+                findings.append(
+                    {
+                        "rule_code": "STRIDED_CATEGORY_LABEL_OMISSION",
+                        "severity": "CRITICAL",
+                        "line": ln,
+                        "file": p.name,
+                        "detail": f"{recv}.{fn}() drops category labels ({reason})",
+                    }
+                )
         elif fn in ("set_yticklabels", "yticklabels") and node.args:
             st["ytick_texts"].extend(_collect_strings(node.args[0]))
+            is_strided, reason = _is_strided_tick_expr(node.args[0])
+            if is_strided and ln not in strided_tick_lines:
+                strided_tick_lines.add(ln)
+                findings.append(
+                    {
+                        "rule_code": "STRIDED_CATEGORY_LABEL_OMISSION",
+                        "severity": "CRITICAL",
+                        "line": ln,
+                        "file": p.name,
+                        "detail": f"{recv}.{fn}() drops category labels ({reason})",
+                    }
+                )
         elif fn == "set_major_formatter" and node.args:
             fmt_s = ast.unparse(node.args[0])
             if "PercentFormatter" in fmt_s:
@@ -1145,17 +1470,81 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                 seq = _eval_num_seq(node.args[0])
                 if seq is not None:
                     st["yticks"] = seq
+                is_strided, reason = _is_strided_tick_expr(node.args[0])
+                if is_strided and ln not in strided_tick_lines:
+                    strided_tick_lines.add(ln)
+                    findings.append(
+                        {
+                            "rule_code": "STRIDED_CATEGORY_LABEL_OMISSION",
+                            "severity": "CRITICAL",
+                            "line": ln,
+                            "file": p.name,
+                            "detail": f"{recv}.{fn}() strides category ticks ({reason})",
+                        }
+                    )
+                elif (
+                    isinstance(node.args[0], ast.Call)
+                    and _call_name(node.args[0]) in ("range", "arange")
+                    and len(node.args[0].args) >= 3
+                ):
+                    st_step = _eval_num(node.args[0].args[2])
+                    if st_step is not None and abs(st_step) in (2.0, 3.0):
+                        st["y_strided_range_line"] = ln
             lbl_node = kw.get("labels") or (node.args[1] if len(node.args) >= 2 else None)
             if lbl_node is not None:
                 st["ytick_texts"].extend(_collect_strings(lbl_node))
+                is_strided, reason = _is_strided_tick_expr(lbl_node)
+                if is_strided and ln not in strided_tick_lines:
+                    strided_tick_lines.add(ln)
+                    findings.append(
+                        {
+                            "rule_code": "STRIDED_CATEGORY_LABEL_OMISSION",
+                            "severity": "CRITICAL",
+                            "line": ln,
+                            "file": p.name,
+                            "detail": f"{recv}.{fn}() drops category labels ({reason})",
+                        }
+                    )
         elif fn in ("set_xticks", "xticks"):
             if node.args:
                 seq = _eval_num_seq(node.args[0])
                 if seq is not None:
                     st["xticks"] = seq
+                is_strided, reason = _is_strided_tick_expr(node.args[0])
+                if is_strided and ln not in strided_tick_lines:
+                    strided_tick_lines.add(ln)
+                    findings.append(
+                        {
+                            "rule_code": "STRIDED_CATEGORY_LABEL_OMISSION",
+                            "severity": "CRITICAL",
+                            "line": ln,
+                            "file": p.name,
+                            "detail": f"{recv}.{fn}() strides category ticks ({reason})",
+                        }
+                    )
+                elif (
+                    isinstance(node.args[0], ast.Call)
+                    and _call_name(node.args[0]) in ("range", "arange")
+                    and len(node.args[0].args) >= 3
+                ):
+                    st_step = _eval_num(node.args[0].args[2])
+                    if st_step is not None and abs(st_step) in (2.0, 3.0):
+                        st["x_strided_range_line"] = ln
             lbl_node = kw.get("labels") or (node.args[1] if len(node.args) >= 2 else None)
             if lbl_node is not None:
                 st["xtick_texts"].extend(_collect_strings(lbl_node))
+                is_strided, reason = _is_strided_tick_expr(lbl_node)
+                if is_strided and ln not in strided_tick_lines:
+                    strided_tick_lines.add(ln)
+                    findings.append(
+                        {
+                            "rule_code": "STRIDED_CATEGORY_LABEL_OMISSION",
+                            "severity": "CRITICAL",
+                            "line": ln,
+                            "file": p.name,
+                            "detail": f"{recv}.{fn}() drops category labels ({reason})",
+                        }
+                    )
         elif fn in ("text", "annotate", "bar_label"):
             st["data_label_texts"].extend(_collect_strings(node))
 
@@ -1340,6 +1729,74 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                     }
                 )
 
+        # P10: Strided constant range(0, N, 2) on categorical bar/labeled axis
+        if (
+            st["x_strided_range_line"] is not None
+            and st["x_strided_range_line"] not in strided_tick_lines
+            and (st["bar_line"] is not None or bool(st["xtick_texts"]))
+        ):
+            strided_tick_lines.add(st["x_strided_range_line"])
+            findings.append(
+                {
+                    "rule_code": "STRIDED_CATEGORY_LABEL_OMISSION",
+                    "severity": "CRITICAL",
+                    "line": st["x_strided_range_line"],
+                    "file": p.name,
+                    "detail": f"{recv}.set_xticks(range(..., step)) omits categorical bar/tick labels{scope_tag}",
+                }
+            )
+        if (
+            st["y_strided_range_line"] is not None
+            and st["y_strided_range_line"] not in strided_tick_lines
+            and (st["barh_line"] is not None or bool(st["ytick_texts"]))
+        ):
+            strided_tick_lines.add(st["y_strided_range_line"])
+            findings.append(
+                {
+                    "rule_code": "STRIDED_CATEGORY_LABEL_OMISSION",
+                    "severity": "CRITICAL",
+                    "line": st["y_strided_range_line"],
+                    "file": p.name,
+                    "detail": f"{recv}.set_yticks(range(..., step)) omits categorical bar/tick labels{scope_tag}",
+                }
+            )
+
+        # P10: NEGATIVE_PROBABILITY_SURVIVAL_AXIS
+        y_ctx_str = " ".join(txt for _, txt in st["ylabel_texts"] + st["title_texts"])
+        if st["ylim"] is not None and (
+            st["is_survival_plot"]
+            or (_P10_PROB_SURV_RE.search(y_ctx_str) and not _P10_SIGNED_METRIC_RE.search(y_ctx_str))
+        ):
+            y0, y1, lim_ln = st["ylim"]
+            if y0 is not None and y0 < -0.01:
+                findings.append(
+                    {
+                        "rule_code": "NEGATIVE_PROBABILITY_SURVIVAL_AXIS",
+                        "severity": "CRITICAL",
+                        "line": lim_ln,
+                        "file": p.name,
+                        "detail": f"Survival/probability y-axis on {recv} sets negative lower bound ylim=({y0}, {y1}){scope_tag}",
+                    }
+                )
+        x_ctx_str = " ".join(txt for _, txt in st["xlabel_texts"])
+        if (
+            st["xlim"] is not None
+            and x_ctx_str
+            and _P10_PROB_SURV_RE.search(x_ctx_str)
+            and not _P10_SIGNED_METRIC_RE.search(f"{x_ctx_str} {' '.join(t for _, t in st['title_texts'])}")
+        ):
+            x0, x1, lim_ln = st["xlim"]
+            if x0 is not None and x0 < -0.01:
+                findings.append(
+                    {
+                        "rule_code": "NEGATIVE_PROBABILITY_SURVIVAL_AXIS",
+                        "severity": "CRITICAL",
+                        "line": lim_ln,
+                        "file": p.name,
+                        "detail": f"Survival/probability x-axis on {recv} sets negative lower bound xlim=({x0}, {x1}){scope_tag}",
+                    }
+                )
+
         if st["boxplot_flier_clipped_line"] is not None:
             bx_ln = st["boxplot_flier_clipped_line"]
             bx_vals = st["boxplot_literal_vals"]
@@ -1488,8 +1945,9 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
             }
         )
 
-    # 6. Internal audit vocabulary leakage & species-ortholog coherence in rendered plot strings
+    # 6. Internal audit vocabulary leakage, P10 job/script leaks, literal zero p-values & species-ortholog coherence
     seen_vocab: set[tuple[int, str]] = set()
+    seen_job_leak: set[tuple[int, str]] = set()
     for s_ln, s_val in plot_strings:
         for tok_name, pat in _INTERNAL_AUDIT_PATTERNS:
             if pat.search(s_val) and (s_ln, tok_name) not in seen_vocab:
@@ -1503,6 +1961,30 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                         "detail": f"Internal audit token {tok_name!r} leaked into rendered plot string",
                     }
                 )
+        m_job = _P10_INTERNAL_JOBID_LEAK_RE.search(s_val)
+        if m_job and (s_ln, m_job.group(0)) not in seen_job_leak:
+            seen_job_leak.add((s_ln, m_job.group(0)))
+            findings.append(
+                {
+                    "rule_code": "INTERNAL_JOBID_OR_SCRIPT_LEAK",
+                    "severity": "HIGH",
+                    "line": s_ln,
+                    "file": p.name,
+                    "detail": f"Internal job ID or script/QA tag {m_job.group(0)!r} leaked into rendered plot string",
+                }
+            )
+        m_zp = _P10_ZERO_ROUNDED_PVAL_RE.search(s_val)
+        if m_zp and s_ln not in zero_pval_fmt_lines:
+            zero_pval_fmt_lines.add(s_ln)
+            findings.append(
+                {
+                    "rule_code": "ZERO_ROUNDED_PVALUE_TEXT",
+                    "severity": "CRITICAL",
+                    "line": s_ln,
+                    "file": p.name,
+                    "detail": f"Literal zero-rounded p-value {m_zp.group(0)!r} in rendered plot string",
+                }
+            )
 
     for sp_hit in check_species_symbol_coherence(plot_strings, combined_context=False):
         findings.append(
@@ -1899,6 +2381,138 @@ def audit_r_plotting_script(path: str | Path, target_width_in: float = 9.2) -> d
                     "detail": f"Incompatible statistical metric families {sorted(fams.keys())} mixed on same R plot axis",
                 })
                 break
+
+        # P10 R: NEGATIVE_PROBABILITY_SURVIVAL_AXIS
+        blk_is_prob_surv = bool(_P10_PROB_SURV_RE.search(blk_src)) and not bool(
+            _P10_SIGNED_METRIC_RE.search(blk_src)
+        )
+        if blk_is_prob_surv:
+            for lim_pat in (
+                r"\bcoord_cartesian\([^)]*?\bylim\s*=\s*c\(\s*([-+]?\d+(?:\.\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?)\s*\)",
+                r"\bylim\s*\(\s*([-+]?\d+(?:\.\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?)\s*\)",
+                r"\bscale_y_continuous\([^)]*?\blimits\s*=\s*c\(\s*([-+]?\d+(?:\.\d+)?)\s*,\s*([-+]?\d+(?:\.\d+)?)\s*\)",
+            ):
+                m_nlim = re.search(lim_pat, blk_src, re.DOTALL)
+                if m_nlim:
+                    lo_v = float(m_nlim.group(1))
+                    hi_v = float(m_nlim.group(2))
+                    if lo_v < -0.01:
+                        ln_num = src[: blk_offset + m_nlim.start()].count("\n") + 1
+                        findings.append({
+                            "rule_code": "NEGATIVE_PROBABILITY_SURVIVAL_AXIS",
+                            "severity": "CRITICAL",
+                            "line": ln_num,
+                            "file": p.name,
+                            "detail": f"R survival/probability plot sets negative lower y-limit ylim=({lo_v}, {hi_v})",
+                        })
+                        break
+
+        # P10 R: STRIDED_CATEGORY_LABEL_OMISSION
+        for call_start, _, disc_body in _find_r_call_bodies(
+            blk_src, r"\b(?:scale_[xy]_discrete|axis)\s*\("
+        ):
+            ln_num = src[: blk_offset + call_start].count("\n") + 1
+            has_strided_seq = any(
+                re.search(r"\bby\s*=\s*[2-9]\d*\b", seq_body)
+                for _, _, seq_body in _find_r_call_bodies(disc_body, r"\bseq\s*\(")
+            )
+            if has_strided_seq or re.search(
+                r"\bc\(\s*TRUE\s*,\s*FALSE\s*\)|%%\s*[2-9]\b", disc_body
+            ):
+                findings.append({
+                    "rule_code": "STRIDED_CATEGORY_LABEL_OMISSION",
+                    "severity": "CRITICAL",
+                    "line": ln_num,
+                    "file": p.name,
+                    "detail": "R discrete scale/axis strides or drops categorical tick labels via seq(..., by >= 2) or modulo thinning",
+                })
+                break
+            for _, _, vec_body in _find_r_call_bodies(disc_body, r"\blabels\s*=\s*c\s*\("):
+                lbls_r = [m_q.group(2) for m_q in re.finditer(r'(["\'])((?:\\.|(?!\1).)*)\1', vec_body)]
+                if len(lbls_r) >= 4:
+                    nonempty_r = [s for s in lbls_r if s.strip()]
+                    empty_r = len(lbls_r) - len(nonempty_r)
+                    if empty_r >= 2 and len(nonempty_r) >= 2 and len(nonempty_r) < 0.75 * len(lbls_r):
+                        findings.append({
+                            "rule_code": "STRIDED_CATEGORY_LABEL_OMISSION",
+                            "severity": "CRITICAL",
+                            "line": ln_num,
+                            "file": p.name,
+                            "detail": f"R discrete scale labels omit {empty_r}/{len(lbls_r)} category labels",
+                        })
+                        break
+
+    # 9. P10 R rules: RASTER_PLOT_BYPASS, ZERO_ROUNDED_PVALUE_TEXT, INTERNAL_JOBID_OR_SCRIPT_LEAK
+    r_raster_vars: dict[str, str] = {}
+    for m_rv in re.finditer(
+        r"\b([A-Za-z_][A-Za-z0-9_.]*)\s*(?:<-|=)\s*(?:png::|jpeg::|magick::)?(?:readPNG|readJPEG|image_read)\s*\(([^)]*)\)",
+        src,
+    ):
+        vname, varg = m_rv.group(1), m_rv.group(2)
+        ln_rv = src[: m_rv.start()].count("\n") + 1
+        if not _has_comment_tag(lines, ln_rv, ln_rv, "# MICROSCOPY_IMAGE_VERIFIED:") and not _P10_MICROSCOPY_CUE_RE.search(
+            f"{vname} {varg}"
+        ):
+            r_raster_vars[vname] = varg
+
+    for call_start, _, r_body in _find_r_call_bodies(
+        src, r"\b(?:grid::)?(?:rasterGrob|annotation_raster|(?:cowplot::)?draw_image)\s*\("
+    ):
+        ln_num = src[:call_start].count("\n") + 1
+        if _has_comment_tag(lines, ln_num, ln_num, "# MICROSCOPY_IMAGE_VERIFIED:"):
+            continue
+        uses_inline_img = bool(re.search(r"\b(?:readPNG|readJPEG|image_read)\s*\(|\.(?:png|jpe?g)\b", r_body, re.I))
+        uses_var_img = any(re.search(rf"\b{re.escape(vn)}\b", r_body) for vn in r_raster_vars)
+        if (uses_inline_img or uses_var_img) and not _P10_MICROSCOPY_CUE_RE.search(r_body):
+            findings.append({
+                "rule_code": "RASTER_PLOT_BYPASS",
+                "severity": "CRITICAL",
+                "line": ln_num,
+                "file": p.name,
+                "detail": "R rasterGrob/annotation_raster/draw_image embeds raster image without microscopy cue or '# MICROSCOPY_IMAGE_VERIFIED:'",
+            })
+
+    r_zero_p_lines: set[int] = set()
+    for s_ln, s_val in plot_strings:
+        m_zp = _P10_ZERO_ROUNDED_PVAL_RE.search(s_val)
+        if m_zp and s_ln not in r_zero_p_lines:
+            r_zero_p_lines.add(s_ln)
+            findings.append({
+                "rule_code": "ZERO_ROUNDED_PVALUE_TEXT",
+                "severity": "CRITICAL",
+                "line": s_ln,
+                "file": p.name,
+                "detail": f"Literal zero-rounded p-value {m_zp.group(0)!r} in R plot string",
+            })
+        m_job = _P10_INTERNAL_JOBID_LEAK_RE.search(s_val)
+        if m_job:
+            findings.append({
+                "rule_code": "INTERNAL_JOBID_OR_SCRIPT_LEAK",
+                "severity": "HIGH",
+                "line": s_ln,
+                "file": p.name,
+                "detail": f"Internal job ID or script/QA tag {m_job.group(0)!r} leaked into R plot string",
+            })
+
+    for idx_r, raw_ln in enumerate(lines, start=1):
+        if idx_r in r_zero_p_lines:
+            continue
+        code_ln = raw_ln.split("#", 1)[0]
+        if (
+            _P10_PVAL_FMT_STR_RE.search(code_ln)
+            or (
+                re.search(r"(?i)\b(?:p|pval|fdr|padj|q)\s*=\s*", code_ln)
+                and re.search(r"\bround\s*\([^)]*,\s*[123]\s*\)", code_ln)
+            )
+        ) and not _has_floor_guard_nearby(lines, idx_r, idx_r):
+            r_zero_p_lines.add(idx_r)
+            findings.append({
+                "rule_code": "ZERO_ROUNDED_PVALUE_TEXT",
+                "severity": "CRITICAL",
+                "line": idx_r,
+                "file": p.name,
+                "detail": "R fixed-decimal p-value formatting (sprintf %.2f / round) lacks a '< 0.001' / format.pval floor guard",
+            })
 
     passed = len(findings) == 0
     return {
@@ -2403,7 +3017,10 @@ def audit_visual_bundle(
     all_findings: list[dict[str, Any]] = []
 
     for sp in scripts:
-        rep = audit_plotting_script(sp, target_width_in=target_width_in)
+        if Path(sp).suffix.lower() == ".r":
+            rep = audit_r_plotting_script(sp, target_width_in=target_width_in)
+        else:
+            rep = audit_plotting_script(sp, target_width_in=target_width_in)
         script_reports.append(rep)
         all_findings.extend(rep["findings"])
 
