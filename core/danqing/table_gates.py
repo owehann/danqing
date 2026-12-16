@@ -1389,6 +1389,15 @@ def audit_source_free_published_table(
                     m_sd_only = re.match(r"^\s*(\d+(?:\.\d+)?)", cell.split("(", 1)[1].strip())
                     if m_sd_only:
                         sd_tok = m_sd_only.group(1)
+                elif h_low in ("mean", "avg", "average") and re.match(r"^\s*[-+]?\d+(?:\.\d+)?\s*$", cell):
+                    mean_tok = cell.strip()
+                    for s_ci in range(c_i + 1, min(len(row), c_i + 3)):
+                        sh_low = hdr_lowers[s_ci] if s_ci < len(hdr_lowers) else ""
+                        if sh_low in ("sd", "s.d.", "s.d", "std", "stdev"):
+                            scell = str(row[s_ci]).strip()
+                            if re.match(r"^\s*\d+(?:\.\d+)?\s*$", scell):
+                                sd_tok = scell
+                            break
 
                 if is_int_var and eff_n is not None and 5 <= eff_n <= 99 and "%" not in cell:
                     if mean_tok and _infer_decimal_places(mean_tok) in (1, 2):

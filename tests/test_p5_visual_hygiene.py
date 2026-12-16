@@ -180,6 +180,7 @@ def test_p5_live_figure_collision_detector() -> None:
     ax_p_ok = fig_pol_ok.add_subplot(111, projection="polar")
     ax_p_ok.set_rlim(0, 1)
     ax_p_ok.set_title("Clean Polar Title", pad=18, fontsize=11)
+    fig_pol_ok.subplots_adjust(top=0.82)
     res_pol_ok = check_figure_collisions(fig_pol_ok, min_pad_px=2.0)
     plt.close(fig_pol_ok)
     assert res_pol_ok["passed"] is True

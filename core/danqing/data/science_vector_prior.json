@@ -1,0 +1,117 @@
+{
+  "schema_version": "danqing.journal_vector_prior.v1.0",
+  "profile": "science",
+  "corpus_storage": "external_oa_pdf_corpus_science",
+  "n_pdfs": 17,
+  "journals_sampled": [
+    "Science",
+    "Science Advances"
+  ],
+  "dois": [
+    "10.1126/science.abq1158",
+    "10.1126/science.adi2336",
+    "10.1126/sciadv.adh2458",
+    "10.1126/science.adj0998",
+    "10.1126/science.abl4784",
+    "10.1126/science.abf4063",
+    "10.1126/sciadv.aaz5803",
+    "10.1126/sciadv.adn5290",
+    "10.1126/sciadv.abh2169",
+    "10.1126/science.abh2644",
+    "10.1126/sciadv.abi8605",
+    "10.1126/sciadv.abd5393",
+    "10.1126/science.abl4896",
+    "10.1126/science.abg1919",
+    "10.1126/science.abn7293",
+    "10.1126/sciadv.abq6147",
+    "10.1126/science.abo1324"
+  ],
+  "editorial_sans_fraction": {
+    "p10": 0.0,
+    "p25": 0.0,
+    "p50": 0.0889,
+    "p75": 0.6901,
+    "p90": 0.9794,
+    "iqr": 0.6901
+  },
+  "font_size_pt": {
+    "p10": 6.49,
+    "p25": 7.93,
+    "p50": 8.97,
+    "p75": 10.43,
+    "p90": 12.0,
+    "iqr": 2.5
+  },
+  "bold_text_fraction": {
+    "p10": 0.0,
+    "p25": 0.0008,
+    "p50": 0.0336,
+    "p75": 0.0648,
+    "p90": 0.089,
+    "iqr": 0.064
+  },
+  "italic_text_fraction": {
+    "p10": 0.0,
+    "p25": 0.0,
+    "p50": 0.0035,
+    "p75": 0.0067,
+    "p90": 0.0342,
+    "iqr": 0.0067
+  },
+  "stroke_width_pt": {
+    "p10": 0.398,
+    "p25": 0.398,
+    "p50": 0.4938,
+    "p75": 0.6839,
+    "p90": 0.7897,
+    "iqr": 0.2859
+  },
+  "fill_oklch_chroma_median": {
+    "p10": 0.079,
+    "p25": 0.0926,
+    "p50": 0.1409,
+    "p75": 0.1776,
+    "p90": 0.2004,
+    "iqr": 0.085
+  },
+  "fill_oklch_chroma_p90": {
+    "p10": 0.0964,
+    "p25": 0.125,
+    "p50": 0.175,
+    "p75": 0.2154,
+    "p90": 0.2445,
+    "iqr": 0.0905
+  },
+  "fill_oklch_lightness_median": {
+    "p10": 0.4339,
+    "p25": 0.6112,
+    "p50": 0.6668,
+    "p75": 0.7642,
+    "p90": 0.8765,
+    "iqr": 0.1531
+  },
+  "chroma_area_product_p90": {
+    "p10": 0.0134,
+    "p25": 0.0173,
+    "p50": 0.0269,
+    "p75": 0.0327,
+    "p90": 0.0431,
+    "iqr": 0.0154
+  },
+  "achromatic_area_fraction": {
+    "p10": 0.2891,
+    "p25": 0.5155,
+    "p50": 0.6566,
+    "p75": 1.0,
+    "p90": 1.0,
+    "iqr": 0.4845
+  },
+  "whitespace_fraction": {
+    "p10": 0.7325,
+    "p25": 0.7832,
+    "p50": 0.8412,
+    "p75": 0.8803,
+    "p90": 0.9298,
+    "iqr": 0.0971
+  }
+}

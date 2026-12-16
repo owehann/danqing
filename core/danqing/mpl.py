@@ -22,6 +22,7 @@ from .auto_repair import repair_figure_layout
 from .palettes import get_palette
 from .visual_hygiene import (
     _INTERNAL_AUDIT_PATTERNS,
+    _check_canvas_overflow_artists,
     _patch_full_display_bbox,
     check_figure_collisions,
     check_publication_nomenclature,
@@ -41,9 +42,14 @@ _PROB_SURV_AXIS_RE = re.compile(
     r"(?i)(?:\bsurvival\b|\bkm\b|\bkaplan\b|\bprobability\b|\bproportion\b|\bfraction\b|"
     r"\bpercent(?:age)?\b|%|\bcumulative\s+incidence\b)"
 )
+_CI_PHRASE_RE = re.compile(
+    r"(?i)\b\d{2}(?:\.\d+)?%\s*(?:ci|conf(?:idence)?\s*interval|cr|hdi)\b"
+)
 _SIGNED_METRIC_AXIS_RE = re.compile(
     r"(?i)(?:\blog2?\b|\bz[- ]?score\b|\bdelta\b|Δ|\bchange\b|\bdiff(?:erence)?\b|"
-    r"\bcorrelat\w*\b|\bresidual\b|\bsigned\b|\bshift\b|\bnet\b|\bfold\b)"
+    r"\bcorrelat\w*\b|\bresidual\b|\bsigned\b|\bshift\b|\bnet\b|\bfold\b|"
+    r"\bnes\b|\bes\b|\beffect\b|\bcoef(?:ficient)?\b|\bbeta\b|\bt[- ]?stat\w*\b|"
+    r"\bexcess\b|\balignment\b)"
 )
 _COMPOSITION_SUM_RE = re.compile(
     r"(?i)(?:\bcomposition\b|\bbreakdown\b|\bshare\b|%\s*of\s*(?:total|cells|samples|patients|all|cohort)|"
@@ -84,6 +90,18 @@ _BORDERLINE_FDR_VAL_RE = re.compile(
 _EFFECT_RATIO_AXIS_RE = re.compile(
     r"(?i:\bhazard\s+ratio\b|\bodds\s+ratio\b|\brelative\s+risk\b|\brisk\s+ratio\b|\bhedges['’]?\s*g\b)"
     r"|(?:\b(?:HR|OR|aHR|aOR|mOR)\b)"
+)
+_RATIO_NULL_ONE_AXIS_RE = re.compile(
+    r"(?i:\bhazard\s+ratio\b|\bodds\s+ratio\b|\brelative\s+risk\b|\brisk\s+ratio\b|\bfold\s+change\b)"
+    r"|(?:\b(?:HR|OR|RR|aHR|aOR|mOR)\b)"
+)
+_FDR_OR_NS_DISCLOSURE_RE = re.compile(
+    r"(?i)(?:\b(?:fdr|q[\s_-]?val(?:ue)?|padj|p[\s_-]?adj|bonferroni|holm|bh|adjusted\s+p|ns|not\s+significant)\b"
+    r"|\bq\s*[=<>]|\bn\.s\.)"
+)
+_UNADJUSTED_P_SIG_TEXT_RE = re.compile(
+    r"(?i)(?:\bp(?:[\s_-]?val(?:ue)?)?\s*(?:=\s*(?:0?\.0[0-4]\d*|\d(?:\.\d+)?e-\d+)|<\s*0?\.0(?:5|1|01)\b)"
+    r"|(?:^|\s)\*{1,3}(?:\s|$)|\b95%\s*ci\b)"
 )
 _COLORBAR_TEXT_KEY_RE = re.compile(
     r"(?i)\b(?:colorbar|color\s*=|color\s+scale|z[- ]?score|log2fc|expression|key:)\b"
@@ -231,8 +249,13 @@ def bind_claim(
     expected_zone: str = "",
     min_cells: int | None = None,
     lopo_max_p: float | None = None,
+    fdr: float | None = None,
+    ci_low: float | None = None,
+    ci_high: float | None = None,
+    null_value: float = 0.0,
+    row_index: int | None = None,
 ) -> dict[str, Any]:
-    """Attach a traceable ClaimHandle to a Matplotlib Axes for `danqing.canvas_manifest.v2.0` (P10)."""
+    """Attach a traceable ClaimHandle to a Matplotlib Axes for `danqing.canvas_manifest.v2.0` (P10/P12)."""
     handles = getattr(ax, "_danqing_claim_handles", None)
     if not isinstance(handles, list):
         handles = []
@@ -248,6 +271,11 @@ def bind_claim(
         "expected_zone": str(expected_zone),
         "min_cells": int(min_cells) if min_cells is not None else None,
         "lopo_max_p": float(lopo_max_p) if lopo_max_p is not None else None,
+        "fdr": float(fdr) if fdr is not None else None,
+        "ci_low": float(ci_low) if ci_low is not None else None,
+        "ci_high": float(ci_high) if ci_high is not None else None,
+        "null_value": float(null_value),
+        "row_index": int(row_index) if row_index is not None else None,
     }
     handles.append(handle)
     return handle
@@ -337,6 +365,109 @@ def _rgba_is_chromatic(color: Any) -> bool:
         return False
     _, sat, val = colorsys.rgb_to_hsv(rgba[0], rgba[1], rgba[2])
     return (sat > 0.25) and (val > 0.25)
+
+
+def _rgba_is_solid_chromatic_fill(color: Any) -> bool:
+    """Return True strictly for opaque/solid chromatic marker fills (excludes neutral grey and hollow white/transparent)."""
+    rgba = _to_rgba_tuple(color)
+    if rgba is None or rgba[3] < 0.35:
+        return False
+    _, sat, val = colorsys.rgb_to_hsv(rgba[0], rgba[1], rgba[2])
+    return (sat > 0.25) and (val > 0.25)
+
+
+def _merge_near_bar_centers(items: list[tuple[float, float]], tol: float = 1e-3) -> list[tuple[float, float]]:
+    if not items:
+        return []
+    ordered = sorted(items, key=lambda t: t[0])
+    groups: list[list[tuple[float, float]]] = [[ordered[0]]]
+    for c, w in ordered[1:]:
+        if abs(c - groups[-1][-1][0]) <= tol:
+            groups[-1].append((c, w))
+        else:
+            groups.append([(c, w)])
+    return [
+        (float(np.mean([c for c, _ in grp])), max(w for _, w in grp))
+        for grp in groups
+    ]
+
+
+def _resolve_bar_category_clusters(
+    containers_geom: list[list[tuple[float, float]]],
+    bar_rects: list[tuple[float, float, float, float]],
+    has_non_numeric: bool,
+) -> list[tuple[float, float, float]]:
+    """Resolve bar containers into categorical clusters `[(center, lo, hi), ...]` for grouped, stacked, or single bars."""
+    if not bar_rects:
+        return []
+    mean_w = float(np.mean([w for _, w, _, _ in bar_rects]))
+    all_cw = [(c, w) for c, w, _, _ in bar_rects]
+    merged = _merge_near_bar_centers(all_cw, tol=1e-3)
+    non_empty = [sorted(cg, key=lambda t: t[0]) for cg in containers_geom if cg]
+
+    if len(non_empty) >= 2:
+        max_cont_len = max(len(cg) for cg in non_empty)
+        # 1. Stacked bars: containers share nearly identical centers (<= 1e-3)
+        if len(merged) <= max_cont_len and len(bar_rects) > len(merged):
+            if len(merged) >= 4:
+                gaps = [merged[i + 1][0] - merged[i][0] for i in range(len(merged) - 1)]
+                mean_step = float(np.mean(gaps)) if gaps else 0.0
+                if (not has_non_numeric) and (mean_step <= mean_w * 1.02):
+                    return []
+            return [(c, c - 0.5 * w, c + 0.5 * w) for c, w in merged]
+
+        # 2. Equal-size side-by-side grouped bars (K containers x M categories)
+        m_size = len(non_empty[0])
+        if m_size >= 1 and all(len(cg) == m_size for cg in non_empty):
+            clusters: list[tuple[float, float, float]] = []
+            min_cs: list[float] = []
+            max_cs: list[float] = []
+            for idx in range(m_size):
+                items_i = [cg[idx] for cg in non_empty]
+                cs_i = [c for c, _ in items_i]
+                lo_i = min(c - 0.5 * w for c, w in items_i)
+                hi_i = max(c + 0.5 * w for c, w in items_i)
+                c_mid = 0.5 * (min(cs_i) + max(cs_i))
+                clusters.append((c_mid, lo_i, hi_i))
+                min_cs.append(min(cs_i))
+                max_cs.append(max(cs_i))
+            if m_size == 1:
+                return clusters
+            strictly_ordered = all(max_cs[i] < min_cs[i + 1] for i in range(m_size - 1))
+            max_intra_span = max(max_cs[i] - min_cs[i] for i in range(m_size))
+            min_inter_center_sep = min(clusters[i + 1][0] - clusters[i][0] for i in range(m_size - 1))
+            if strictly_ordered and max_intra_span < min_inter_center_sep:
+                return clusters
+
+        # 3. Variable-size grouped bars: merge intra-group gaps strictly smaller than inter-group step
+        if len(merged) >= 3:
+            gaps = [merged[i + 1][0] - merged[i][0] for i in range(len(merged) - 1)]
+            min_gap = min(gaps)
+            max_gap = max(gaps)
+            if min_gap > 1e-6 and max_gap >= 1.45 * min_gap:
+                merge_thresh = min(1.5 * mean_w, 0.55 * max_gap)
+                grouped: list[list[tuple[float, float]]] = [[merged[0]]]
+                for c, w in merged[1:]:
+                    if (c - grouped[-1][-1][0]) <= merge_thresh:
+                        grouped[-1].append((c, w))
+                    else:
+                        grouped.append([(c, w)])
+                return [
+                    (
+                        0.5 * (min(c for c, _ in grp) + max(c for c, _ in grp)),
+                        min(c - 0.5 * w for c, w in grp),
+                        max(c + 0.5 * w for c, w in grp),
+                    )
+                    for grp in grouped
+                ]
+
+    # Single container (or uniform-spaced disjoint multi-container bars): preserve touching-histogram exemption
+    if len(merged) >= 4:
+        gaps = [merged[i + 1][0] - merged[i][0] for i in range(len(merged) - 1)]
+        mean_step = float(np.mean(gaps)) if gaps else 0.0
+        if (not has_non_numeric) and (mean_step <= mean_w * 1.02):
+            return []
+    return [(c, c - 0.5 * w, c + 0.5 * w) for c, w in merged]
 
 
 def _distinct_chromatic_rgbs(colors: list[Any], min_dist: float = 0.15) -> list[tuple[float, float, float]]:
@@ -513,6 +644,12 @@ def extract_figure_canvas_manifest(
                     }
                 )
 
+    # P12-1: Text, Legend, and Colorbar outside figure canvas bounds
+    canvas_overflow_hits, tight_aspect_drift_pct = _check_canvas_overflow_artists(
+        fig, renderer, overflow_tol_px=1.5
+    )
+    clipping_hits.extend(canvas_overflow_hits)
+
     fig_suptitle_str = ""
     if getattr(fig, "_suptitle", None) is not None and fig._suptitle.get_visible():
         fig_suptitle_str = str(fig._suptitle.get_text() or "").strip()
@@ -543,7 +680,8 @@ def extract_figure_canvas_manifest(
             continue
 
         ax_strings: list[str] = []
-        ax_title_txt = ""
+        ax_header_legend_strings: list[str] = []
+        title_parts: list[str] = []
         ax_xlabel_txt = ""
         ax_ylabel_txt = ""
         for role_k, art in (
@@ -557,12 +695,14 @@ def extract_figure_canvas_manifest(
                 s = str(art.get_text() if hasattr(art, "get_text") else "").strip()
                 if s:
                     ax_strings.append(s)
-                    if role_k == "title":
-                        ax_title_txt = s
+                    ax_header_legend_strings.append(s)
+                    if role_k in ("title", "left_title", "right_title"):
+                        title_parts.append(s)
                     elif role_k == "xlabel":
                         ax_xlabel_txt = s
                     elif role_k == "ylabel":
                         ax_ylabel_txt = s
+        ax_title_txt = " ".join(title_parts)
         for t in getattr(ax, "texts", []):
             if (not hasattr(t, "get_visible") or t.get_visible()):
                 s = str(t.get_text() if hasattr(t, "get_text") else "").strip()
@@ -574,11 +714,13 @@ def extract_figure_canvas_manifest(
                 s = str(lt_title.get_text() or "").strip()
                 if s:
                     ax_strings.append(s)
+                    ax_header_legend_strings.append(s)
             for lt in leg.get_texts():
                 if not hasattr(lt, "get_visible") or lt.get_visible():
                     s = str(lt.get_text() or "").strip()
                     if s:
                         ax_strings.append(s)
+                        ax_header_legend_strings.append(s)
 
         x_ticks = [
             str(lbl.get_text() or "").strip()
@@ -619,6 +761,12 @@ def extract_figure_canvas_manifest(
         bar_series: list[dict[str, Any]] = []
         bar_rects_vertical: list[tuple[float, float, float, float]] = []  # (center, width, baseline, height)
         bar_rects_horizontal: list[tuple[float, float, float, float]] = []  # (center, height, baseline, width)
+        bar_containers_vertical: list[list[tuple[float, float]]] = []
+        bar_containers_horizontal: list[list[tuple[float, float]]] = []
+        display_bar_scatter_artists: list[tuple[float, float, Any]] = []  # (cx_px, cy_px, rgba)
+        marker_points: list[dict[str, Any]] = []
+        ci_h_segments: list[tuple[float, float, float]] = []  # (y_val, lo_x, hi_x)
+        ci_v_segments: list[tuple[float, float, float]] = []  # (x_val, lo_y, hi_y)
         bar_patch_ids: set[int] = set()
         ax_bar_facecolors: list[Any] = []
         ax_scatter_facecolors: list[Any] = []
@@ -627,12 +775,29 @@ def extract_figure_canvas_manifest(
         has_errorbar_container = any(isinstance(c, ErrorbarContainer) for c in getattr(ax, "containers", []))
 
         # Scatter series (PathCollection strictly bound to ax.transData via offset_transform or transform)
+        tol_seg_x = 1e-4 * max(1.0, x_hi - x_lo)
+        tol_seg_y = 1e-4 * max(1.0, y_hi - y_lo)
         for coll in getattr(ax, "collections", []):
             if hasattr(coll, "get_visible") and not coll.get_visible():
                 continue
             if isinstance(coll, LineCollection):
-                if coll.get_segments():
+                segs = coll.get_segments()
+                if segs:
                     has_visible_line_collection = True
+                    if coll.get_transform() is ax.transData:
+                        for seg in segs:
+                            try:
+                                s_arr = np.asarray(seg, dtype=np.float64)
+                            except Exception:
+                                continue
+                            if s_arr.ndim != 2 or len(s_arr) != 2 or s_arr.shape[1] < 2 or not np.all(np.isfinite(s_arr)):
+                                continue
+                            sx0, sy0 = float(s_arr[0, 0]), float(s_arr[0, 1])
+                            sx1, sy1 = float(s_arr[1, 0]), float(s_arr[1, 1])
+                            if abs(sy1 - sy0) <= tol_seg_y and abs(sx1 - sx0) > tol_seg_x:
+                                ci_h_segments.append((0.5 * (sy0 + sy1), min(sx0, sx1), max(sx0, sx1)))
+                            elif abs(sx1 - sx0) <= tol_seg_x and abs(sy1 - sy0) > tol_seg_y:
+                                ci_v_segments.append((0.5 * (sx0 + sx1), min(sy0, sy1), max(sy0, sy1)))
                 continue
             if isinstance(coll, Quiver):
                 # P10-4: Unphysical quiver harpoon arrow detection
@@ -740,14 +905,52 @@ def extract_figure_canvas_manifest(
                 except Exception:
                     pass
             fcs = coll.get_facecolors()
+            ecs = coll.get_edgecolors()
             if fcs is not None and len(fcs) > 0:
                 for fc_row in fcs[:2000]:
                     ax_scatter_facecolors.append(fc_row)
             else:
-                ecs = coll.get_edgecolors()
                 if ecs is not None and len(ecs) > 0:
                     for ec_row in ecs[:2000]:
                         ax_scatter_facecolors.append(ec_row)
+            pt_tr = off_tr if off_tr is ax.transData else col_tr
+            try:
+                disp_arr = pt_tr.transform(arr[:, :2])
+            except Exception:
+                disp_arr = None
+            n_fcs = len(fcs) if fcs is not None else 0
+            n_ecs = len(ecs) if ecs is not None else 0
+            for pt_i, row in enumerate(arr[:2000]):
+                px_v, py_v = float(row[0]), float(row[1])
+                if not (math.isfinite(px_v) and math.isfinite(py_v)):
+                    continue
+                if disp_arr is not None and pt_i < len(disp_arr) and np.all(np.isfinite(disp_arr[pt_i])):
+                    cx_px, cy_px = float(disp_arr[pt_i, 0]), float(disp_arr[pt_i, 1])
+                else:
+                    continue
+                # Distinguish true fill_rgba (empty facecolors => hollow transparent) from fallback edgecolor
+                fill_rgba: Any = (0.0, 0.0, 0.0, 0.0)
+                if n_fcs > pt_i:
+                    fill_rgba = fcs[pt_i]
+                elif n_fcs == 1:
+                    fill_rgba = fcs[0]
+                edge_rgba: Any = (0.0, 0.0, 0.0, 0.0)
+                if n_ecs > pt_i:
+                    edge_rgba = ecs[pt_i]
+                elif n_ecs == 1:
+                    edge_rgba = ecs[0]
+                eff_rgba = fill_rgba if n_fcs > 0 else edge_rgba
+                display_bar_scatter_artists.append((cx_px, cy_px, eff_rgba))
+                marker_points.append(
+                    {
+                        "x": px_v,
+                        "y": py_v,
+                        "cx_px": cx_px,
+                        "cy_px": cy_px,
+                        "fill_rgba": fill_rgba,
+                        "edge_rgba": edge_rgba,
+                    }
+                )
             scatter_series.append(
                 {
                     "n_points": len(pts),
@@ -785,6 +988,36 @@ def extract_figure_canvas_manifest(
             all_ys.extend(ys_l)
             clipped = sum(1 for px, py in pts if _is_clipped(px, py))
             ax_clipped_count += clipped
+            marker_str = str(line.get_marker())
+            if len(pts) == 2:
+                (lx0, ly0), (lx1, ly1) = pts[0], pts[1]
+                if abs(ly1 - ly0) <= tol_seg_y and abs(lx1 - lx0) > tol_seg_x:
+                    ci_h_segments.append((0.5 * (ly0 + ly1), min(lx0, lx1), max(lx0, lx1)))
+                elif abs(lx1 - lx0) <= tol_seg_x and abs(ly1 - ly0) > tol_seg_y:
+                    ci_v_segments.append((0.5 * (lx0 + lx1), min(ly0, ly1), max(ly0, ly1)))
+            if marker_str not in ("None", "none", "", " "):
+                mfc_raw = line.get_markerfacecolor()
+                mec_raw = line.get_markeredgecolor()
+                mfc_rgba = (0.0, 0.0, 0.0, 0.0) if str(mfc_raw).lower() == "none" else mfc_raw
+                mec_rgba = (0.0, 0.0, 0.0, 0.0) if str(mec_raw).lower() == "none" else mec_raw
+                try:
+                    l_disp = ax.transData.transform(np.asarray(pts[:2000], dtype=np.float64))
+                except Exception:
+                    l_disp = None
+                if l_disp is not None:
+                    for (px_v, py_v), (cx_px, cy_px) in zip(pts[:2000], l_disp):
+                        if np.isfinite(cx_px) and np.isfinite(cy_px):
+                            display_bar_scatter_artists.append((float(cx_px), float(cy_px), mfc_rgba))
+                            marker_points.append(
+                                {
+                                    "x": px_v,
+                                    "y": py_v,
+                                    "cx_px": float(cx_px),
+                                    "cy_px": float(cy_px),
+                                    "fill_rgba": mfc_rgba,
+                                    "edge_rgba": mec_rgba,
+                                }
+                            )
             line_series.append(
                 {
                     "n_points": len(pts),
@@ -795,7 +1028,7 @@ def extract_figure_canvas_manifest(
                     "y_min": min(ys_l),
                     "y_max": max(ys_l),
                     "linestyle": str(line.get_linestyle()),
-                    "marker": str(line.get_marker()),
+                    "marker": marker_str,
                     "clipped_count": clipped,
                     "label": _clean_artist_label(line),
                 }
@@ -813,10 +1046,20 @@ def extract_figure_canvas_manifest(
             orientation = str(getattr(cont, "orientation", "vertical"))
             values: list[float] = []
             baselines: list[float] = []
+            cont_geom: list[tuple[float, float]] = []
             bar_clipped = 0
             for rect in patches:
                 bar_patch_ids.add(id(rect))
-                ax_bar_facecolors.append(rect.get_facecolor())
+                rect_fc = rect.get_facecolor()
+                ax_bar_facecolors.append(rect_fc)
+                try:
+                    rbb = rect.get_window_extent(renderer)
+                    rcx = 0.5 * (float(rbb.x0) + float(rbb.x1))
+                    rcy = 0.5 * (float(rbb.y0) + float(rbb.y1))
+                    if math.isfinite(rcx) and math.isfinite(rcy):
+                        display_bar_scatter_artists.append((rcx, rcy, rect_fc))
+                except Exception:
+                    pass
                 rx = float(rect.get_x())
                 ry = float(rect.get_y())
                 rw = float(rect.get_width())
@@ -832,6 +1075,7 @@ def extract_figure_canvas_manifest(
                     values.append(rw)
                     y_mid = ry + 0.5 * rh
                     bar_rects_horizontal.append((y_mid, abs(rh), rx, rw))
+                    cont_geom.append((y_mid, abs(rh)))
                     val_lo, val_hi = min(x0, x1), max(x0, x1)
                     if (val_lo < x_lo - eps_x) or (val_hi > x_hi + eps_x) or (y_mid < y_lo - eps_y) or (y_mid > y_hi + eps_y):
                         bar_clipped += 1
@@ -840,9 +1084,15 @@ def extract_figure_canvas_manifest(
                     values.append(rh)
                     x_mid = rx + 0.5 * rw
                     bar_rects_vertical.append((x_mid, abs(rw), ry, rh))
+                    cont_geom.append((x_mid, abs(rw)))
                     val_lo, val_hi = min(y0, y1), max(y0, y1)
                     if (val_lo < y_lo - eps_y) or (val_hi > y_hi + eps_y) or (x_mid < x_lo - eps_x) or (x_mid > x_hi + eps_x):
                         bar_clipped += 1
+            if cont_geom:
+                if orientation == "horizontal":
+                    bar_containers_horizontal.append(cont_geom)
+                else:
+                    bar_containers_vertical.append(cont_geom)
             ax_clipped_count += bar_clipped
             bar_series.append(
                 {
@@ -882,7 +1132,7 @@ def extract_figure_canvas_manifest(
                 }
             )
 
-        # P10-1: STRIDED_CATEGORY_LABEL_OMISSION
+        # P10-1 / P12-2: STRIDED_CATEGORY_LABEL_OMISSION (with grouped BarContainer clustering)
         def _check_categorical_axis_omission(
             axis_name: str,
             axis_obj: Any,
@@ -891,9 +1141,11 @@ def extract_figure_canvas_manifest(
             lim_lo: float,
             lim_hi: float,
             bar_rects: list[tuple[float, float, float, float]],
+            containers_geom: list[list[tuple[float, float]]],
         ) -> None:
             eps_l = 1e-6 * max(1.0, lim_hi - lim_lo)
             inbounds_texts: list[str] = []
+            inbounds_nonempty_pos: list[tuple[float, str]] = []
             for pos_v, t_art in zip(tick_locs, tick_artists):
                 try:
                     pv = float(pos_v)
@@ -903,24 +1155,19 @@ def extract_figure_canvas_manifest(
                     continue
                 if hasattr(t_art, "get_visible") and not t_art.get_visible():
                     continue
-                inbounds_texts.append(str(t_art.get_text() or "").strip())
+                txt_v = str(t_art.get_text() or "").strip()
+                inbounds_texts.append(txt_v)
+                if txt_v:
+                    inbounds_nonempty_pos.append((pv, txt_v))
 
             nonempty_inb = [s for s in inbounds_texts if s]
             empty_count = len(inbounds_texts) - len(nonempty_inb)
             has_non_numeric = any(not _is_numeric_tick_label(s) for s in nonempty_inb)
             is_fixed_fmt = isinstance(axis_obj.get_major_formatter(), FixedFormatter)
 
-            # Distinct category bar positions (exclude contiguous touching histograms)
-            n_cat_bars = 0
-            if bar_rects:
-                uniq_centers = sorted({round(c, 3) for c, _, _, _ in bar_rects})
-                if len(uniq_centers) >= 4:
-                    mean_w = float(np.mean([w for _, w, _, _ in bar_rects]))
-                    gaps = [uniq_centers[i + 1] - uniq_centers[i] for i in range(len(uniq_centers) - 1)]
-                    mean_step = float(np.mean(gaps)) if gaps else 0.0
-                    is_touching_hist = (not has_non_numeric) and (mean_step <= mean_w * 1.02)
-                    if not is_touching_hist:
-                        n_cat_bars = len(uniq_centers)
+            # Resolve grouped, stacked, or single-container bar category clusters
+            category_clusters = _resolve_bar_category_clusters(containers_geom, bar_rects, has_non_numeric)
+            n_cat_bars = len(category_clusters)
 
             # Case A: explicit alternating/thinned empty strings on categorical/fixed axis
             if (
@@ -946,7 +1193,7 @@ def extract_figure_canvas_manifest(
                 )
                 return
 
-            # Case B: strided categorical ticks fewer than categorical bars
+            # Case B: strided categorical ticks fewer than categorical bar clusters
             if (
                 n_cat_bars >= 4
                 and len(nonempty_inb) >= 2
@@ -963,16 +1210,62 @@ def extract_figure_canvas_manifest(
                         "n_nonempty_labels": len(nonempty_inb),
                         "detail": (
                             f"Axes[{ax_index}] {axis_name}-axis labels only {len(nonempty_inb)} of "
-                            f"{n_cat_bars} categorical bars (< 75% label coverage)"
+                            f"{n_cat_bars} categorical bar clusters (< 75% label coverage)"
                         ),
                     }
                 )
+                return
+
+            # Case C (P12-2): cluster-center alignment check preventing ticks placed off-cluster
+            if (
+                len(category_clusters) >= 4
+                and len(nonempty_inb) >= 4
+                and (has_non_numeric or is_fixed_fmt)
+                and bar_rects
+            ):
+                mean_w = float(np.mean([w for _, w, _, _ in bar_rects]))
+                tol_align = 0.75 * max(mean_w, 1e-3)
+                misaligned = [
+                    (pv, txt_v)
+                    for pv, txt_v in inbounds_nonempty_pos
+                    if not any(lo_i - tol_align <= pv <= hi_i + tol_align for _, lo_i, hi_i in category_clusters)
+                ]
+                if misaligned:
+                    label_omission_hits.append(
+                        {
+                            "rule_code": "STRIDED_CATEGORY_LABEL_OMISSION",
+                            "severity": "CRITICAL",
+                            "ax_index": ax_index,
+                            "axis": axis_name,
+                            "n_bars": n_cat_bars,
+                            "n_nonempty_labels": len(nonempty_inb),
+                            "misaligned_ticks": [[round(pv, 4), txt_v] for pv, txt_v in misaligned[:8]],
+                            "detail": (
+                                f"Axes[{ax_index}] {axis_name}-axis places {len(misaligned)} categorical tick label(s) "
+                                f"off-cluster relative to {n_cat_bars} bar category clusters"
+                            ),
+                        }
+                    )
 
         _check_categorical_axis_omission(
-            "x", ax.xaxis, ax.get_xticks(), list(ax.get_xticklabels()), x_lo, x_hi, bar_rects_vertical
+            "x",
+            ax.xaxis,
+            ax.get_xticks(),
+            list(ax.get_xticklabels()),
+            x_lo,
+            x_hi,
+            bar_rects_vertical,
+            bar_containers_vertical,
         )
         _check_categorical_axis_omission(
-            "y", ax.yaxis, ax.get_yticks(), list(ax.get_yticklabels()), y_lo, y_hi, bar_rects_horizontal
+            "y",
+            ax.yaxis,
+            ax.get_yticks(),
+            list(ax.get_yticklabels()),
+            y_lo,
+            y_hi,
+            bar_rects_horizontal,
+            bar_containers_horizontal,
         )
 
         # P10-2: RASTER_PLOT_BYPASS
@@ -1020,9 +1313,14 @@ def extract_figure_canvas_manifest(
                     }
                 )
 
-        # P10-3a: NEGATIVE_PROBABILITY_SURVIVAL_AXIS
+        # P10-3a / P12-3b-c: NEGATIVE_PROBABILITY_SURVIVAL_AXIS (strip 95% CI phrases before matching)
         y_ctx = ax_ylabel_txt or ax_title_txt
-        if y_ctx and _PROB_SURV_AXIS_RE.search(y_ctx) and not _SIGNED_METRIC_AXIS_RE.search(f"{ax_ylabel_txt} {ax_title_txt}"):
+        y_ctx_clean = _CI_PHRASE_RE.sub("", y_ctx)
+        if (
+            y_ctx_clean
+            and _PROB_SURV_AXIS_RE.search(y_ctx_clean)
+            and not _SIGNED_METRIC_AXIS_RE.search(f"{ax_ylabel_txt} {ax_title_txt}")
+        ):
             auto_y = bool(ax.get_autoscaley_on()) if hasattr(ax, "get_autoscaley_on") else False
             if (not auto_y and y_lo < -0.02) or (y_lo < -0.06 * max(1.0, y_hi)):
                 stat_graphics_hits.append(
@@ -1039,9 +1337,10 @@ def extract_figure_canvas_manifest(
                     }
                 )
         x_ctx = ax_xlabel_txt
+        x_ctx_clean = _CI_PHRASE_RE.sub("", x_ctx)
         if (
-            x_ctx
-            and _PROB_SURV_AXIS_RE.search(x_ctx)
+            x_ctx_clean
+            and _PROB_SURV_AXIS_RE.search(x_ctx_clean)
             and not _SIGNED_METRIC_AXIS_RE.search(f"{ax_xlabel_txt} {ax_title_txt}")
         ):
             auto_x = bool(ax.get_autoscalex_on()) if hasattr(ax, "get_autoscalex_on") else False
@@ -1068,7 +1367,7 @@ def extract_figure_canvas_manifest(
         ) -> None:
             if not rects:
                 return
-            ctx_txt = f"{val_label} {ax_title_txt}"
+            ctx_txt = _CI_PHRASE_RE.sub("", f"{val_label} {ax_title_txt}")
             is_pct = bool(re.search(r"(?i)(?:%|\bpercent(?:age)?\b)", ctx_txt))
             is_prop = bool(re.search(r"(?i)(?:\bproportion\b|\bfraction\b|\bcomposition\b|\bbreakdown\b|\bshare\b)", ctx_txt))
             if not (is_pct or is_prop):
@@ -1402,28 +1701,325 @@ def extract_figure_canvas_manifest(
                     }
                 )
 
-        # P11-7a: RELAXED_FDR_010_HIGHLIGHT
-        relaxed_010_match = next(
-            (s for s in ax_strings if _RELAXED_010_THRESH_RE.search(s) or _BORDERLINE_FDR_VAL_RE.search(s)),
+        # Collect display bboxes of visible ax.texts for P12-4 / P12-5 row/artist binding
+        ax_text_records: list[dict[str, Any]] = []
+        for t in getattr(ax, "texts", []) or []:
+            if hasattr(t, "get_visible") and not t.get_visible():
+                continue
+            s_t = str(t.get_text() if hasattr(t, "get_text") else "").strip()
+            if not s_t:
+                continue
+            try:
+                tbb = t.get_window_extent(renderer)
+                tx_px = 0.5 * (float(tbb.x0) + float(tbb.x1))
+                ty_px = 0.5 * (float(tbb.y0) + float(tbb.y1))
+                tw_px = max(1.0, float(tbb.width))
+                th_px = max(1.0, float(tbb.height))
+            except Exception:
+                continue
+            if math.isfinite(tx_px) and math.isfinite(ty_px):
+                ax_text_records.append(
+                    {
+                        "text": s_t,
+                        "cx_px": tx_px,
+                        "cy_px": ty_px,
+                        "w_px": tw_px,
+                        "h_px": th_px,
+                    }
+                )
+
+        # P11-7a / P12-4: RELAXED_FDR_010_HIGHLIGHT (global threshold vs per-row nearest-artist binding)
+        has_any_colored_artist = bool(ax_bar_facecolors or ax_scatter_facecolors or display_bar_scatter_artists)
+        has_chromatic_series = (
+            any(_rgba_is_chromatic(c) for c in ax_bar_facecolors)
+            or any(_rgba_is_chromatic(c) for c in ax_scatter_facecolors)
+            or any(_rgba_is_chromatic(a[2]) for a in display_bar_scatter_artists)
+        )
+        global_relaxed_match = next(
+            (s for s in ax_strings if _RELAXED_010_THRESH_RE.search(s)),
             None,
         )
-        if relaxed_010_match is not None and (ax_bar_facecolors or ax_scatter_facecolors):
-            has_chromatic_series = any(_rgba_is_chromatic(c) for c in ax_bar_facecolors) or any(
-                _rgba_is_chromatic(c) for c in ax_scatter_facecolors
+        if global_relaxed_match is not None and has_any_colored_artist and has_chromatic_series:
+            stat_graphics_hits.append(
+                {
+                    "rule_code": "RELAXED_FDR_010_HIGHLIGHT",
+                    "severity": "CRITICAL",
+                    "ax_index": ax_index,
+                    "matched_text": global_relaxed_match,
+                    "detail": (
+                        f"Axes[{ax_index}] highlights bar/scatter series in chromatic color under relaxed "
+                        f"significance threshold ({global_relaxed_match!r}); reserve chromatic highlight for q/FDR < 0.05"
+                    ),
+                }
             )
-            if has_chromatic_series:
+        elif has_any_colored_artist and has_chromatic_series:
+            header_borderline_match = next(
+                (s for s in ax_header_legend_strings if _BORDERLINE_FDR_VAL_RE.search(s)),
+                None,
+            )
+            if header_borderline_match is not None:
                 stat_graphics_hits.append(
                     {
                         "rule_code": "RELAXED_FDR_010_HIGHLIGHT",
                         "severity": "CRITICAL",
                         "ax_index": ax_index,
-                        "matched_text": relaxed_010_match,
+                        "matched_text": header_borderline_match,
                         "detail": (
-                            f"Axes[{ax_index}] highlights bar/scatter series in chromatic color under relaxed/borderline "
-                            f"significance label ({relaxed_010_match!r}); reserve chromatic highlight for q/FDR < 0.05"
+                            f"Axes[{ax_index}] highlights bar/scatter series in chromatic color under borderline "
+                            f"significance label ({header_borderline_match!r}); reserve chromatic highlight for q/FDR < 0.05"
                         ),
                     }
                 )
+            elif display_bar_scatter_artists:
+                has_non_num_y = any(not _is_numeric_tick_label(tk) for tk in y_ticks)
+                has_non_num_x = any(not _is_numeric_tick_label(tk) for tk in x_ticks)
+                prefer_horiz_rows = bool(bar_rects_horizontal and not bar_rects_vertical) or bool(
+                    ci_h_segments and not ci_v_segments
+                ) or (has_non_num_y and not bar_rects_vertical)
+                prefer_vert_cols = (not prefer_horiz_rows) and (
+                    bool(bar_rects_vertical and not bar_rects_horizontal)
+                    or bool(ci_v_segments and not ci_h_segments)
+                    or has_non_num_x
+                )
+                for trec in ax_text_records:
+                    if not _BORDERLINE_FDR_VAL_RE.search(trec["text"]):
+                        continue
+                    tx_px, ty_px = trec["cx_px"], trec["cy_px"]
+                    if prefer_horiz_rows:
+                        band = max(14.0, 0.75 * trec["h_px"])
+                        cands = [a for a in display_bar_scatter_artists if abs(a[1] - ty_px) <= band]
+                    elif prefer_vert_cols:
+                        band = max(14.0, 0.75 * trec["w_px"])
+                        cands = [a for a in display_bar_scatter_artists if abs(a[0] - tx_px) <= band]
+                    else:
+                        band = max(14.0, 0.75 * trec["h_px"])
+                        cands = [a for a in display_bar_scatter_artists if abs(a[1] - ty_px) <= band]
+                    if not cands:
+                        cands = display_bar_scatter_artists
+                    bound_artist = min(cands, key=lambda a: math.hypot(a[0] - tx_px, a[1] - ty_px))
+                    if _rgba_is_chromatic(bound_artist[2]):
+                        stat_graphics_hits.append(
+                            {
+                                "rule_code": "RELAXED_FDR_010_HIGHLIGHT",
+                                "severity": "CRITICAL",
+                                "ax_index": ax_index,
+                                "matched_text": trec["text"],
+                                "detail": (
+                                    f"Axes[{ax_index}] binds borderline significance text ({trec['text']!r}) to a "
+                                    f"chromatic bar/scatter artist; reserve chromatic highlight for q/FDR < 0.05"
+                                ),
+                            }
+                        )
+                        break
+
+        # P12-5: UNADJUSTED_CI_WITHOUT_FDR_DISCLOSURE (Path A: ClaimHandle-grounded; Path B: multi-row forest geometry)
+        eff_hdr = " ".join(s for s in (ax_xlabel_txt, ax_ylabel_txt, ax_title_txt) if s)
+        unadj_ci_emitted = False
+
+        def _row_aligned_texts(pt_cx: float, pt_cy: float, horizontal_rows: bool = True) -> list[str]:
+            aligned: list[str] = []
+            for trec in ax_text_records:
+                if horizontal_rows:
+                    if abs(trec["cy_px"] - pt_cy) <= max(14.0, 0.75 * trec["h_px"]):
+                        aligned.append(trec["text"])
+                else:
+                    if abs(trec["cx_px"] - pt_cx) <= max(14.0, 0.75 * trec["w_px"]):
+                        aligned.append(trec["text"])
+            return aligned
+
+        # Path A: Claim-handle grounded check
+        if ax_claims and marker_points:
+            has_sig_claim = any(
+                c.get("fdr") is not None and float(c["fdr"]) < 0.05
+                for c in ax_claims
+            )
+            n_distinct_rows = max(
+                len({round(mp["y"], 3) for mp in marker_points}),
+                len({round(mp["x"], 3) for mp in marker_points}),
+            )
+            if has_sig_claim or n_distinct_rows >= 4:
+                is_vert_ci = bool(ci_v_segments and not ci_h_segments)
+                sig_rgbs: list[tuple[float, float, float]] = []
+                for sc_ch in ax_claims:
+                    if sc_ch.get("fdr") is not None and float(sc_ch["fdr"]) < 0.05:
+                        r_idx = sc_ch.get("row_index")
+                        matched_sig_pts: list[dict[str, Any]] = []
+                        if r_idx is not None:
+                            coord_key = "x" if is_vert_ci else "y"
+                            matched_sig_pts = [
+                                mp for mp in marker_points if abs(mp[coord_key] - float(r_idx)) <= 1e-3
+                            ]
+                            if not matched_sig_pts and 0 <= int(r_idx) < len(marker_points):
+                                matched_sig_pts = [marker_points[int(r_idx)]]
+                        for mpt in matched_sig_pts:
+                            if _rgba_is_solid_chromatic_fill(mpt["fill_rgba"]):
+                                rgba_t = _to_rgba_tuple(mpt["fill_rgba"])
+                                if rgba_t is not None:
+                                    sig_rgbs.append((rgba_t[0], rgba_t[1], rgba_t[2]))
+
+                for ch in ax_claims:
+                    c_fdr = ch.get("fdr")
+                    if c_fdr is None or float(c_fdr) < 0.05:
+                        continue
+                    c_pval = ch.get("p_value")
+                    c_lo = ch.get("ci_low")
+                    c_hi = ch.get("ci_high")
+                    c_null = float(ch.get("null_value", 0.0))
+                    unadj_p_sig = c_pval is not None and float(c_pval) < 0.05
+                    unadj_ci_sig = (
+                        c_lo is not None
+                        and c_hi is not None
+                        and (float(c_lo) > c_null + 1e-9 or float(c_hi) < c_null - 1e-9)
+                    )
+                    if not (unadj_p_sig or unadj_ci_sig):
+                        continue
+                    r_idx = ch.get("row_index")
+                    cand_pts: list[dict[str, Any]] = []
+                    if r_idx is not None:
+                        coord_key = "x" if is_vert_ci else "y"
+                        cand_pts = [mp for mp in marker_points if abs(mp[coord_key] - float(r_idx)) <= 1e-3]
+                        if not cand_pts and 0 <= int(r_idx) < len(marker_points):
+                            cand_pts = [marker_points[int(r_idx)]]
+                    elif ch.get("value") is not None:
+                        val_key = "y" if is_vert_ci else "x"
+                        span_v = max(1.0, (y_hi - y_lo) if is_vert_ci else (x_hi - x_lo))
+                        target_v = float(ch["value"])
+                        nearest_pt = min(marker_points, key=lambda mp: abs(mp[val_key] - target_v))
+                        if abs(nearest_pt[val_key] - target_v) <= 0.05 * span_v:
+                            cand_pts = [nearest_pt]
+                    else:
+                        cand_pts = [mp for mp in marker_points if _rgba_is_solid_chromatic_fill(mp["fill_rgba"])]
+
+                    for pt in cand_pts:
+                        if not _rgba_is_solid_chromatic_fill(pt["fill_rgba"]):
+                            continue
+                        rgba_pt = _to_rgba_tuple(pt["fill_rgba"])
+                        if sig_rgbs and rgba_pt is not None:
+                            matches_sig_style = any(
+                                math.sqrt(
+                                    (rgba_pt[0] - sr) ** 2 + (rgba_pt[1] - sg) ** 2 + (rgba_pt[2] - sb) ** 2
+                                )
+                                <= 0.15
+                                for sr, sg, sb in sig_rgbs
+                            )
+                            if not matches_sig_style:
+                                continue
+                        row_txts = _row_aligned_texts(pt["cx_px"], pt["cy_px"], horizontal_rows=not is_vert_ci)
+                        if any(_FDR_OR_NS_DISCLOSURE_RE.search(rt) for rt in row_txts):
+                            continue
+                        stat_graphics_hits.append(
+                            {
+                                "rule_code": "UNADJUSTED_CI_WITHOUT_FDR_DISCLOSURE",
+                                "severity": "CRITICAL",
+                                "ax_index": ax_index,
+                                "claim_id": str(ch.get("claim_id") or ""),
+                                "fdr": float(c_fdr),
+                                "p_value": float(c_pval) if c_pval is not None else None,
+                                "row_index": r_idx,
+                                "detail": (
+                                    f"Axes[{ax_index}] claim {ch.get('claim_id')!r} has FDR={float(c_fdr):.4g} >= 0.05 "
+                                    f"with unadjusted CI/p significance rendered as solid chromatic marker without "
+                                    f"row-level FDR/NS disclosure"
+                                ),
+                            }
+                        )
+                        unadj_ci_emitted = True
+                        break
+                    if unadj_ci_emitted:
+                        break
+
+        # Path B: Multi-comparison forest/point-interval plot geometry + text (>= 4 rows)
+        if not unadj_ci_emitted and marker_points and (ci_h_segments or ci_v_segments):
+            header_discloses_fdr = any(
+                _FDR_OR_NS_DISCLOSURE_RE.search(s) for s in ax_header_legend_strings
+            )
+            if not header_discloses_fdr:
+                paired_rows: list[dict[str, Any]] = []
+                horiz_mode = True
+                if len(ci_h_segments) >= 4:
+                    y_tol_f = 0.05 * max(1.0, y_hi - y_lo)
+                    x_tol_f = 1e-4 * max(1.0, x_hi - x_lo)
+                    for mp in marker_points:
+                        matching_segs = [
+                            seg for seg in ci_h_segments
+                            if abs(seg[0] - mp["y"]) <= y_tol_f and (seg[1] - x_tol_f <= mp["x"] <= seg[2] + x_tol_f)
+                        ]
+                        if matching_segs:
+                            best_seg = min(matching_segs, key=lambda s: abs(s[0] - mp["y"]))
+                            paired_rows.append(
+                                {
+                                    "coord": mp["y"],
+                                    "est": mp["x"],
+                                    "ci_lo": best_seg[1],
+                                    "ci_hi": best_seg[2],
+                                    "cx_px": mp["cx_px"],
+                                    "cy_px": mp["cy_px"],
+                                    "fill_rgba": mp["fill_rgba"],
+                                }
+                            )
+                    if len({round(r["coord"], 3) for r in paired_rows}) < 4:
+                        paired_rows = []
+                if not paired_rows and len(ci_v_segments) >= 4:
+                    horiz_mode = False
+                    x_tol_f = 0.05 * max(1.0, x_hi - x_lo)
+                    y_tol_f = 1e-4 * max(1.0, y_hi - y_lo)
+                    for mp in marker_points:
+                        matching_segs = [
+                            seg for seg in ci_v_segments
+                            if abs(seg[0] - mp["x"]) <= x_tol_f and (seg[1] - y_tol_f <= mp["y"] <= seg[2] + y_tol_f)
+                        ]
+                        if matching_segs:
+                            best_seg = min(matching_segs, key=lambda s: abs(s[0] - mp["x"]))
+                            paired_rows.append(
+                                {
+                                    "coord": mp["x"],
+                                    "est": mp["y"],
+                                    "ci_lo": best_seg[1],
+                                    "ci_hi": best_seg[2],
+                                    "cx_px": mp["cx_px"],
+                                    "cy_px": mp["cy_px"],
+                                    "fill_rgba": mp["fill_rgba"],
+                                }
+                            )
+                    if len({round(r["coord"], 3) for r in paired_rows}) < 4:
+                        paired_rows = []
+
+                if paired_rows:
+                    null_val = 1.0 if _RATIO_NULL_ONE_AXIS_RE.search(eff_hdr) else 0.0
+                    noncrossing = [
+                        r for r in paired_rows
+                        if (r["ci_lo"] > null_val + 1e-9 or r["ci_hi"] < null_val - 1e-9)
+                    ]
+                    solid_noncrossing = [r for r in noncrossing if _rgba_is_solid_chromatic_fill(r["fill_rgba"])]
+                    demoted_noncrossing = [r for r in noncrossing if not _rgba_is_solid_chromatic_fill(r["fill_rgba"])]
+                    same_highlight_color = (
+                        len(_distinct_chromatic_rgbs([r["fill_rgba"] for r in solid_noncrossing], min_dist=0.15)) == 1
+                    )
+                    if solid_noncrossing and not demoted_noncrossing and same_highlight_color:
+                        for r in solid_noncrossing:
+                            row_txts = _row_aligned_texts(r["cx_px"], r["cy_px"], horizontal_rows=horiz_mode)
+                            row_blob = " ".join(row_txts)
+                            if (
+                                row_blob
+                                and _UNADJUSTED_P_SIG_TEXT_RE.search(row_blob)
+                                and not _FDR_OR_NS_DISCLOSURE_RE.search(row_blob)
+                            ):
+                                stat_graphics_hits.append(
+                                    {
+                                        "rule_code": "UNADJUSTED_CI_WITHOUT_FDR_DISCLOSURE",
+                                        "severity": "HIGH",
+                                        "ax_index": ax_index,
+                                        "null_value": null_val,
+                                        "n_rows": len({round(pr["coord"], 3) for pr in paired_rows}),
+                                        "matched_text": row_blob,
+                                        "detail": (
+                                            f"Axes[{ax_index}] multi-comparison forest/point-interval plot highlights "
+                                            f"non-crossing CI row(s) in solid chromatic fill with unadjusted significance "
+                                            f"({row_blob!r}) without multiple-testing FDR/q/NS disclosure"
+                                        ),
+                                    }
+                                )
+                                break
 
         # P11-7b: NAKED_BOXPLOT_NO_POINTS
         n_boxplot_boxes, boxplot_facecolors = _detect_boxplot_boxes(ax, bar_patch_ids)
@@ -1442,7 +2038,6 @@ def extract_figure_canvas_manifest(
             )
 
         # P11-7c: EFFECT_RATIO_WITHOUT_CI
-        eff_hdr = " ".join(s for s in (ax_xlabel_txt, ax_ylabel_txt, ax_title_txt) if s)
         if eff_hdr and _EFFECT_RATIO_AXIS_RE.search(eff_hdr):
             point_estimates: list[tuple[float, float]] = []
             for sc_s in scatter_series:
@@ -1833,6 +2428,7 @@ def extract_figure_canvas_manifest(
         "min_eff_pt_observed": min_eff_pt,
         "median_eff_pt_observed": median_eff_pt,
         "bold_ratio_observed": bold_ratio_observed,
+        "tight_aspect_drift_pct": tight_aspect_drift_pct,
         "text_artist_count": len(entries),
         "canvas_strings": canvas_strings,
         "text_entries": entries,
@@ -1915,17 +2511,38 @@ def savefig_verified(
         blocking_errors.append(f"Internal audit token leaked: {manifest['internal_jargon_hits'][0]['token']!r}")
     if manifest["species_ortholog_hits"]:
         blocking_errors.append(manifest["species_ortholog_hits"][0]["detail"])
-    if manifest["collision_report"].get("collision_count", 0) > 0:
-        first_c = manifest["collision_report"]["collisions"][0]
+    non_overflow_collisions = [
+        c for c in (manifest["collision_report"].get("collisions") or [])
+        if (c.get("rule_code") or c.get("rule")) != "TEXT_OR_LEGEND_OUTSIDE_CANVAS"
+    ]
+    if non_overflow_collisions:
+        first_c = non_overflow_collisions[0]
         c_rule = first_c.get("rule_code") or first_c.get("rule")
         blocking_errors.append(f"Artist collision ({c_rule}): {first_c.get('detail')}")
     all_clips = manifest.get("clipping_hits") or []
     patch_clips = [h for h in all_clips if h.get("rule_code") == "PATCH_BORDER_CLIPPED"]
-    data_clips = [h for h in all_clips if h.get("rule_code") != "PATCH_BORDER_CLIPPED"]
+    canvas_overflow_hits = [h for h in all_clips if h.get("rule_code") == "TEXT_OR_LEGEND_OUTSIDE_CANVAS"]
+    data_clips = [
+        h for h in all_clips
+        if h.get("rule_code") not in ("PATCH_BORDER_CLIPPED", "TEXT_OR_LEGEND_OUTSIDE_CANVAS")
+    ]
     if patch_clips:
         blocking_errors.append(
             f"PATCH_BORDER_CLIPPED: {patch_clips[0].get('detail', 'Patch border clipped outside axes/figure bounds')}"
         )
+    if canvas_overflow_hits:
+        first_ov = canvas_overflow_hits[0]
+        if savefig_kwargs.get("bbox_inches") != "tight":
+            blocking_errors.append(
+                f"CRITICAL: TEXT_OR_LEGEND_OUTSIDE_CANVAS: {first_ov.get('detail', 'Artist extends outside figure canvas bounds')}"
+            )
+        else:
+            aspect_drift = float(manifest.get("tight_aspect_drift_pct", 0.0)) / 100.0
+            if aspect_drift > 0.03:
+                blocking_errors.append(
+                    f"CRITICAL: TEXT_OR_LEGEND_OUTSIDE_CANVAS: {first_ov.get('detail', 'Artist extends outside figure canvas bounds')} "
+                    f"(bbox_inches='tight' aspect drift {aspect_drift * 100:.1f}% > 3.0%)"
+                )
     if not allow_axis_clipping and data_clips:
         first_clip = data_clips[0]
         blocking_errors.append(

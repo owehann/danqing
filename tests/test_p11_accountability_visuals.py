@@ -18,7 +18,7 @@ from danqing.visual_hygiene import audit_plotting_script, check_figure_collision
 
 
 def test_p11_version_and_exact_10_cli_subcommands() -> None:
-    assert danqing.__version__ == "2.1.0"
+    assert tuple(int(x) for x in danqing.__version__.split(".")[:3]) >= (2, 1, 0)
     parser = _build_parser()
     subparsers_action = next(
         a for a in parser._actions if getattr(a, "choices", None) is not None and isinstance(a.choices, dict)

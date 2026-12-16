@@ -120,6 +120,16 @@ _INTERNAL_AUDIT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("SAP_VERSION_INTERNAL", re.compile(r"\bSAP\s+v\d+(?:\.\d+)?\b", re.IGNORECASE)),
 )
 
+_CONSOLE_JARGON_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("Palantir pseudotime", re.compile(r"\bpalantir\s+pseudotime\b", re.IGNORECASE)),
+    ("Firth HR", re.compile(r"\bfirth\s+hr\b", re.IGNORECASE)),
+    ("Plate-2", re.compile(r"\bplate[- ]?2\b", re.IGNORECASE)),
+    ("Tobit", re.compile(r"\btobit\b", re.IGNORECASE)),
+    ("All-N FDR dagger", re.compile(r"†\s*all[- ]?\d+\s*fdr", re.IGNORECASE)),
+    ("(CLR)", re.compile(r"\(\s*clr\s*\)", re.IGNORECASE)),
+    ("Maxstat perm.", re.compile(r"\bmaxstat\s+perm\.?\b", re.IGNORECASE)),
+)
+
 _MOUSE_ONLY_UPPER_GENES: dict[str, str] = {
     "FCGR4": "FCGR3A/FCGR3B",
     "SIGLECF": "SIGLEC8",
@@ -2054,6 +2064,7 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
 
     # 6. Internal audit vocabulary leakage, P10 job/script leaks, literal zero p-values & species-ortholog coherence
     seen_vocab: set[tuple[int, str]] = set()
+    seen_console: set[tuple[int, str]] = set()
     seen_job_leak: set[tuple[int, str]] = set()
     for s_ln, s_val in plot_strings:
         for tok_name, pat in _INTERNAL_AUDIT_PATTERNS:
@@ -2066,6 +2077,18 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                         "line": s_ln,
                         "file": p.name,
                         "detail": f"Internal audit token {tok_name!r} leaked into rendered plot string",
+                    }
+                )
+        for tok_name, pat in _CONSOLE_JARGON_PATTERNS:
+            if pat.search(s_val) and (s_ln, tok_name) not in seen_console:
+                seen_console.add((s_ln, tok_name))
+                findings.append(
+                    {
+                        "rule_code": "MAIN_FIGURE_CONSOLE_JARGON",
+                        "severity": "HIGH",
+                        "line": s_ln,
+                        "file": p.name,
+                        "detail": f"Statistical/software console shorthand {tok_name!r} on plot label; replace with plain biomedical terminology",
                     }
                 )
         m_job = _P10_INTERNAL_JOBID_LEAK_RE.search(s_val)
@@ -2784,6 +2807,166 @@ def _line_display_points(line: Any, ax: Any) -> np.ndarray | None:
         return None
 
 
+def _check_canvas_overflow_artists(
+    fig: Any,
+    renderer: Any,
+    overflow_tol_px: float = 1.5,
+) -> tuple[list[dict[str, Any]], float]:
+    """Detect visible Text, Legend, and Colorbar artists extending outside figure canvas bounds."""
+    fig_bb = _bbox_tuple(fig.bbox)
+    fig_w_px = max(1e-6, fig_bb[2] - fig_bb[0])
+    fig_h_px = max(1e-6, fig_bb[3] - fig_bb[1])
+    union = [fig_bb[0], fig_bb[1], fig_bb[2], fig_bb[3]]
+    hits: list[dict[str, Any]] = []
+    seen_ids: set[int] = set()
+
+    def _valid_finite_bb(bb: tuple[float, float, float, float]) -> bool:
+        return (
+            all(np.isfinite(bb))
+            and (bb[2] - bb[0]) > 0.0
+            and (bb[3] - bb[1]) > 0.0
+        )
+
+    def _inspect_bb(ax_idx: int | None, role_label: str, bb: tuple[float, float, float, float]) -> None:
+        if not _valid_finite_bb(bb):
+            return
+        union[0] = min(union[0], bb[0])
+        union[1] = min(union[1], bb[1])
+        union[2] = max(union[2], bb[2])
+        union[3] = max(union[3], bb[3])
+        max_overflow = max(
+            fig_bb[0] - bb[0],
+            bb[2] - fig_bb[2],
+            fig_bb[1] - bb[1],
+            bb[3] - fig_bb[3],
+        )
+        if max_overflow > overflow_tol_px:
+            hits.append(
+                {
+                    "rule_code": "TEXT_OR_LEGEND_OUTSIDE_CANVAS",
+                    "severity": "CRITICAL",
+                    "ax_index": ax_idx,
+                    "artist": role_label,
+                    "bbox_px": [round(v, 2) for v in bb],
+                    "fig_bbox_px": [round(v, 2) for v in fig_bb],
+                    "overflow_px": round(float(max_overflow), 2),
+                    "detail": f"{role_label} extends {max_overflow:.1f} px outside figure canvas bounds",
+                }
+            )
+
+    def _inspect_text(
+        ax_idx: int | None,
+        role_prefix: str,
+        art: Any,
+        clip_bb: tuple[float, float, float, float] | None = None,
+    ) -> None:
+        if art is None or id(art) in seen_ids:
+            return
+        seen_ids.add(id(art))
+        if hasattr(art, "get_visible") and not art.get_visible():
+            return
+        txt = str(art.get_text() if hasattr(art, "get_text") else "").strip()
+        if not txt:
+            return
+        try:
+            bb = _bbox_tuple(art.get_window_extent(renderer))
+        except Exception:
+            return
+        if not _valid_finite_bb(bb):
+            return
+        if clip_bb is not None and hasattr(art, "get_clip_on") and bool(art.get_clip_on()):
+            bb = (
+                max(bb[0], clip_bb[0]),
+                max(bb[1], clip_bb[1]),
+                min(bb[2], clip_bb[2]),
+                min(bb[3], clip_bb[3]),
+            )
+            if not _valid_finite_bb(bb):
+                return
+        _inspect_bb(ax_idx, f"{role_prefix}:{txt[:24]!r}", bb)
+
+    # Figure-level suptitle, free texts, and legends
+    _inspect_text(None, "fig.suptitle", getattr(fig, "_suptitle", None))
+    for idx, t in enumerate(getattr(fig, "texts", []) or []):
+        _inspect_text(None, f"fig.text[{idx}]", t)
+    for idx, leg in enumerate(getattr(fig, "legends", []) or []):
+        if leg is not None and (not hasattr(leg, "get_visible") or leg.get_visible()):
+            try:
+                lbb = _bbox_tuple(leg.get_window_extent(renderer))
+                _inspect_bb(None, f"fig.legend[{idx}]", lbb)
+            except Exception:
+                pass
+
+    # Axes-level titles, axis labels, in-bounds tick labels, texts, legends, and colorbars
+    for ax_idx, ax in enumerate(fig.get_axes()):
+        if not ax.get_visible():
+            continue
+        is_cbar = getattr(ax, "_colorbar", None) is not None or ax.get_label() == "<colorbar>"
+        if is_cbar:
+            try:
+                raw_cbb = ax.get_tightbbox(renderer) or ax.get_window_extent(renderer)
+                if raw_cbb is not None:
+                    _inspect_bb(ax_idx, f"colorbar[{ax_idx}]", _bbox_tuple(raw_cbb))
+            except Exception:
+                pass
+            continue
+
+        try:
+            ax_bb = _bbox_tuple(ax.get_window_extent(renderer))
+        except Exception:
+            ax_bb = None
+
+        _inspect_text(ax_idx, f"ax[{ax_idx}].title", getattr(ax, "title", None))
+        _inspect_text(ax_idx, f"ax[{ax_idx}].left_title", getattr(ax, "_left_title", None))
+        _inspect_text(ax_idx, f"ax[{ax_idx}].right_title", getattr(ax, "_right_title", None))
+
+        if hasattr(ax, "xaxis") and ax.xaxis.get_visible():
+            _inspect_text(ax_idx, f"ax[{ax_idx}].xlabel", getattr(ax.xaxis, "label", None))
+            raw_xlim = ax.get_xlim()
+            x_lo, x_hi = min(float(raw_xlim[0]), float(raw_xlim[1])), max(float(raw_xlim[0]), float(raw_xlim[1]))
+            eps_x = 1e-6 * max(1.0, x_hi - x_lo)
+            for tk_i, (loc_v, lbl) in enumerate(zip(ax.get_xticks(), ax.get_xticklabels())):
+                try:
+                    pv = float(loc_v)
+                except (TypeError, ValueError):
+                    continue
+                if not np.isfinite(pv) or not (x_lo - eps_x <= pv <= x_hi + eps_x):
+                    continue
+                _inspect_text(ax_idx, f"ax[{ax_idx}].xtick[{tk_i}]", lbl)
+
+        if hasattr(ax, "yaxis") and ax.yaxis.get_visible():
+            _inspect_text(ax_idx, f"ax[{ax_idx}].ylabel", getattr(ax.yaxis, "label", None))
+            raw_ylim = ax.get_ylim()
+            y_lo, y_hi = min(float(raw_ylim[0]), float(raw_ylim[1])), max(float(raw_ylim[0]), float(raw_ylim[1]))
+            eps_y = 1e-6 * max(1.0, y_hi - y_lo)
+            for tk_i, (loc_v, lbl) in enumerate(zip(ax.get_yticks(), ax.get_yticklabels())):
+                try:
+                    pv = float(loc_v)
+                except (TypeError, ValueError):
+                    continue
+                if not np.isfinite(pv) or not (y_lo - eps_y <= pv <= y_hi + eps_y):
+                    continue
+                _inspect_text(ax_idx, f"ax[{ax_idx}].ytick[{tk_i}]", lbl)
+
+        for t_idx, t in enumerate(getattr(ax, "texts", []) or []):
+            _inspect_text(ax_idx, f"ax[{ax_idx}].text[{t_idx}]", t, clip_bb=ax_bb)
+
+        leg = ax.get_legend()
+        if leg is not None and (not hasattr(leg, "get_visible") or leg.get_visible()):
+            try:
+                lbb = _bbox_tuple(leg.get_window_extent(renderer))
+                _inspect_bb(ax_idx, f"ax[{ax_idx}].legend", lbb)
+            except Exception:
+                pass
+
+    tight_w = max(1e-6, union[2] - union[0])
+    tight_h = max(1e-6, union[3] - union[1])
+    tight_aspect = tight_w / tight_h
+    fig_aspect = fig_w_px / fig_h_px
+    aspect_drift_pct = round(abs(tight_aspect - fig_aspect) / max(1e-6, fig_aspect) * 100.0, 3)
+    return hits, aspect_drift_pct
+
+
 def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]:
     """Deterministically detect artist overlaps, reference-line/bracket strikes, and patch border clips.
 
@@ -3198,10 +3381,30 @@ def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]
                 _add("TEXT_DATA_COLLISION", nt, nd, f"Text {nt} overlaps data artist {nd}")
                 break
 
+    # P12-1: Text, Legend, and Colorbar outside figure canvas bounds
+    canvas_overflow_hits, tight_aspect_drift_pct = _check_canvas_overflow_artists(
+        fig, renderer, overflow_tol_px=1.5
+    )
+    for ov in canvas_overflow_hits:
+        collisions.append(
+            {
+                "rule_code": "TEXT_OR_LEGEND_OUTSIDE_CANVAS",
+                "severity": "CRITICAL",
+                "artist_a": ov["artist"],
+                "artist_b": "fig.bbox",
+                "ax_index": ov["ax_index"],
+                "bbox_px": ov["bbox_px"],
+                "fig_bbox_px": ov["fig_bbox_px"],
+                "overflow_px": ov["overflow_px"],
+                "detail": ov["detail"],
+            }
+        )
+
     return {
         "passed": len(collisions) == 0,
         "min_pad_px": base_pad,
         "effective_pad_px": round(pad, 3),
+        "tight_aspect_drift_pct": tight_aspect_drift_pct,
         "collision_count": len(collisions),
         "collisions": collisions,
     }

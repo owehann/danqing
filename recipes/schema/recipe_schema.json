@@ -1,0 +1,162 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "title": "Danqing Upstream Visual Recipe Registry Schema",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "semantic_placeholder_palette",
+    "recipes"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "danqing.recipe_index.v1.0"
+    },
+    "semantic_placeholder_palette": {
+      "type": "object",
+      "required": [
+        "up_highlight",
+        "down_highlight",
+        "neutral_bg",
+        "accent_1",
+        "accent_2",
+        "accent_3",
+        "accent_4",
+        "ink_paper",
+        "ink_ppt",
+        "secondary_axis"
+      ],
+      "additionalProperties": {
+        "type": "string",
+        "pattern": "^#[0-9A-Fa-f]{6}$"
+      }
+    },
+    "recipes": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": [
+          "recipe_id",
+          "title",
+          "tier",
+          "category",
+          "replaces",
+          "triggers",
+          "statistical_intents",
+          "required_columns",
+          "optional_columns",
+          "language",
+          "script_path",
+          "supported_modes",
+          "default_aspect",
+          "semantic_colors_used",
+          "danqing_post_pipeline",
+          "verified"
+        ],
+        "properties": {
+          "recipe_id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_]+$"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 3
+          },
+          "tier": {
+            "type": "string",
+            "enum": ["P0", "P1", "P1-CNS"]
+          },
+          "category": {
+            "type": "string",
+            "enum": [
+              "comparison",
+              "volcano",
+              "heatmap",
+              "composite",
+              "distribution",
+              "clinical",
+              "genomics",
+              "spatial"
+            ]
+          },
+          "replaces": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string" }
+          },
+          "triggers": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string" }
+          },
+          "statistical_intents": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string" }
+          },
+          "required_columns": {
+            "type": "array",
+            "minItems": 1,
+            "items": { "type": "string" }
+          },
+          "optional_columns": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "language": {
+            "type": "string",
+            "enum": ["python", "r"]
+          },
+          "script_path": {
+            "type": "string",
+            "pattern": "^recipes/"
+          },
+          "supported_modes": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "enum": ["paper", "ppt"]
+            }
+          },
+          "default_aspect": {
+            "type": "object",
+            "required": ["paper", "ppt"],
+            "properties": {
+              "paper": { "type": "string", "pattern": "^[0-9.]+x[0-9.]+$" },
+              "ppt": { "type": "string", "pattern": "^[0-9.]+x[0-9.]+$" }
+            }
+          },
+          "semantic_colors_used": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "enum": [
+                "up_highlight",
+                "down_highlight",
+                "neutral_bg",
+                "accent_1",
+                "accent_2",
+                "accent_3",
+                "accent_4"
+              ]
+            }
+          },
+          "danqing_post_pipeline": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "string",
+              "enum": ["recolor", "compile-layout", "audit"]
+            }
+          },
+          "verified": {
+            "type": "boolean"
+          }
+        }
+      }
+    }
+  }
+}
