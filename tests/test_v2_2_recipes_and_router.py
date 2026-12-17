@@ -1,4 +1,4 @@
-"""Tests for Danqing v2.2.0 upstream CNS visual recipe registry, router, and downstream recolor round-trip."""
+"""Tests for Danqing v3.1.0 upstream CNS visual recipe registry, router, and downstream recolor round-trip."""
 
 from __future__ import annotations
 
@@ -23,7 +23,7 @@ from recipes.tests.generate_synthetic_data import generate_all_stress_datasets
 
 
 def test_version_is_2_2_0() -> None:
-    assert __version__ == "2.2.0"
+    assert __version__ == "3.1.0"
 
 
 def test_recipe_index_schema_and_14_recipes_valid() -> None:
