@@ -92,9 +92,20 @@
 ## 🚀 快速使用与零成本部署
 
 ### 方式一：打开网页直接使用（永久免费）
-在桌面浏览器（宽度 `≥ 600 px`）直接访问：**[https://danqing.onrender.com](https://danqing.onrender.com)**
+在桌面浏览器（宽度 `≥ 600 px`）直接访问：**[https://danqing.onrender.com](https://danqing.onrender.com)** — 现已内置 **科研绘图（Plot Studio）**（零代码上传 CSV/TSV/XLSX/Parquet 一键渲染 29 套顶刊矢量母版）、**组图排版**、**矢量图配色**与**科研表格**四大工作台。
 
-### 方式二：本地工作台启动（3 条命令）
+### 方式二：一条命令本地出图（`danqing plot` 与 `danqing recipes`）
+
+```bash
+pip install -e ".[recipes]"
+danqing recipes --list
+danqing recipes --recommend my_data.csv
+danqing plot my_data.csv --recipe auto --mode paper --profile nature -o out/fig1
+# 支持自定义列名映射 + 二阶段无损调色板换色：
+danqing plot my_data.csv --recipe raincloud_diff --map group=Treatment --map value=Score --recolor okabe_ito -o out/fig2
+```
+
+### 方式三：本地工作台启动（3 条命令）
 
 ```bash
 pip install -e ".[dev]"
@@ -104,7 +115,7 @@ pip install -e ".[dev]"
 
 浏览器打开 `http://127.0.0.1:8765`。
 
-### 方式三：免账号临时分享或自建 \$0 云实例
+### 方式四：免账号临时分享或自建 \$0 云实例
 
 ```bash
 ./scripts/share_public.sh          # 生成 https://*.trycloudflare.com 公网加密链接 ($0)
@@ -133,7 +144,7 @@ pip install -e ".[dev]"
 
 ## 🤖 Agent 插件、16 工具 MCP、原生钩子与 CI Action
 
-本仓库（`v1.4.0`）内置标准 **Google Antigravity 插件清单**（[`plugin.json`](./plugin.json) + [`mcp_config.json`](./mcp_config.json) + [`skills/danqing/SKILL.md`](./skills/danqing/SKILL.md)）、**16 工具 MCP 标准服务端**（`danqing-mcp` / `python -m danqing.mcp_server`）、**10 子命令 CLI**（`danqing inspect`、`recolor`、`compile-layout`、`audit-table`、`audit-cross-modal`、`audit-manuscript`、`compile-manuscript`、`verify-cert`、`audit-visual`、`audit-vlm`）与根目录 **GitHub CI Action**（[`action.yml`](./action.yml)）：
+本仓库（`v2.2.0`）内置标准 **Google Antigravity 插件清单**（[`plugin.json`](./plugin.json) + [`mcp_config.json`](./mcp_config.json) + [`skills/danqing/SKILL.md`](./skills/danqing/SKILL.md)）、**16 工具 MCP 标准服务端**（`danqing-mcp` / `python -m danqing.mcp_server`）、**12 子命令 CLI**（`danqing recipes`、`plot`、`inspect`、`recolor`、`compile-layout`、`audit-table`、`audit-cross-modal`、`audit-manuscript`、`compile-manuscript`、`verify-cert`、`audit-visual`、`audit-vlm`）与根目录 **GitHub CI Action**（[`action.yml`](./action.yml)）：
 
 - **图表与纤维束渲染**：`danqing_open_studio`、`danqing_inspect_figure`、`danqing_match_manuscript_palettes`、`danqing_recolor_figure`（严格 `APCA >= 45`、`4 × 4 pt` 微孔径散点纤维、`/DqPT*`/`/DqDS*`、受门控 Rank-2 `O7` 荧光 LUT）、`danqing_list_styles`、`danqing_list_palettes`、`danqing_app_preview`、`danqing_app_export`
 - **多栏重排与表格法医核算**：`danqing_compile_layout`、`danqing_audit_layout`、`danqing_compile_table`、`danqing_audit_table`（`GRIM`、Theorem 4b $k$ 项子量表 `Analytic-GRIMMER`、`Bhatia–Davis`、`statcheck`）

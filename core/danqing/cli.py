@@ -1,4 +1,4 @@
-"""Command-line interface for Danqing (`verify-cert`, `inspect`, `recolor`, `compile-layout`, `audit-table`, `audit-cross-modal`, `audit-manuscript`, `compile-manuscript`, `audit-visual`, `audit-vlm`)."""
+"""Command-line interface for Danqing (`recipes`, `plot`, `verify-cert`, `inspect`, `recolor`, `compile-layout`, `audit-table`, `audit-cross-modal`, `audit-manuscript`, `compile-manuscript`, `audit-visual`, `audit-vlm`)."""
 
 from __future__ import annotations
 
@@ -15,6 +15,13 @@ from .certificate import (
     verify_fidelity_certificate,
 )
 from .mcp_server import execute_tool
+from .recipe_router import get_recipes_dir, load_recipe_index, route_recipes, validate_recipe_index
+from .recipe_runner import (
+    RecipeRunError,
+    inspect_tabular_file,
+    list_recipes_catalog,
+    run_recipe,
+)
 from .table_gates import audit_source_free_published_table
 from .table_studio import parse_tabular_bytes
 from .visual_hygiene import audit_visual_bundle
@@ -125,9 +132,10 @@ def _build_parser() -> argparse.ArgumentParser:
     p_msc.add_argument("--allow-fluorescence-lut", action="store_true")
     p_msc.add_argument("--fail-on-anomaly", action="store_true", help="Exit non-zero if any gate M1-M5 fails")
 
-    p_vis = sub.add_parser("audit-visual", help="Run P5 publication visual & projected typography hygiene gates")
-    p_vis.add_argument("--scripts", nargs="*", default=[], help="Plotting scripts (.py) to audit")
+    p_vis = sub.add_parser("audit-visual", help="Run P5 + v3.0 publication visual, typography & provenance gates")
+    p_vis.add_argument("--scripts", nargs="*", default=[], help="Plotting scripts (.py, .R) to audit")
     p_vis.add_argument("--images", nargs="*", default=[], help="Raster images (.png, .tif, .jpg) to audit")
+    p_vis.add_argument("--figures-dir", default="", dest="figures_dir", help="Optional figures directory to enforce 100%% Danqing .canvas.json SHA-256 provenance")
     p_vis.add_argument("--target-width-in", type=float, default=9.2, help="Target layout width in inches (default: 9.2)")
     p_vis.add_argument("--min-l", type=float, default=95.0, help="Minimum brightfield foreground luminance (default: 95.0)")
     p_vis.add_argument("--max-delta-l", type=float, default=22.0, help="Maximum adjacent luminance jump (default: 22.0)")
@@ -148,6 +156,47 @@ def _build_parser() -> argparse.ArgumentParser:
     p_vlm.add_argument("-o", "--output", default="", dest="output_path", help="Optional JSON report path")
     p_vlm.add_argument("--emit-defect-tickets", default="", dest="emit_defect_tickets", help="Write Contract E suite.defect_ticket.v1.1 JSON")
     p_vlm.add_argument("--fail-on-anomaly", action="store_true", help="Exit non-zero when verdict is VISUAL-REJECTED")
+
+    p_rec_cat = sub.add_parser("recipes", help="List, validate, or recommend upstream CNS publication plotting recipes")
+    p_rec_cat.add_argument("--list", action="store_true", help="List all registered recipes (default)")
+    p_rec_cat.add_argument("--validate", action="store_true", help="Validate recipes/index.json and verify all scripts exist")
+    p_rec_cat.add_argument("--recommend", default="", dest="recommend_path", help="Inspect a CSV/TSV/XLSX/Parquet file and rank matching recipes")
+    p_rec_cat.add_argument("--query", "--intent", default="", dest="intent", help="Free-text biological intent or chart goal")
+    p_rec_cat.add_argument("--category", default="", help="Filter by category (comparison, volcano, heatmap, composite, distribution, clinical, genomics, spatial)")
+    p_rec_cat.add_argument("--tier", default="", help="Filter by tier (P0, P1, P1-CNS)")
+    p_rec_cat.add_argument("--mode", default="paper", choices=["paper", "ppt"], help="Target mode for recommendation (default: paper)")
+    p_rec_cat.add_argument("--top-k", type=int, default=6, dest="top_k", help="Number of recommended recipes to return (default: 6)")
+    p_rec_cat.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+
+    p_plot = sub.add_parser("plot", help="Render a publication-grade figure directly from CSV, TSV, XLSX, or Parquet data")
+    p_plot.add_argument("data_path", type=str, help="Input data file (.csv, .tsv, .txt, .xlsx, .xls, .parquet)")
+    p_plot.add_argument("--recipe", default="auto", help="Recipe ID from `danqing recipes --list`, or 'auto' (default: auto)")
+    p_plot.add_argument("--config", default="", help="Optional JSON column/parameter mapping file")
+    p_plot.add_argument(
+        "--map",
+        action="append",
+        default=[],
+        dest="column_maps",
+        metavar="KEY=COLUMN",
+        help="Map a recipe logical column to a column name in your data (repeatable, e.g. --map group=Treatment --map value=Score)",
+    )
+    p_plot.add_argument("--mode", default="paper", choices=["paper", "ppt"], help="Typography & aspect mode (default: paper)")
+    p_plot.add_argument(
+        "--profile",
+        default="nature",
+        choices=["nature", "cell", "replicate", "semantic"],
+        help="Editorial profile: nature (default), cell, replicate (strict 1:1), or semantic (for Stage-2 recolor)",
+    )
+    p_plot.add_argument("--recolor", default="", dest="palette_id", help="Optional Stage-2 Danqing palette ID for lossless vector recoloring (e.g. okabe_ito, npg, east_ru_celadon)")
+    p_plot.add_argument("--no-auto-adapt", action="store_true", dest="no_auto_adapt", help="Disable automatic wide/messy table adaptation when --recipe auto")
+    p_plot.add_argument("--intent", default="", help="Optional biological intent hint when --recipe auto")
+    p_plot.add_argument("--title", default="", help="Optional main figure title override")
+    p_plot.add_argument("--subtitle", default="", help="Optional statistical subtitle (rendered in --mode ppt only)")
+    p_plot.add_argument("--panel-tag", default="", dest="panel_tag", help="Optional lowercase Nature panel tag (e.g. a, b)")
+    p_plot.add_argument("--transparent", action="store_true", help="Export transparent-background PNG when --mode ppt")
+    p_plot.add_argument("--dpi", type=int, default=300, help="Raster PNG export DPI (default: 300)")
+    p_plot.add_argument("-o", "--out-prefix", default="", dest="out_prefix", help="Output path prefix (writes .pdf, .svg, .png, .meta.json)")
+    p_plot.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     return parser
 
 
@@ -333,6 +382,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         res = audit_visual_bundle(
             scripts=ns.scripts,
             images=ns.images,
+            figures_dir=ns.figures_dir or None,
             target_width_in=ns.target_width_in,
             min_l=ns.min_l,
             max_delta_l=ns.max_delta_l,
@@ -418,6 +468,132 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         if ns.fail_on_anomaly and not res.get("passed", False):
             return 1
+        return 0
+
+    if ns.command == "recipes":
+        rdir = get_recipes_dir()
+        if ns.validate:
+            idx = load_recipe_index(rdir)
+            errs = validate_recipe_index(idx, recipes_dir=rdir, check_scripts_exist=True)
+            out = {
+                "status": "VALID" if not errs else "INVALID",
+                "recipes_dir": str(rdir),
+                "recipe_count": len(idx.get("recipes", [])),
+                "errors": errs,
+            }
+            if ns.json:
+                print(json.dumps(out, ensure_ascii=False, indent=2))
+            else:
+                print(f"[{out['status']}] {out['recipe_count']} recipes ({out['recipes_dir']})")
+                for err in errs:
+                    print(f"  - {err}", file=sys.stderr)
+            return 0 if not errs else 1
+
+        if ns.recommend_path:
+            try:
+                info = inspect_tabular_file(
+                    ns.recommend_path,
+                    intent=ns.intent,
+                    mode=ns.mode,
+                    top_k=ns.top_k,
+                    recipes_dir=rdir,
+                )
+            except RecipeRunError as exc:
+                if ns.json:
+                    print(json.dumps({"ok": False, "error_code": exc.code, "detail": exc.detail}, ensure_ascii=False, indent=2))
+                else:
+                    print(f"Error [{exc.code}]: {exc.detail}", file=sys.stderr)
+                return 1
+            if ns.json:
+                print(json.dumps(info, ensure_ascii=False, indent=2))
+            else:
+                print(f"{info['filename']} | {info['row_count']} rows x {len(info['columns'])} cols")
+                for rec in info["recommendations"]:
+                    cov_pct = int(round(float(rec.get("coverage", 0.0)) * 100))
+                    print(f"  - {rec['recipe_id']:38s} [{rec['category']:12s}] match={cov_pct:3d}%  {rec['title']}")
+            return 0
+
+        if ns.intent and not ns.list:
+            matches = route_recipes(intent=ns.intent, mode=ns.mode, top_k=ns.top_k, recipes_dir=rdir)
+            if ns.json:
+                print(json.dumps(matches, ensure_ascii=False, indent=2))
+            else:
+                for rec in matches:
+                    print(f"  - {rec['recipe_id']:38s} [{rec['category']:12s}] score={rec['score']}  {rec['title']}")
+            return 0
+
+        items = list_recipes_catalog(category=ns.category, tier=ns.tier, search=ns.intent, recipes_dir=rdir)
+        if ns.json:
+            print(json.dumps({"count": len(items), "recipes": items}, ensure_ascii=False, indent=2))
+        else:
+            print(f"Danqing Upstream CNS Recipes ({len(items)} verified):")
+            for r in items:
+                req = ", ".join(r.get("required_columns", []))
+                print(f"  - {r['recipe_id']:38s} [{r['category']:12s} | {r['tier']:6s}] cols: {req}")
+        return 0
+
+    if ns.command == "plot":
+        col_mapping: dict[str, str] = {}
+        for item in ns.column_maps or []:
+            if "=" not in item:
+                msg = f"Invalid --map specification '{item}'. Expected KEY=COLUMN."
+                if ns.json:
+                    print(json.dumps({"ok": False, "error_code": "INVALID_MAP", "detail": msg}, ensure_ascii=False, indent=2))
+                else:
+                    print(f"Error [INVALID_MAP]: {msg}", file=sys.stderr)
+                return 1
+            k, v = item.split("=", 1)
+            k, v = k.strip(), v.strip()
+            if k and v:
+                col_mapping[k] = v
+
+        data_p = Path(ns.data_path).expanduser().resolve()
+        out_pref = ns.out_prefix.strip()
+        if not out_pref:
+            slug = ns.recipe if ns.recipe != "auto" else "auto"
+            out_pref = str(Path.cwd() / "danqing_out" / f"{data_p.stem}_{slug}")
+
+        try:
+            res = run_recipe(
+                data_path=data_p,
+                out_prefix=out_pref,
+                recipe_id=ns.recipe,
+                mode=ns.mode,
+                profile=ns.profile,
+                config_path=ns.config or None,
+                column_mapping=col_mapping or None,
+                palette_id=ns.palette_id or None,
+                title=ns.title or None,
+                subtitle=ns.subtitle or None,
+                panel_tag=ns.panel_tag or None,
+                transparent=bool(ns.transparent),
+                dpi=ns.dpi,
+                auto_adapt=not bool(ns.no_auto_adapt),
+                intent=ns.intent,
+            )
+        except RecipeRunError as exc:
+            if ns.json:
+                print(json.dumps({"ok": False, "error_code": exc.code, "detail": exc.detail}, ensure_ascii=False, indent=2))
+            else:
+                print(f"Error [{exc.code}]: {exc.detail}", file=sys.stderr)
+            return 1
+
+        if ns.json:
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+        else:
+            meta = res.get("meta") or {}
+            arts = res.get("artifacts") or {}
+            recolor_note = f" | recolor={res['palette_id']}" if res.get("palette_id") else ""
+            coll = meta.get("text_collision_count", "n/a")
+            clip = meta.get("clipped_text_count", "n/a")
+            print(
+                f"[PLOT-OK] recipe={res['recipe_id']} mode={res['mode']} profile={res['profile']}{recolor_note} "
+                f"collisions={coll} clipped={clip}"
+            )
+            print(f"  PDF:  {arts.get('pdf', '')}")
+            print(f"  SVG:  {arts.get('svg', '')}")
+            print(f"  PNG:  {arts.get('png', '')}")
+            print(f"  META: {arts.get('meta', '')}")
         return 0
 
     return 2

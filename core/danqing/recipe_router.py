@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import sys
 from pathlib import Path
@@ -101,7 +102,12 @@ _VALID_POST_STEPS = frozenset({"recolor", "compile-layout", "audit"})
 
 
 def get_recipes_dir() -> Path:
-    """Resolve the canonical `recipes/` directory (repo root first, plugin copy fallback)."""
+    """Resolve the canonical `recipes/` directory (env override -> repo root -> plugin copy)."""
+    env_dir = os.environ.get("DANQING_RECIPES_DIR", "").strip()
+    if env_dir:
+        env_candidate = Path(env_dir).expanduser().resolve()
+        if (env_candidate / "index.json").exists():
+            return env_candidate
     repo_candidate = Path(__file__).resolve().parents[2] / "recipes"
     if (repo_candidate / "index.json").exists():
         return repo_candidate

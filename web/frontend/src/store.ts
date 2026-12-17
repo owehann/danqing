@@ -13,7 +13,7 @@ import type {
   VibrancyMode,
 } from "./types";
 
-export type StudioMode = "layout" | "figure" | "table";
+export type StudioMode = "plot" | "layout" | "figure" | "table";
 export type PageMode = "landing" | "processing" | "editor";
 export type ActiveDialog =
   | "export"
@@ -235,7 +235,18 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
 
   uploadFile: async (file: File, pageIndex?: number) => {
     const ext = file.name.includes(".") ? `.${file.name.split(".").pop()!.toLowerCase()}` : "";
-    if ([".csv", ".tsv", ".txt", ".xlsx", ".xls"].includes(ext)) {
+    if ([".csv", ".tsv", ".txt", ".xlsx", ".xls", ".parquet"].includes(ext)) {
+      if (get().studioMode === "plot") {
+        window.dispatchEvent(new CustomEvent("danqing:plot-drop-file", { detail: file }));
+        return;
+      }
+      if (ext === ".parquet") {
+        set({ studioMode: "plot" });
+        window.setTimeout(() => {
+          window.dispatchEvent(new CustomEvent("danqing:plot-drop-file", { detail: file }));
+        }, 60);
+        return;
+      }
       set({ studioMode: "table" });
       await useTableStudioStore.getState().uploadTableFile(file);
       return;
@@ -332,9 +343,21 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
 
   switchFigure: async (figureId: string) => {
     closeActiveEventSource();
-    const res = await fetch(`/api/v2/figures/${figureId}`);
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || data.status === "error") {
+    let res = await fetch(`/api/v2/figures/${figureId}`);
+    let data = await res.json().catch(() => ({}));
+    let attempts = 0;
+    while (res.ok && data.status === "processing" && attempts < 80) {
+      set({
+        pageMode: "processing",
+        processingStage: typeof data.stage === "string" ? data.stage : "detecting_colors",
+        processingProgress: typeof data.progress === "number" ? data.progress : 55,
+      });
+      await new Promise<void>((r) => window.setTimeout(r, 250));
+      res = await fetch(`/api/v2/figures/${figureId}`);
+      data = await res.json().catch(() => ({}));
+      attempts += 1;
+    }
+    if (!res.ok || data.status === "error" || data.status !== "ready" || !Array.isArray(data.categorical_lut)) {
       set({
         pageMode: get().figure ? "editor" : "landing",
         activeDialog: "error",
@@ -407,7 +430,7 @@ export const useStudioStore = create<StudioStore>((set, get) => ({
 
       const updatedLut = diff.structure_changed
         ? diff.categorical_lut
-        : state.figure.categorical_lut.map((entry) => ({
+        : (state.figure.categorical_lut ?? []).map((entry) => ({
             ...entry,
             current_hex: diff.group_colors?.[entry.group_id] ?? entry.current_hex,
           }));

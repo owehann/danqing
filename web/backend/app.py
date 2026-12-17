@@ -2908,6 +2908,7 @@ from web.backend.aesthetic_routes import aesthetic_router
 from web.backend.forensic_routes import forensic_router
 from web.backend.layout_routes import layout_router
 from web.backend.manuscript_routes import manuscript_router
+from web.backend.recipe_routes import recipe_router
 from web.backend.table_routes import table_router
 
 app.include_router(aesthetic_router)
@@ -2915,6 +2916,7 @@ app.include_router(forensic_router)
 app.include_router(layout_router)
 app.include_router(table_router)
 app.include_router(manuscript_router)
+app.include_router(recipe_router)
 
 if FRONTEND_DIST_DIR.exists():
     app.mount("/", StaticFiles(directory=str(FRONTEND_DIST_DIR), html=True), name="frontend")

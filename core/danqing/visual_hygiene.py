@@ -1147,6 +1147,24 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                 }
             )
 
+        # v3.0: UNDISCLOSED_DATA_CLIPPING (np.clip / numpy.clip without visible disclosure)
+        if fn == "clip" and recv in ("np", "numpy", ""):
+            if not _has_comment_tag(lines, ln, end_ln_call_top, "# CLIP_DISCLOSED:"):
+                has_disclosure = bool(re.search(r"[\"'][^\"']*(?:clip|capped|truncat|winsor)[^\"']*[\"']", src, re.IGNORECASE))
+                if not has_disclosure:
+                    findings.append(
+                        {
+                            "rule_code": "UNDISCLOSED_DATA_CLIPPING",
+                            "severity": "HIGH",
+                            "line": ln,
+                            "file": p.name,
+                            "detail": (
+                                "np.clip() truncates plotted data values without a disclosure label/caption "
+                                "('clipped'/'capped'/'winsorized') or # CLIP_DISCLOSED: tag"
+                            ),
+                        }
+                    )
+
         # P10: `.format(...)` unguarded fixed-decimal p-value check
         if fn == "format" and isinstance(node.func, ast.Attribute) and ln not in zero_pval_fmt_lines:
             fmt_s = _eval_str(node.func.value)
@@ -3578,16 +3596,169 @@ def check_uncropped_multipanel_raster(
     }
 
 
+def verify_figure_provenance_bundle(
+    figures_dir: str | Path,
+    *,
+    require_all: bool = True,
+) -> dict[str, Any]:
+    """Verify every PNG figure in `figures_dir` has a valid, untampered Danqing `.canvas.json` manifest."""
+    import hashlib
+
+    fdir = Path(figures_dir).expanduser().resolve()
+    findings: list[dict[str, Any]] = []
+    if not fdir.exists() or not fdir.is_dir():
+        return {
+            "status": "PROVENANCE-REJECTED",
+            "passed": False,
+            "figures_dir": str(fdir),
+            "total_images": 0,
+            "verified_count": 0,
+            "findings": [
+                {
+                    "rule_code": "FIGURES_DIR_NOT_FOUND",
+                    "severity": "CRITICAL",
+                    "line": 1,
+                    "file": str(fdir),
+                    "detail": f"Figures directory does not exist: {fdir}",
+                }
+            ],
+        }
+
+    pngs = sorted(
+        p for p in fdir.iterdir() if p.is_file() and p.suffix.lower() == ".png" and not p.name.startswith(".")
+    )
+    verified_count = 0
+    seen_row_hashes: dict[str, str] = {}
+    hit_keys = (
+        "label_omission_hits",
+        "raster_bypass_hits",
+        "stat_graphics_hits",
+        "quiver_hits",
+        "panel_order_hits",
+        "semantic_polarity_hits",
+        "colorbar_truncation_hits",
+        "aspect_ratio_hits",
+    )
+
+    for png in pngs:
+        cand_a = Path(f"{png}.canvas.json")
+        cand_b = png.with_suffix(".canvas.json")
+        cand_cert = Path(f"{png}.cert.json")
+        m_path = cand_a if cand_a.is_file() else (cand_b if cand_b.is_file() else (cand_cert if cand_cert.is_file() else None))
+        if m_path is None:
+            if require_all:
+                findings.append(
+                    {
+                        "rule_code": "MISSING_DANQING_CANVAS_MANIFEST",
+                        "severity": "CRITICAL",
+                        "line": 1,
+                        "file": png.name,
+                        "detail": (
+                            f"Figure '{png.name}' lacks a Danqing .canvas.json (or .cert.json) provenance manifest; "
+                            "render via `danqing plot` or `danqing.mpl.savefig_verified`."
+                        ),
+                    }
+                )
+            continue
+
+        try:
+            mdata = json.loads(m_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            findings.append(
+                {
+                    "rule_code": "MALFORMED_CANVAS_MANIFEST",
+                    "severity": "CRITICAL",
+                    "line": 1,
+                    "file": m_path.name,
+                    "detail": f"Could not parse canvas manifest JSON: {exc}",
+                }
+            )
+            continue
+
+        png_ok = True
+        expected_sha = str(mdata.get("output_sha256") or "").strip().lower()
+        if expected_sha:
+            actual_sha = hashlib.sha256(png.read_bytes()).hexdigest().lower()
+            if actual_sha != expected_sha:
+                png_ok = False
+                findings.append(
+                    {
+                        "rule_code": "CANVAS_PNG_TAMPERED_OR_PIL_PASTE_BYPASS",
+                        "severity": "CRITICAL",
+                        "line": 1,
+                        "file": png.name,
+                        "detail": (
+                            f"PNG bytes SHA-256 ({actual_sha[:12]}) do not match .canvas.json output_sha256 "
+                            f"({expected_sha[:12]}); image was overwritten or altered after Danqing export (e.g. PIL.paste)."
+                        ),
+                    }
+                )
+
+        if mdata.get("strict_passed") is False or mdata.get("passed") is False:
+            png_ok = False
+            findings.append(
+                {
+                    "rule_code": "CANVAS_MANIFEST_FAILED",
+                    "severity": "CRITICAL",
+                    "line": 1,
+                    "file": m_path.name,
+                    "detail": f"Canvas manifest recorded failed verification: {mdata.get('blocking_errors') or []}",
+                }
+            )
+        for hk in hit_keys:
+            hits = mdata.get(hk) or []
+            if isinstance(hits, list) and hits:
+                png_ok = False
+                findings.append(
+                    {
+                        "rule_code": str(hits[0].get("rule_code", hk.upper())) if isinstance(hits[0], dict) else hk.upper(),
+                        "severity": "CRITICAL",
+                        "line": 1,
+                        "file": png.name,
+                        "detail": f"Canvas manifest contains {len(hits)} live hit(s) in {hk}",
+                    }
+                )
+
+        rh = str(mdata.get("row_labels_sha256") or "").strip()
+        if rh:
+            if rh in seen_row_hashes:
+                findings.append(
+                    {
+                        "rule_code": "DUPLICATE_PANEL_DATA_ACROSS_FIGURES",
+                        "severity": "HIGH",
+                        "line": 1,
+                        "file": png.name,
+                        "detail": f"Identical row_labels_sha256 ({rh[:12]}) duplicated with '{seen_row_hashes[rh]}'",
+                    }
+                )
+            else:
+                seen_row_hashes[rh] = png.name
+
+        if png_ok:
+            verified_count += 1
+
+    passed = len(findings) == 0
+    return {
+        "status": "PROVENANCE-VERIFIED" if passed else "PROVENANCE-REJECTED",
+        "passed": passed,
+        "figures_dir": str(fdir),
+        "total_images": len(pngs),
+        "verified_count": verified_count,
+        "findings": findings,
+    }
+
+
 def audit_visual_bundle(
     *,
     scripts: Sequence[str | Path] = (),
     images: Sequence[str | Path] = (),
+    figures_dir: str | Path | None = None,
     target_width_in: float = 9.2,
     min_l: float = 95.0,
     max_delta_l: float = 22.0,
     max_blank_frac: float = 0.35,
 ) -> dict[str, Any]:
-    """Run all P5 visual hygiene gates over plotting scripts and raster images."""
+    """Run all P5 + v3.0 visual hygiene & provenance gates over plotting scripts and raster images."""
     script_reports: list[dict[str, Any]] = []
     all_findings: list[dict[str, Any]] = []
 
@@ -3609,8 +3780,13 @@ def audit_visual_bundle(
             margin_reports.append(mr)
             all_findings.extend(mr["findings"])
 
+    provenance_report: dict[str, Any] | None = None
+    if figures_dir:
+        provenance_report = verify_figure_provenance_bundle(figures_dir, require_all=True)
+        all_findings.extend(provenance_report["findings"])
+
     passed = len(all_findings) == 0
-    return {
+    out: dict[str, Any] = {
         "verdict": "VISUAL-CLEAN" if passed else "VISUAL-REJECTED",
         "passed": passed,
         "target_width_in": float(target_width_in),
@@ -3621,6 +3797,9 @@ def audit_visual_bundle(
         "total_findings": len(all_findings),
         "findings": all_findings,
     }
+    if provenance_report is not None:
+        out["provenance_verification"] = provenance_report
+    return out
 
 
 DEFAULT_LABEL_GLOSSARY_PATH = (

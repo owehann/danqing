@@ -344,6 +344,7 @@
       "closeStyleDrawer": "关闭样式抽屉"
     },
     "mode": {
+      "plot": "科研绘图",
       "layout": "组图排版",
       "figure": "矢量图配色",
       "table": "科研表格"
@@ -1367,5 +1368,88 @@
       "psychophysicsBtn": "盲法视觉心理学对比实验台"
     },
     "loadingStudio": "正在载入工作台…"
+  },
+  "plotStudio": {
+    "a11y": {
+      "catalogRegion": "数据上传与顶刊绘图母版库",
+      "canvasRegion": "发表级图表预览区",
+      "controlsRegion": "版式配置与导出面板",
+      "categories": "绘图母版分类"
+    },
+    "dropOverlay": "松开以载入 CSV、TSV、XLSX 或 Parquet 数据表",
+    "catalogTitle": "数据与绘图母版",
+    "controlsTitle": "版式与导出",
+    "uploadBtn": "上传原始数据表",
+    "uploadFormats": "支持 CSV、TSV、XLSX 或 Parquet · 上限 20 MB",
+    "clearFile": "清除已上传数据",
+    "fileDims": "{{rows}} 行 × {{cols}} 列",
+    "autoAdaptLabel": "自动整理宽表与多工作表数据",
+    "searchPlaceholder": "搜索 29 套顶刊绘图母版…",
+    "categories": {
+      "all": "全部",
+      "comparison": "组间对比",
+      "volcano": "火山图",
+      "heatmap": "热图矩阵",
+      "composite": "多轨组合",
+      "distribution": "分布检验",
+      "clinical": "临床生存",
+      "genomics": "基因组学",
+      "spatial": "空间单细胞"
+    },
+    "matchPct": "匹配 {{pct}}%",
+    "welcomeTitle": "原始数据直出发表级矢量科研图",
+    "welcomeTagline": "上传 CSV、TSV、Excel 或 Parquet 数据表，或直接点击下方示例，一键渲染零文字重叠的顶刊风格矢量图表。",
+    "startersHeading": "或一键试跑精选示例数据集",
+    "starters": {
+      "butterfly_mirrored_bar": "双向对称蝴蝶条形图与末端直接标注",
+      "multi_group_banded_volcano": "多亚群色带火山图与防重叠基因标注",
+      "raincloud_diff": "半小提琴、极简箱线、原始散点与精确检验",
+      "oncoprint_clinical_trackstack": "多模态特征矩阵与临床协变量对齐色带"
+    },
+    "rendering": "正在渲染无损矢量图表…",
+    "previewAlt": "发表级科研图表预览：{{title}}",
+    "auditMinFont": "最小字号 {{pt}} pt",
+    "auditCollisions": "文字碰撞：{{count}}",
+    "auditClipped": "边缘截断：{{count}}",
+    "adaptedBadge": "已自动适配表结构",
+    "zoomFit": "适应画布窗口",
+    "zoomFull": "按原始尺寸查看",
+    "modeLabel": "目标场景",
+    "modePaper": "论文印刷",
+    "modePpt": "汇报宽屏 16:9",
+    "transparentLabel": "导出透明背景 PNG",
+    "profileLabel": "刊物视觉风格",
+    "profiles": {
+      "nature": "Nature 编排风格（自主升维）",
+      "cell": "Cell 编排风格",
+      "replicate": "严格 1:1 复刻模式",
+      "semantic": "语义占位色（便于二阶段换色）"
+    },
+    "recolorLabel": "二阶段调色板换色",
+    "recolorNone": "保持当前刊物默认色",
+    "titleLabel": "主标题",
+    "titlePlaceholder": "可选：自定义主标题",
+    "panelTagLabel": "子图编号",
+    "panelTagPlaceholder": "a、b、c…",
+    "columnMappingLabel": "列名映射",
+    "mapColumnAria": "为 {{key}} 选择对应数据列",
+    "autoColumnOption": "自动识别",
+    "optionalColumnOption": "不映射（可选）",
+    "renderBtn": "生成发表级图表",
+    "renderSampleBtn": "试跑当前母版示例",
+    "exportHeading": "无损导出与工作台流转",
+    "dlPdf": "矢量 PDF",
+    "dlSvg": "可编辑 SVG",
+    "dlPng": "300 DPI PNG",
+    "dlMeta": "质控 JSON",
+    "handoffFigure": "送入矢量图配色精修",
+    "handoffLayout": "送入组图排版画板",
+    "errors": {
+      "catalogFailed": "无法载入绘图母版目录。",
+      "inspectFailed": "无法解析上传的数据表，请检查表头与编码。",
+      "renderFailed": "图表渲染失败，请检查必需列名映射。",
+      "handoffFailed": "无法将矢量图流转至目标工作台。",
+      "network": "网络请求失败，请确认本地服务正在运行。"
+    }
   }
 }

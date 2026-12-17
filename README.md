@@ -92,9 +92,20 @@ Scientists and students shouldn't lose hours tweaking hex codes, re-running plot
 ## 🚀 Quickstart & Zero-Cost Deployment
 
 ### Option A · Use Online Immediately (Free Forever)
-Open **[https://danqing.onrender.com](https://danqing.onrender.com)** in any desktop browser (`≥ 600 px`).
+Open **[https://danqing.onrender.com](https://danqing.onrender.com)** in any desktop browser (`≥ 600 px`) — includes **Plot Studio** (zero-code CSV/TSV/XLSX/Parquet → 29 CNS vector recipes), **Layout**, **Figure Color**, and **Table**.
 
-### Option B · Local Studio (3 Commands)
+### Option B · One-Command CLI (`danqing plot` & `danqing recipes`)
+
+```bash
+pip install -e ".[recipes]"
+danqing recipes --list
+danqing recipes --recommend my_data.csv
+danqing plot my_data.csv --recipe auto --mode paper --profile nature -o out/fig1
+# Optional custom column mapping + Stage-2 lossless palette recolor:
+danqing plot my_data.csv --recipe raincloud_diff --map group=Treatment --map value=Score --recolor okabe_ito -o out/fig2
+```
+
+### Option C · Local Studio (3 Commands)
 
 ```bash
 pip install -e ".[dev]"
@@ -104,7 +115,7 @@ pip install -e ".[dev]"
 
 Open `http://127.0.0.1:8765`.
 
-### Option C · Instant Share Link or Self-Hosted \$0 Cloud
+### Option D · Instant Share Link or Self-Hosted \$0 Cloud
 
 ```bash
 ./scripts/share_public.sh          # Public HTTPS link via Cloudflare Quick Tunnel ($0)
@@ -133,7 +144,7 @@ Click **Manuscript Match (`论文配色定调`)** in the studio sidebar to selec
 
 ## 🤖 Agent Plugin, CLI, Native Plot Hooks & CI Action
 
-Danqing (`v1.4.0`) ships as a **Google Antigravity Plugin** ([`plugin.json`](./plugin.json) + [`mcp_config.json`](./mcp_config.json) + [`skills/danqing/SKILL.md`](./skills/danqing/SKILL.md)), a **16-tool MCP server** (`danqing-mcp` / `python -m danqing.mcp_server`), a **10-subcommand CLI** (`danqing inspect`, `recolor`, `compile-layout`, `audit-table`, `audit-cross-modal`, `audit-manuscript`, `compile-manuscript`, `verify-cert`, `audit-visual`, `audit-vlm`), Matplotlib/`ggplot2` hooks, and a reusable GitHub CI Action ([`action.yml`](./action.yml)):
+Danqing (`v2.2.0`) ships as a **Google Antigravity Plugin** ([`plugin.json`](./plugin.json) + [`mcp_config.json`](./mcp_config.json) + [`skills/danqing/SKILL.md`](./skills/danqing/SKILL.md)), a **16-tool MCP server** (`danqing-mcp` / `python -m danqing.mcp_server`), a **12-subcommand CLI** (`danqing recipes`, `plot`, `inspect`, `recolor`, `compile-layout`, `audit-table`, `audit-cross-modal`, `audit-manuscript`, `compile-manuscript`, `verify-cert`, `audit-visual`, `audit-vlm`), Matplotlib/`ggplot2` hooks, and a reusable GitHub CI Action ([`action.yml`](./action.yml)):
 
 ### 16 Deterministic MCP Tools (`danqing_mcp`)
 - **Figure & Style Engine**: `danqing_open_studio`, `danqing_inspect_figure`, `danqing_match_manuscript_palettes`, `danqing_recolor_figure` (`APCA >= 45`, `4 × 4 pt` micro-apertures, `/DqPT*` & `/DqDS*`, gated Rank-2 `O7` fluorescence LUT), `danqing_list_styles`, `danqing_list_palettes`, `danqing_app_preview`, `danqing_app_export`

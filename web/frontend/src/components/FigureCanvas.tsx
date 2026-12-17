@@ -272,7 +272,7 @@ export function FigureCanvas(): React.ReactElement | null {
     const toMarkKind = new Map<number, string>();
     const entityToCats = new Map<string, Set<number>>();
     if (figure) {
-      for (const entry of figure.categorical_lut) {
+      for (const entry of figure.categorical_lut ?? []) {
         toEntity.set(entry.cat_index, entry.entity_id);
         toPanel.set(entry.cat_index, entry.panel_id);
         toMarkKind.set(entry.cat_index, entry.mark_kind || "area");

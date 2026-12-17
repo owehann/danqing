@@ -10,6 +10,7 @@ import { useLayoutStudioStore } from "./layout/layoutStore";
 import { useStudioStore } from "./store";
 import { useTableStudioStore } from "./table/tableStore";
 
+const PlotWorkspace = lazy(() => import("./components/plot/PlotWorkspace"));
 const LayoutWorkspace = lazy(() => import("./components/layout/LayoutWorkspace"));
 const LayoutDialogs = lazy(() =>
   import("./components/layout/LayoutDialogs").then((m) => ({ default: m.LayoutDialogs })),
@@ -84,7 +85,10 @@ export function App(): React.ReactElement {
       e.preventDefault();
       const files = e.dataTransfer?.files;
       if (files && files.length > 0) {
-        if (useStudioStore.getState().studioMode === "layout") {
+        const curMode = useStudioStore.getState().studioMode;
+        if (curMode === "plot") {
+          window.dispatchEvent(new CustomEvent("danqing:plot-drop-file", { detail: files[0] }));
+        } else if (curMode === "layout") {
           void useLayoutStudioStore.getState().uploadLayoutFiles(files);
         } else {
           void uploadFile(files[0]);
@@ -301,25 +305,32 @@ export function App(): React.ReactElement {
         </a>
 
         {windowDragActive &&
-        ((studioMode === "layout" &&
-          (layoutPageMode === "editor" || layoutPageMode === "landing")) ||
+        (studioMode === "plot" ||
+          (studioMode === "layout" &&
+            (layoutPageMode === "editor" || layoutPageMode === "landing")) ||
           (studioMode === "table" &&
             (tablePageMode === "editor" || tablePageMode === "landing")) ||
           (studioMode === "figure" && pageMode === "editor")) ? (
           <div className="dq-drop-overlay">
             <div className="dq-drop-overlay__box">
-              {studioMode === "layout"
-                ? t("layoutStudio.canvas.dropOverlay")
-                : studioMode === "table"
-                  ? t("tableStudio.canvas.dropOverlay")
-                  : t("canvas.dropOverlay")}
+              {studioMode === "plot"
+                ? t("plotStudio.dropOverlay")
+                : studioMode === "layout"
+                  ? t("layoutStudio.canvas.dropOverlay")
+                  : studioMode === "table"
+                    ? t("tableStudio.canvas.dropOverlay")
+                    : t("canvas.dropOverlay")}
             </div>
           </div>
         ) : null}
 
         <TopBar />
 
-        {studioMode === "layout" ? (
+        {studioMode === "plot" ? (
+          <Suspense fallback={fallbackEl}>
+            <PlotWorkspace />
+          </Suspense>
+        ) : studioMode === "layout" ? (
           <>
             {layoutPageMode === "landing" ? (
               <LayoutLandingView />

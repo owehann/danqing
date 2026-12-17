@@ -23,7 +23,7 @@ def test_p11_version_and_exact_10_cli_subcommands() -> None:
     subparsers_action = next(
         a for a in parser._actions if getattr(a, "choices", None) is not None and isinstance(a.choices, dict)
     )
-    assert len(subparsers_action.choices) == 10
+    assert len(subparsers_action.choices) == 12
 
 
 def test_p11_fix6_median_font_floor_and_bold_ratio_live(tmp_path: Path) -> None:

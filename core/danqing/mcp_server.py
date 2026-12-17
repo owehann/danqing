@@ -519,6 +519,79 @@ TOOLS: list[dict[str, Any]] = [
             "required": ["target_path"],
         },
     },
+    {
+        "name": "danqing_recipes",
+        "description": (
+            "List, validate, or recommend Danqing's 29 verified upstream CNS publication plotting recipes "
+            "from tabular data columns (CSV/TSV/XLSX/Parquet) or biological intent."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "action": {"type": "string", "enum": ["list", "recommend", "validate"], "default": "list"},
+                "data_path": {"type": "string", "description": "Optional CSV/TSV/XLSX/Parquet path for action='recommend'."},
+                "intent": {"type": "string", "default": ""},
+                "category": {"type": "string", "default": ""},
+                "mode": {"type": "string", "enum": ["paper", "ppt"], "default": "paper"},
+                "top_k": {"type": "integer", "default": 6},
+            },
+        },
+    },
+    {
+        "name": "danqing_plot",
+        "description": (
+            "Render a publication-grade vector figure (PDF, SVG, 300 DPI PNG, .meta.json, and SHA-256 .canvas.json) "
+            "directly from CSV, TSV, XLSX, or Parquet using Danqing's 29 upstream CNS recipes, with optional Stage-2 recolor."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "data_path": {"type": "string", "description": "Input CSV, TSV, XLSX, or Parquet file path."},
+                "out_prefix": {"type": "string", "description": "Output prefix path (without extension)."},
+                "recipe_id": {"type": "string", "default": "auto"},
+                "mode": {"type": "string", "enum": ["paper", "ppt"], "default": "paper"},
+                "profile": {"type": "string", "enum": ["nature", "cell", "replicate", "semantic"], "default": "nature"},
+                "palette_id": {"type": "string", "default": ""},
+                "column_mapping": {"type": "object", "default": {}},
+                "title": {"type": "string", "default": ""},
+                "panel_tag": {"type": "string", "default": ""},
+                "transparent": {"type": "boolean", "default": False},
+                "auto_adapt": {"type": "boolean", "default": True},
+            },
+            "required": ["data_path", "out_prefix"],
+        },
+    },
+    {
+        "name": "danqing_audit_visual",
+        "description": (
+            "Run Danqing v3.0 visual hygiene, AST plotting audit (.py/.R), raster margin/luminance check, "
+            "and optional 100%% PNG .canvas.json SHA-256 provenance verification."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "scripts": {"type": "array", "items": {"type": "string"}, "default": []},
+                "images": {"type": "array", "items": {"type": "string"}, "default": []},
+                "figures_dir": {"type": "string", "default": ""},
+                "target_width_in": {"type": "number", "default": 9.2},
+            },
+        },
+    },
+    {
+        "name": "danqing_verify_bundle",
+        "description": (
+            "Verify that every PNG figure in a figures directory has a valid, untampered Danqing .canvas.json "
+            "whose output_sha256 matches the exact PNG bytes on disk (blocks PIL.paste spoofing and unverified plots)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "figures_dir": {"type": "string", "description": "Directory containing rendered PNG figures and .canvas.json manifests."},
+                "require_all": {"type": "boolean", "default": True},
+            },
+            "required": ["figures_dir"],
+        },
+    },
 ]
 
 
@@ -1364,6 +1437,76 @@ def execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             compile_fixes=(name == "danqing_compile_manuscript"),
             palette_id=str(args.get("palette_id") or "cns_harmony_lineage"),
             allow_fluorescence_lut=bool(args.get("allow_fluorescence_lut", False)),
+        )
+
+    if name == "danqing_recipes":
+        from .recipe_router import get_recipes_dir, load_recipe_index, route_recipes, validate_recipe_index
+        from .recipe_runner import inspect_tabular_file, list_recipes_catalog
+
+        action = str(args.get("action") or "list").strip().lower()
+        rdir = get_recipes_dir()
+        if action == "validate":
+            idx = load_recipe_index(rdir)
+            errs = validate_recipe_index(idx, recipes_dir=rdir, check_scripts_exist=True)
+            return {"status": "VALID" if not errs else "INVALID", "recipe_count": len(idx.get("recipes", [])), "errors": errs}
+        if action == "recommend":
+            dp = str(args.get("data_path") or "").strip()
+            if dp:
+                return inspect_tabular_file(
+                    dp,
+                    intent=str(args.get("intent") or ""),
+                    mode=str(args.get("mode") or "paper"),
+                    top_k=int(args.get("top_k", 6)),
+                    recipes_dir=rdir,
+                )
+            return {
+                "recommendations": route_recipes(
+                    intent=str(args.get("intent") or ""),
+                    mode=str(args.get("mode") or "paper"),
+                    top_k=int(args.get("top_k", 6)),
+                    recipes_dir=rdir,
+                )
+            }
+        items = list_recipes_catalog(
+            category=str(args.get("category") or ""),
+            search=str(args.get("intent") or ""),
+            recipes_dir=rdir,
+        )
+        return {"count": len(items), "recipes": items}
+
+    if name == "danqing_plot":
+        from .recipe_runner import run_recipe
+
+        return run_recipe(
+            data_path=str(args["data_path"]),
+            out_prefix=str(args["out_prefix"]),
+            recipe_id=str(args.get("recipe_id") or "auto"),
+            mode=str(args.get("mode") or "paper"),
+            profile=str(args.get("profile") or "nature"),
+            palette_id=str(args.get("palette_id") or "") or None,
+            column_mapping=args.get("column_mapping") or None,
+            title=str(args.get("title") or "") or None,
+            panel_tag=str(args.get("panel_tag") or "") or None,
+            transparent=bool(args.get("transparent", False)),
+            auto_adapt=bool(args.get("auto_adapt", True)),
+        )
+
+    if name == "danqing_audit_visual":
+        from .visual_hygiene import audit_visual_bundle
+
+        return audit_visual_bundle(
+            scripts=list(args.get("scripts") or []),
+            images=list(args.get("images") or []),
+            figures_dir=str(args.get("figures_dir") or "") or None,
+            target_width_in=float(args.get("target_width_in", 9.2)),
+        )
+
+    if name == "danqing_verify_bundle":
+        from .visual_hygiene import verify_figure_provenance_bundle
+
+        return verify_figure_provenance_bundle(
+            str(args["figures_dir"]),
+            require_all=bool(args.get("require_all", True)),
         )
 
     raise ValueError(f"Unknown tool: {name}")

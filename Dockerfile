@@ -30,7 +30,8 @@ WORKDIR /app
 
 COPY pyproject.toml README.md* ./
 COPY core/ ./core/
-RUN pip install --upgrade pip && pip install .
+COPY recipes/ ./recipes/
+RUN pip install --upgrade pip && pip install ".[recipes]"
 
 COPY web/backend/ ./web/backend/
 COPY bench/figures/ ./bench/figures/

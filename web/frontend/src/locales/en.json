@@ -344,6 +344,7 @@
       "closeStyleDrawer": "Close style drawer"
     },
     "mode": {
+      "plot": "Plot",
       "layout": "Layout",
       "figure": "Figure Color",
       "table": "Table"
@@ -1367,5 +1368,88 @@
       "psychophysicsBtn": "Blinded Psychophysics Lab"
     },
     "loadingStudio": "Loading studio…"
+  },
+  "plotStudio": {
+    "a11y": {
+      "catalogRegion": "Data and publication recipe catalog",
+      "canvasRegion": "Rendered figure preview",
+      "controlsRegion": "Editorial controls and export",
+      "categories": "Recipe categories"
+    },
+    "dropOverlay": "Drop CSV, TSV, XLSX, or Parquet data to plot",
+    "catalogTitle": "Data and Recipes",
+    "controlsTitle": "Style and Export",
+    "uploadBtn": "Upload data table",
+    "uploadFormats": "CSV, TSV, XLSX, or Parquet · Up to 20 MB",
+    "clearFile": "Remove uploaded file",
+    "fileDims": "{{rows}} rows × {{cols}} cols",
+    "autoAdaptLabel": "Auto-adapt messy or wide tables",
+    "searchPlaceholder": "Search 29 publication recipes…",
+    "categories": {
+      "all": "All",
+      "comparison": "Comparison",
+      "volcano": "Volcano",
+      "heatmap": "Heatmap",
+      "composite": "Composite",
+      "distribution": "Distribution",
+      "clinical": "Clinical",
+      "genomics": "Genomics",
+      "spatial": "Spatial"
+    },
+    "matchPct": "{{pct}}% match",
+    "welcomeTitle": "Raw data to publication-ready vector figures",
+    "welcomeTagline": "Upload CSV, TSV, Excel, or Parquet—or click any curated sample below—to render lossless Nature and Cell style vector charts with zero text collisions.",
+    "startersHeading": "Try a one-click sample dataset",
+    "starters": {
+      "butterfly_mirrored_bar": "Mirrored opposing pathway enrichment with direct labels",
+      "multi_group_banded_volcano": "Multi-cluster differential genes with ribbon bands",
+      "raincloud_diff": "Half-violin, mini-box, raw jitter points, and exact P value",
+      "oncoprint_clinical_trackstack": "Aligned multimodal tracks with clinical covariate strips"
+    },
+    "rendering": "Rendering lossless vector figure…",
+    "previewAlt": "Rendered publication figure: {{title}}",
+    "auditMinFont": "min {{pt}} pt",
+    "auditCollisions": "collisions: {{count}}",
+    "auditClipped": "clipped: {{count}}",
+    "adaptedBadge": "auto-adapted",
+    "zoomFit": "Fit to canvas",
+    "zoomFull": "Inspect at native size",
+    "modeLabel": "Target format",
+    "modePaper": "Paper Print",
+    "modePpt": "Slides 16:9",
+    "transparentLabel": "Transparent background PNG",
+    "profileLabel": "Editorial profile",
+    "profiles": {
+      "nature": "Nature Editorial (Autonomous)",
+      "cell": "Cell Editorial",
+      "replicate": "Strict 1:1 Fidelity",
+      "semantic": "Semantic (For Stage-2 Recolor)"
+    },
+    "recolorLabel": "Stage-2 palette recolor",
+    "recolorNone": "Keep profile colors",
+    "titleLabel": "Figure title",
+    "titlePlaceholder": "Optional main title",
+    "panelTagLabel": "Panel tag",
+    "panelTagPlaceholder": "a, b, c…",
+    "columnMappingLabel": "Column mapping",
+    "mapColumnAria": "Map column for {{key}}",
+    "autoColumnOption": "Auto-detect",
+    "optionalColumnOption": "None (optional)",
+    "renderBtn": "Generate publication figure",
+    "renderSampleBtn": "Render sample figure",
+    "exportHeading": "Export and Studio handoff",
+    "dlPdf": "Vector PDF",
+    "dlSvg": "Editable SVG",
+    "dlPng": "300 DPI PNG",
+    "dlMeta": "Audit JSON",
+    "handoffFigure": "Refine in Figure Color",
+    "handoffLayout": "Send to Layout Studio",
+    "errors": {
+      "catalogFailed": "Could not load the recipe catalog.",
+      "inspectFailed": "Could not inspect the uploaded data table.",
+      "renderFailed": "Could not render the figure. Check required column mapping.",
+      "handoffFailed": "Could not hand off the SVG to the target studio.",
+      "network": "Network request failed. Check that the local server is running."
+    }
   }
 }

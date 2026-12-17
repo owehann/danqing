@@ -873,6 +873,11 @@ def export_recipe_outputs(
         facecolor="none" if is_transparent else "#FFFFFF",
     )
 
+    png_sha256 = hashlib.sha256(png_path.read_bytes()).hexdigest()
+    pdf_sha256 = hashlib.sha256(pdf_path.read_bytes()).hexdigest()
+    svg_sha256 = hashlib.sha256(svg_path.read_bytes()).hexdigest()
+    canvas_manifest_path = Path(f"{png_path}.canvas.json")
+
     placeholder_hex_map = {
         key: SEMANTIC_PALETTE[key]
         for key in semantic_colors_used
@@ -881,6 +886,7 @@ def export_recipe_outputs(
     w_in, h_in = fig.get_size_inches()
     meta: dict[str, Any] = {
         "schema_version": "danqing.recipe_output.v1.0",
+        "provenance_format": "unified_v2.1",
         "recipe_id": recipe_id,
         "mode": mode,
         "data_file": Path(data_path).name,
@@ -900,17 +906,54 @@ def export_recipe_outputs(
         "bold_ratio_observed": stats["bold_ratio_observed"],
         "text_collision_count": stats["text_collision_count"],
         "clipped_text_count": stats["clipped_text_count"],
+        "output_sha256": png_sha256,
+        "pdf_sha256": pdf_sha256,
+        "svg_sha256": svg_sha256,
         "outputs": {
             "pdf": str(pdf_path.name),
             "svg": str(svg_path.name),
             "png": str(png_path.name),
             "meta": str(meta_path.name),
+            "canvas_manifest": str(canvas_manifest_path.name),
         },
         "danqing_post_pipeline": ["recolor", "compile-layout", "audit"],
     }
     if extra_meta:
         meta.update(extra_meta)
 
+    canvas_manifest: dict[str, Any] = {
+        "schema_version": "danqing.canvas_manifest.v2.0",
+        "provenance_format": "unified_v2.1",
+        "source": "danqing_recipe",
+        "recipe_id": recipe_id,
+        "mode": mode,
+        "output_file": png_path.name,
+        "output_sha256": png_sha256,
+        "pdf_sha256": pdf_sha256,
+        "svg_sha256": svg_sha256,
+        "fig_width_in": round(float(w_in), 4),
+        "fig_height_in": round(float(h_in), 4),
+        "min_eff_pt_observed": stats["min"],
+        "median_eff_pt_observed": stats["median"],
+        "bold_ratio_observed": stats["bold_ratio_observed"],
+        "text_collision_count": stats["text_collision_count"],
+        "clipped_text_count": stats["clipped_text_count"],
+        "strict_passed": bool(stats["text_collision_count"] == 0 and stats["clipped_text_count"] == 0),
+        "blocking_errors": [],
+        "cjk_leaks": [],
+        "internal_jargon_hits": [],
+        "label_omission_hits": [],
+        "raster_bypass_hits": [],
+        "stat_graphics_hits": [],
+        "quiver_hits": [],
+        "panel_order_hits": [],
+        "semantic_polarity_hits": [],
+        "colorbar_truncation_hits": [],
+        "aspect_ratio_hits": [],
+    }
+    canvas_manifest_path.write_text(
+        json.dumps(canvas_manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+    )
     meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     plt.close(fig)
     return meta

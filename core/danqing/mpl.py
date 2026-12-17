@@ -2417,8 +2417,99 @@ def extract_figure_canvas_manifest(
         else None
     )
 
+    # v3.0: Colorbar saturation/truncation without extend + extreme aspect-ratio guard
+    colorbar_truncation_hits: list[dict[str, Any]] = []
+    aspect_ratio_hits: list[dict[str, Any]] = []
+    try:
+        fig_bb_v3 = fig.bbox
+        fw_v3 = max(float(fig_bb_v3.width), 1.0)
+        fh_v3 = max(float(fig_bb_v3.height), 1.0)
+        for ax_i, ax in enumerate(fig.axes):
+            if not ax.get_visible():
+                continue
+            # 1. Colorbar truncation check on ScalarMappable children
+            mappables = list(getattr(ax, "images", [])) + list(getattr(ax, "collections", []))
+            for mp in mappables:
+                norm = getattr(mp, "norm", None)
+                arr_fn = getattr(mp, "get_array", None)
+                if norm is None or not callable(arr_fn):
+                    continue
+                vmin = getattr(norm, "vmin", None)
+                vmax = getattr(norm, "vmax", None)
+                if vmin is None or vmax is None:
+                    continue
+                try:
+                    raw_arr = arr_fn()
+                    if raw_arr is None:
+                        continue
+                    arr_np = np.asarray(raw_arr, dtype=float)
+                    finite_vals = arr_np[np.isfinite(arr_np)]
+                    if finite_vals.size == 0:
+                        continue
+                    lo_val = float(finite_vals.min())
+                    hi_val = float(finite_vals.max())
+                    cb = getattr(mp, "colorbar", None)
+                    ext_mode = str(getattr(cb, "extend", "neither") or "neither").lower() if cb is not None else "neither"
+                    over_hi = hi_val > float(vmax) + 1e-6 and ext_mode not in ("max", "both")
+                    under_lo = lo_val < float(vmin) - 1e-6 and ext_mode not in ("min", "both")
+                    if over_hi or under_lo:
+                        colorbar_truncation_hits.append(
+                            {
+                                "rule_code": "COLORBAR_CLIPPING_WITHOUT_EXTEND",
+                                "severity": "HIGH",
+                                "axes_index": ax_i,
+                                "vmin": round(float(vmin), 4),
+                                "vmax": round(float(vmax), 4),
+                                "data_min": round(lo_val, 4),
+                                "data_max": round(hi_val, 4),
+                                "extend": ext_mode,
+                                "detail": (
+                                    f"Axes {ax_i} color scale [{float(vmin):.3g}, {float(vmax):.3g}] silently clips "
+                                    f"data range [{lo_val:.3g}, {hi_val:.3g}] without colorbar extend='max'/'min'/'both'"
+                                ),
+                            }
+                        )
+                except Exception:
+                    pass
+            # 2. Extreme panel aspect-ratio check on primary data axes (exclude thin colorbars/strips & polar)
+            if getattr(ax, "name", "") == "polar":
+                continue
+            pos = ax.get_position()
+            if float(pos.width) < 0.08 or float(pos.height) < 0.08:
+                continue
+            # Exclude colorbar axes
+            if getattr(ax, "_colorbar", None) is not None or str(ax.get_label() or "").startswith("<colorbar"):
+                continue
+            has_data = bool(
+                getattr(ax, "lines", [])
+                or getattr(ax, "collections", [])
+                or getattr(ax, "patches", [])
+                or getattr(ax, "images", [])
+            )
+            if not has_data:
+                continue
+            ax_bb = ax.get_window_extent(renderer=renderer)
+            if float(ax_bb.width) > 10.0 and float(ax_bb.height) > 10.0:
+                asp = float(ax_bb.width) / float(ax_bb.height)
+                if asp < 0.25 or asp > 4.8:
+                    aspect_ratio_hits.append(
+                        {
+                            "rule_code": "EXTREME_PANEL_ASPECT_RATIO",
+                            "severity": "HIGH",
+                            "axes_index": ax_i,
+                            "aspect_ratio": round(asp, 3),
+                            "detail": (
+                                f"Axes {ax_i} has extreme aspect ratio W:H = {asp:.2f} "
+                                f"(outside readable publication range [0.25, 4.80])"
+                            ),
+                        }
+                    )
+    except Exception:
+        pass
+
     manifest: dict[str, Any] = {
         "schema_version": "danqing.canvas_manifest.v2.0",
+        "provenance_format": "unified_v2.1",
         "interlock_level": "p10_zero_tolerance",
         "slide_num": slide_num,
         "fig_width_in": round(fig_w_in, 4),
@@ -2445,6 +2536,8 @@ def extract_figure_canvas_manifest(
         "quiver_hits": quiver_hits,
         "panel_order_hits": panel_order_hits,
         "semantic_polarity_hits": semantic_polarity_hits,
+        "colorbar_truncation_hits": colorbar_truncation_hits,
+        "aspect_ratio_hits": aspect_ratio_hits,
     }
     if nomenclature_report is not None:
         manifest["nomenclature_report"] = nomenclature_report
@@ -2556,6 +2649,8 @@ def savefig_verified(
             "quiver_hits",
             "panel_order_hits",
             "semantic_polarity_hits",
+            "colorbar_truncation_hits",
+            "aspect_ratio_hits",
         ):
             for p10_hit in manifest.get(hit_key) or []:
                 blocking_errors.append(
@@ -2595,6 +2690,10 @@ def savefig_verified(
 
     out_p.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_p, **savefig_kwargs)
+    if out_p.exists():
+        manifest["output_file"] = out_p.name
+        manifest["output_sha256"] = hashlib.sha256(out_p.read_bytes()).hexdigest()
+        manifest["manifest_sha256"] = _canonical_manifest_sha256(manifest)
     if write_manifest:
         manifest_path = Path(f"{out_p}.canvas.json")
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

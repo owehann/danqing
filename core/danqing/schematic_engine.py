@@ -367,6 +367,7 @@ def generate_entity_sprite(
     mock_image_fn: Callable[[str, str], bytes] | None = None,
     mock_verify_fn: Callable[[bytes], dict[str, Any]] | None = None,
     timeout_s: float = 60.0,
+    strict_no_glyph_fallback: bool = False,
 ) -> dict[str, Any]:
     """Generate a matted 256x256 zero-text RGBA biological sprite via Gemini Image API + vision check."""
     base_prompt = (
@@ -485,10 +486,17 @@ def generate_entity_sprite(
         out_p.write_bytes(raw_bytes)
         png_path = str(out_p)
 
+    degraded = source_kind == "deterministic_vector_glyph"
+    if strict_no_glyph_fallback and degraded:
+        raise RuntimeError(
+            f"GLYPH_FALLBACK_BLOCKED_IN_STRICT_MODE: entity '{entity_label}' degraded to deterministic_vector_glyph (status={status})"
+        )
+
     return {
         "entity_label": entity_label,
         "entity_type": entity_type,
         "source_kind": source_kind,
+        "degraded_glyph": degraded,
         "status": status,
         "cached": cached,
         "verified_zero_text": verified_zero_text,

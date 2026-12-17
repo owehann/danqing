@@ -185,7 +185,9 @@ export function TopBar(): React.ReactElement {
   };
 
   const handleBrandClick = (): void => {
-    if (studioMode === "layout") {
+    if (studioMode === "plot") {
+      window.dispatchEvent(new CustomEvent("danqing:plot-reset"));
+    } else if (studioMode === "layout") {
       goToLayoutLanding();
     } else if (studioMode === "table") {
       goToTableLanding();
@@ -489,6 +491,14 @@ export function TopBar(): React.ReactElement {
           aria-label={t("tableStudio.a11y.modeSwitcher")}
         >
           <div className="dq-mode-switch" role="group">
+            <button
+              type="button"
+              className="dq-mode-switch__btn"
+              aria-pressed={studioMode === "plot"}
+              onClick={() => setStudioMode("plot")}
+            >
+              <span>{t("tableStudio.mode.plot")}</span>
+            </button>
             <button
               type="button"
               className="dq-mode-switch__btn"
