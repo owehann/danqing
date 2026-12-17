@@ -132,9 +132,46 @@ def test_v3_mcp_tools_schematic_flag_and_skill_budget(tmp_path: Path) -> None:
 
     rec_res = execute_tool("danqing_recipes", {"action": "validate"})
     assert rec_res["status"] == "VALID"
-    assert rec_res["recipe_count"] == 29
+    assert rec_res["recipe_count"] == 31
+
+    # v3.1 UNKNOWN_DANQING_RECIPE_ID whitelist guard (CLI, runner, MCP)
+    chk_bad = execute_tool("danqing_recipes", {"action": "check_ids", "recipe_ids": ["forest_plot", "dual_track_paired_forest"]})
+    assert chk_bad["valid"] is False
+    assert chk_bad["unknown_ids"] == ["forest_plot"]
+    assert chk_bad["errors"][0]["code"] == "UNKNOWN_DANQING_RECIPE_ID"
+
+    from danqing.cli import main as danqing_cli_main
+    from danqing.recipe_runner import RecipeRunError, run_recipe
+
+    assert danqing_cli_main(["recipes", "--check-ids", "forest_plot", "--json"]) == 1
+    assert danqing_cli_main(["recipes", "--check-ids", "dual_track_paired_forest", "decision_roadmap_matrix", "--json"]) == 0
 
     csv_p, _ = ensure_sample_dataset("raincloud_diff")
+    with pytest.raises(RecipeRunError) as exc_info:
+        run_recipe(data_path=csv_p, out_prefix=tmp_path / "bad_rec", recipe_id="forest_plot")
+    assert exc_info.value.code == "UNKNOWN_DANQING_RECIPE_ID"
+
+    # v3.1 New recipes render cleanly in paper & ppt modes with intact SHA-256 provenance and pass audit-visual
+    for new_rid in ("dual_track_paired_forest", "decision_roadmap_matrix"):
+        s_csv, s_cfg = ensure_sample_dataset(new_rid)
+        for m in ("paper", "ppt"):
+            sub_dir = tmp_path / f"{new_rid}_{m}"
+            sub_dir.mkdir(parents=True, exist_ok=True)
+            res_new = run_recipe(
+                data_path=s_csv,
+                config_path=s_cfg,
+                out_prefix=sub_dir / new_rid,
+                recipe_id=new_rid,
+                mode=m,
+            )
+            assert res_new["ok"] is True
+            prov = verify_figure_provenance_bundle(sub_dir)
+            assert prov["passed"] is True, prov
+            from danqing.visual_hygiene import audit_visual_bundle
+
+            av_new = audit_visual_bundle(figures_dir=str(sub_dir))
+            assert av_new["passed"] is True, av_new
+
     plot_res = execute_tool(
         "danqing_plot",
         {"data_path": str(csv_p), "out_prefix": str(tmp_path / "mcp_rc"), "recipe_id": "raincloud_diff"},

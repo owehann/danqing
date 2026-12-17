@@ -78,6 +78,10 @@ STAT_TYPE_TO_RECIPE: dict[str, str] = {
     "bulk_sc_allele_trackstack": "multi_assay_mutation_trackstack",
     "stacked_compartment_trajectory": "stacked_compartment_trajectory_heatmap",
     "multi_region_pseudotime_bands": "stacked_compartment_trajectory_heatmap",
+    "dual_track_forest": "dual_track_paired_forest",
+    "paired_forest_ablation": "dual_track_paired_forest",
+    "decision_roadmap": "decision_roadmap_matrix",
+    "wetlab_decision_matrix": "decision_roadmap_matrix",
 }
 
 _HEX_RE = re.compile(r"^#[0-9A-Fa-f]{6}$")
@@ -115,6 +119,52 @@ def get_recipes_dir() -> Path:
     if (plugin_candidate / "index.json").exists():
         return plugin_candidate
     return repo_candidate
+
+
+def validate_recipe_ids(
+    recipe_ids: Sequence[str],
+    *,
+    recipes_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Fail-closed whitelist check that every recipe_id exists in recipes/index.json."""
+    import difflib
+
+    idx = load_recipe_index(recipes_dir)
+    valid_ids = sorted(str(r["recipe_id"]) for r in idx.get("recipes", []) if r.get("recipe_id"))
+    valid_set = set(valid_ids)
+    unknown: list[str] = []
+    suggestions: dict[str, list[str]] = {}
+    errors: list[dict[str, Any]] = []
+
+    for raw in recipe_ids:
+        rid = str(raw or "").strip()
+        if not rid or rid == "auto":
+            continue
+        if rid not in valid_set:
+            unknown.append(rid)
+            close = difflib.get_close_matches(rid, valid_ids, n=3, cutoff=0.35)
+            if not close:
+                toks = [t for t in rid.lower().split("_") if len(t) >= 3]
+                close = [v for v in valid_ids if any(t in v.lower() for t in toks)][:3]
+            suggestions[rid] = close
+            hint = f" Closest valid IDs: {close}" if close else ""
+            errors.append(
+                {
+                    "code": "UNKNOWN_DANQING_RECIPE_ID",
+                    "severity": "CRITICAL",
+                    "recipe_id": rid,
+                    "suggestions": close,
+                    "detail": f"Recipe ID '{rid}' is not registered in recipes/index.json.{hint}",
+                }
+            )
+    return {
+        "valid": len(unknown) == 0,
+        "checked_count": len([r for r in recipe_ids if str(r or "").strip()]),
+        "registered_count": len(valid_ids),
+        "unknown_ids": unknown,
+        "suggestions": suggestions,
+        "errors": errors,
+    }
 
 
 def load_recipe_index(recipes_dir: Path | None = None) -> dict[str, Any]:

@@ -535,6 +535,42 @@
       "semantic_colors_used": ["up_highlight", "down_highlight", "accent_1", "accent_2"],
       "danqing_post_pipeline": ["recolor", "compile-layout", "audit"],
       "verified": true
+    },
+    {
+      "recipe_id": "dual_track_paired_forest",
+      "title": "双轨并排森林/哑铃图 (Dual-Track Paired Forest Plot)",
+      "tier": "P1-CNS",
+      "category": "clinical",
+      "replaces": ["单轨森林图", "隐藏敏感性对照的柱状图", "forest_plot"],
+      "triggers": ["双轨敏感性森林图", "不扣有丝分裂 vs 加扣有丝分裂对照", "dual-track paired forest", "unadjusted vs adjusted forest", "HKSJ small-k forest"],
+      "statistical_intents": ["dual_track_forest", "paired_forest_ablation"],
+      "required_columns": ["label", "est_a", "ci_low_a", "ci_high_a", "fdr_a", "est_b", "ci_low_b", "ci_high_b", "fdr_b"],
+      "optional_columns": ["group", "hksj_flag", "n_units"],
+      "language": "python",
+      "script_path": "recipes/clinical/dual_track_paired_forest.py",
+      "supported_modes": ["paper", "ppt"],
+      "default_aspect": { "paper": "8.8x5.0", "ppt": "10.0x5.625" },
+      "semantic_colors_used": ["up_highlight", "down_highlight", "neutral_bg"],
+      "danqing_post_pipeline": ["recolor", "compile-layout", "audit"],
+      "verified": true
+    },
+    {
+      "recipe_id": "decision_roadmap_matrix",
+      "title": "纯矢量双臂实验分叉决策矩阵 (Pure-Vector Decision Roadmap Matrix)",
+      "tier": "P1-CNS",
+      "category": "composite",
+      "replaces": ["纯文字卡片总结页", "栅格降级示意图", "text-card roadmap"],
+      "triggers": ["双臂湿实验决策矩阵", "实验分叉与证伪判据路线图", "decision roadmap matrix", "wet-lab go-nogo workflow"],
+      "statistical_intents": ["decision_roadmap", "wetlab_decision_matrix"],
+      "required_columns": ["arm", "stage", "model_system", "assay", "primary_readout", "decision_rule"],
+      "optional_columns": ["priority", "status", "citation"],
+      "language": "python",
+      "script_path": "recipes/composite/decision_roadmap_matrix.py",
+      "supported_modes": ["paper", "ppt"],
+      "default_aspect": { "paper": "9.6x4.8", "ppt": "10.0x5.4" },
+      "semantic_colors_used": ["up_highlight", "down_highlight", "accent_1", "accent_3"],
+      "danqing_post_pipeline": ["recolor", "compile-layout", "audit"],
+      "verified": true
     }
   ]
 }

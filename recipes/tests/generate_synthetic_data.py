@@ -882,6 +882,62 @@ def generate_all_stress_datasets(out_dir: str | Path, seed: int = 20261216) -> d
         },
     )
 
+    # 30. dual_track_paired_forest
+    df_dtf = pd.DataFrame(
+        {
+            "label": [
+                "HBV-HCC Proteome: EPHB4 vs PAK4",
+                "HBV-HCC Proteome: EPHB4 vs CAD",
+                "HBV-HCC Proteome: CAD vs POLD1",
+                "CPTAC 11-Cancer: CAD vs POLD3",
+                "CPTAC 11-Cancer: CAD pS1859 vs POLD3 pS307",
+                "HBV-HCC Phospho: CAD pS1859 vs POLD3 pS413",
+            ],
+            "est_a": [0.43, -0.07, 0.29, 0.21, 0.10, 0.24],
+            "ci_low_a": [0.29, -0.22, 0.14, 0.11, 0.02, 0.07],
+            "ci_high_a": [0.55, 0.09, 0.43, 0.30, 0.18, 0.39],
+            "fdr_a": [1.6e-7, 0.51, 0.0013, 4.6e-5, 0.057, 0.043],
+            "est_b": [0.39, -0.05, 0.22, 0.09, 0.04, 0.25],
+            "ci_low_b": [0.25, -0.20, 0.06, -0.01, -0.04, 0.08],
+            "ci_high_b": [0.51, 0.11, 0.37, 0.19, 0.12, 0.40],
+            "fdr_b": [2.1e-6, 0.62, 0.012, 0.14, 0.48, 0.032],
+            "hksj_flag": [False, False, False, False, True, False],
+            "n_units": [160, 160, 160, 1186, 4, 135],
+        }
+    )
+    _save(
+        "dual_track_paired_forest",
+        df_dtf,
+        {
+            "title": "Dual-Track Pan-Cancer Mediation Sensitivity Forest",
+            "subtitle": "Track A (No-Mitotic) vs Track B (With-Mitotic) partial correlations with 95% CI",
+            "xlabel": "Partial correlation r (95% CI)",
+            "track_a_label": "Track A (No-Mitotic)",
+            "track_b_label": "Track B (With-Mitotic)",
+        },
+    )
+
+    # 31. decision_roadmap_matrix
+    df_drm = pd.DataFrame(
+        {
+            "arm": ["Arm 1: Vascular-Syncytial", "Arm 2A: Nucleotide Supply", "Arm 2B: Replication Fidelity"],
+            "stage": ["Phase 1 Co-Culture", "Phase 1 Synchronized", "Phase 2 Rescue"],
+            "model_system": ["3D Chorion Assembloid", "CRC / LUAD / HCC (RO-3306)", "TMB-High Isogenic Panel"],
+            "assay": ["EPHB4 vs EFNB2 Contact", "CAD S1859A/E +/- Uridine", "PALA / DHODH + dNTP Rescue"],
+            "primary_readout": ["Endothelial Branching & Lacuna", "45S pre-rRNA & Chromatin POLD4/3", "dNTP Pool & Replication Fork Stress"],
+            "decision_rule": ["Go if trans-EFNB2 restores branching", "Go if Uridine rescues POLD switch", "Go if TMB-High selective IC50 < 2x"],
+            "priority": ["High (P0)", "High (P0)", "Medium (P1)"],
+        }
+    )
+    _save(
+        "decision_roadmap_matrix",
+        df_drm,
+        {
+            "title": "Two-Arm Experimental Decision & Falsification Roadmap",
+            "subtitle": "Pure-vector go/no-go validation plan separating vascular vs metabolic tracks",
+        },
+    )
+
     return manifest
 
 

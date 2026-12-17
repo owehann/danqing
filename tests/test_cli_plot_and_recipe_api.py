@@ -19,13 +19,13 @@ def test_cli_recipes_list_and_validate(capsys: pytest.CaptureFixture[str]) -> No
     assert rc_val == 0
     val_out = json.loads(capsys.readouterr().out)
     assert val_out["status"] == "VALID"
-    assert val_out["recipe_count"] == 29
+    assert val_out["recipe_count"] == 31
     assert val_out["errors"] == []
 
     rc_list = cli_main(["recipes", "--list", "--json"])
     assert rc_list == 0
     list_out = json.loads(capsys.readouterr().out)
-    assert list_out["count"] == 29
+    assert list_out["count"] == 31
     ids = {r["recipe_id"] for r in list_out["recipes"]}
     assert "butterfly_mirrored_bar" in ids
     assert "multi_assay_mutation_trackstack" in ids
@@ -157,8 +157,8 @@ def test_api_recipes_catalog_inspect_render_and_security(tmp_path: Path) -> None
     r_cat = client.get("/api/v2/recipes")
     assert r_cat.status_code == 200
     cat_body = r_cat.json()
-    assert cat_body["count"] == 29
-    assert len(cat_body["recipes"]) == 29
+    assert cat_body["count"] == 31
+    assert len(cat_body["recipes"]) == 31
     assert "comparison" in cat_body["categories"]
 
     # 2. Inspect sample dataset

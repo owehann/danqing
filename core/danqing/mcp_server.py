@@ -1440,11 +1440,14 @@ def execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         )
 
     if name == "danqing_recipes":
-        from .recipe_router import get_recipes_dir, load_recipe_index, route_recipes, validate_recipe_index
+        from .recipe_router import get_recipes_dir, load_recipe_index, route_recipes, validate_recipe_ids, validate_recipe_index
         from .recipe_runner import inspect_tabular_file, list_recipes_catalog
 
         action = str(args.get("action") or "list").strip().lower()
         rdir = get_recipes_dir()
+        if action == "check_ids":
+            rids = [str(x) for x in (args.get("recipe_ids") or [])]
+            return validate_recipe_ids(rids, recipes_dir=rdir)
         if action == "validate":
             idx = load_recipe_index(rdir)
             errs = validate_recipe_index(idx, recipes_dir=rdir, check_scripts_exist=True)

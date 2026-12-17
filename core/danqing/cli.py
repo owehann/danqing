@@ -160,6 +160,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rec_cat = sub.add_parser("recipes", help="List, validate, or recommend upstream CNS publication plotting recipes")
     p_rec_cat.add_argument("--list", action="store_true", help="List all registered recipes (default)")
     p_rec_cat.add_argument("--validate", action="store_true", help="Validate recipes/index.json and verify all scripts exist")
+    p_rec_cat.add_argument("--check-ids", nargs="+", default=None, dest="check_ids", help="Fail-closed whitelist check that every recipe_id exists in recipes/index.json")
     p_rec_cat.add_argument("--recommend", default="", dest="recommend_path", help="Inspect a CSV/TSV/XLSX/Parquet file and rank matching recipes")
     p_rec_cat.add_argument("--query", "--intent", default="", dest="intent", help="Free-text biological intent or chart goal")
     p_rec_cat.add_argument("--category", default="", help="Filter by category (comparison, volcano, heatmap, composite, distribution, clinical, genomics, spatial)")
@@ -472,6 +473,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if ns.command == "recipes":
         rdir = get_recipes_dir()
+        if getattr(ns, "check_ids", None):
+            from .recipe_router import validate_recipe_ids
+
+            chk = validate_recipe_ids(ns.check_ids, recipes_dir=rdir)
+            if ns.json:
+                print(json.dumps(chk, ensure_ascii=False, indent=2))
+            else:
+                print(f"[{'VALID' if chk['valid'] else 'INVALID'}] checked {len(ns.check_ids)} recipe_id(s)")
+                for err in chk["errors"]:
+                    print(f"  - {err['code']}: {err['detail']}", file=sys.stderr)
+            return 0 if chk["valid"] else 1
         if ns.validate:
             idx = load_recipe_index(rdir)
             errs = validate_recipe_index(idx, recipes_dir=rdir, check_scripts_exist=True)

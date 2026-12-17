@@ -483,8 +483,9 @@ def run_recipe(
         if effective_recipe_id != "auto":
             if effective_recipe_id not in by_id:
                 raise RecipeRunError(
-                    "INVALID_RECIPE",
-                    f"Unknown recipe_id '{effective_recipe_id}'. Run `danqing recipes --list` to see valid recipes.",
+                    "UNKNOWN_DANQING_RECIPE_ID",
+                    f"UNKNOWN_DANQING_RECIPE_ID: '{effective_recipe_id}' is not registered in recipes/index.json. "
+                    f"Run `danqing recipes --list` to see valid recipes.",
                 )
             effective_csv = normalize_data_to_csv(src_path, work_dir)
         else:
