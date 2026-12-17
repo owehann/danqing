@@ -305,7 +305,7 @@ def _try_gemini_selection(
     element_labels: list[str],
     brief: str,
 ) -> list[dict[str, Any]] | None:
-    """Ask Gemini 2.5 Flash to pick the 3 most comfortable, fitting palettes from verified candidates."""
+    """Ask Gemini 4 Hydrogen to pick the 3 most comfortable, fitting palettes from verified candidates."""
     if not api_key or not candidates:
         return None
 
@@ -338,7 +338,7 @@ def _try_gemini_selection(
 
     url = (
         "https://generativelanguage.googleapis.com/v1beta/models/"
-        f"gemini-2.5-flash:generateContent?key={api_key}"
+        f"gemini-4-hydrogen:generateContent?key={api_key}"
     )
     body = json.dumps(
         {
