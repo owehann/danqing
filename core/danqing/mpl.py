@@ -254,8 +254,23 @@ def bind_claim(
     ci_high: float | None = None,
     null_value: float = 0.0,
     row_index: int | None = None,
+    discovery_direction: str = "",
+    status_label: str = "",
+    preregistered_role: str = "",
+    cutpoint_id: str = "",
+    cutpoint_method: str = "",
+    cutpoint_value: float | str | None = None,
+    cohort: str = "",
+    subject_group_map_sha256: str = "",
+    cutpoint_disclosed: bool = False,
+    entity_label: str = "",
+    source_entity: str = "",
+    source_compartment: str = "",
+    purity_fraction: float | None = None,
+    test_type: str = "",
+    normalization_axis: str = "",
 ) -> dict[str, Any]:
-    """Attach a traceable ClaimHandle to a Matplotlib Axes for `danqing.canvas_manifest.v2.0` (P10/P12)."""
+    """Attach a traceable ClaimHandle to a Matplotlib Axes for `danqing.canvas_manifest.v2.0` (P10/P12/v3.2)."""
     handles = getattr(ax, "_danqing_claim_handles", None)
     if not isinstance(handles, list):
         handles = []
@@ -276,6 +291,21 @@ def bind_claim(
         "ci_high": float(ci_high) if ci_high is not None else None,
         "null_value": float(null_value),
         "row_index": int(row_index) if row_index is not None else None,
+        "discovery_direction": str(discovery_direction),
+        "status_label": str(status_label),
+        "preregistered_role": str(preregistered_role),
+        "cutpoint_id": str(cutpoint_id),
+        "cutpoint_method": str(cutpoint_method),
+        "cutpoint_value": cutpoint_value,
+        "cohort": str(cohort),
+        "subject_group_map_sha256": str(subject_group_map_sha256),
+        "cutpoint_disclosed": bool(cutpoint_disclosed),
+        "entity_label": str(entity_label),
+        "source_entity": str(source_entity),
+        "source_compartment": str(source_compartment),
+        "purity_fraction": float(purity_fraction) if purity_fraction is not None else None,
+        "test_type": str(test_type),
+        "normalization_axis": str(normalization_axis),
     }
     handles.append(handle)
     return handle
@@ -1653,6 +1683,290 @@ def extract_figure_canvas_manifest(
                     }
                 )
 
+        # v3.2.0 Live Graphic Semantic Honesty Checks on ClaimHandles & Axes
+        _v32_confirm_re = re.compile(
+            r"(?i)\b(?:confirm(?:ed|s|ing)?|validat(?:ed|es|ing)?|replicat(?:ed|es|ing)?|concordant|reproduced)\b"
+        )
+        _v32_opp_re = re.compile(
+            r"(?i)(?:\bopp\.?\b|\bopposite\b|\brevers\w*|\binvert\w*|\brefut\w*|\bdiscordant\b|\bnot\s+confirm)"
+        )
+        _v32_neg_ctrl_re = re.compile(
+            r"(?i)(?:\(\s*ctrl\s*\)|\bneg(?:ative)?\.?\s*ctrl\b|\bnegative\s+control\b|\bspecificity\s+control\b|\bnull\s+control\b)"
+        )
+        _v32_prereg_primary_re = re.compile(
+            r"(?i)(?:\bprimary\b|\bfamily[_ -]?a\b|\bexpected_sign\b|\bsecondary\b|\bendpoint\b|\btarget\b|\bheadline\b)"
+        )
+        _v32_pure_lbl_re = re.compile(r"(?i)(?:\b(?:pure|purified|sorted|isolated|homogeneous)\b|\b[a-z0-9+-]+-only\b)")
+        ax_combined_v32 = " | ".join(ax_strings)
+
+        def _norm_metric_fam_v32(raw_m: str) -> str:
+            lm = str(raw_m or "").strip().lower()
+            if not lm:
+                return ""
+            if any(k in lm for k in ("spearman", "pearson", "rho", "corr")):
+                return "CORRELATION"
+            if any(k in lm for k in ("hedges", "cohen", "smd", "effect_g", "d_g")) or lm in {"g", "d"}:
+                return "EFFECT_DG"
+            if any(k in lm for k in ("hazard", "cox")) or lm == "hr":
+                return "HAZARD_RATIO"
+            if any(k in lm for k in ("odds",)) or lm == "or":
+                return "ODDS_RATIO"
+            if "log2fc" in lm or "log2_fc" in lm or "lfc" in lm:
+                return "LOG2FC"
+            if "auroc" in lm or "auc" in lm:
+                return "AUROC"
+            if "nes" == lm or "gsea" in lm:
+                return "NES"
+            if "z_score" in lm or "zscore" in lm:
+                return "Z_SCORE"
+            return ""
+
+        claim_metric_fams: set[str] = set()
+        for ch in ax_claims:
+            cid_v32 = str(ch.get("claim_id") or "")
+            val_v32 = ch.get("value")
+            null_v32 = float(ch.get("null_value") if ch.get("null_value") is not None else 0.0)
+            st_lbl = str(ch.get("status_label") or "").strip()
+            ch_lbl = str(ch.get("label") or "").strip()
+            disc_dir = str(ch.get("discovery_direction") or ch.get("direction") or "").strip()
+
+            # 1) OPPOSITE_POLARITY_PAINTED_AS_CONFIRMED
+            if disc_dir and val_v32 is not None:
+                exp_s = _polarity_sign(disc_dir)
+                obs_s = 1 if float(val_v32) > null_v32 + 1e-12 else (-1 if float(val_v32) < null_v32 - 1e-12 else 0)
+                if exp_s != 0 and obs_s != 0 and exp_s != obs_s:
+                    joined_lbl = f"{st_lbl} {ch_lbl}"
+                    if _v32_confirm_re.search(joined_lbl) and not _v32_opp_re.search(joined_lbl):
+                        semantic_polarity_hits.append(
+                            {
+                                "rule_code": "OPPOSITE_POLARITY_PAINTED_AS_CONFIRMED",
+                                "severity": "CRITICAL",
+                                "ax_index": ax_index,
+                                "claim_id": cid_v32,
+                                "detail": (
+                                    f"Axes[{ax_index}] claim '{cid_v32}' has opposite polarity "
+                                    f"(expected='{disc_dir}', value={val_v32}) yet is labeled '{joined_lbl.strip()}' "
+                                    "without explicit 'opp.' disclosure."
+                                ),
+                            }
+                        )
+
+            # 2) RETROACTIVE_CONTROL_HARKING
+            prereg_role = str(ch.get("preregistered_role") or "").strip()
+            if prereg_role and _v32_prereg_primary_re.search(prereg_role):
+                if _v32_neg_ctrl_re.search(f"{st_lbl} {ch_lbl}"):
+                    semantic_polarity_hits.append(
+                        {
+                            "rule_code": "RETROACTIVE_CONTROL_HARKING",
+                            "severity": "CRITICAL",
+                            "ax_index": ax_index,
+                            "claim_id": cid_v32,
+                            "detail": (
+                                f"Axes[{ax_index}] preregistered '{prereg_role}' claim '{cid_v32}' "
+                                f"retroactively relabeled as control ('{ch_lbl or st_lbl}')."
+                            ),
+                        }
+                    )
+
+            # 3) MIXED_METRIC_ON_SAME_AXIS (including correlation CI > 1.0 or < -1.0)
+            mfam = _norm_metric_fam_v32(str(ch.get("test_type") or ch.get("metric") or ""))
+            if mfam:
+                claim_metric_fams.add(mfam)
+                if mfam == "CORRELATION":
+                    c_lo = ch.get("ci_low")
+                    c_hi = ch.get("ci_high")
+                    if (c_lo is not None and float(c_lo) < -1.001) or (c_hi is not None and float(c_hi) > 1.001):
+                        stat_graphics_hits.append(
+                            {
+                                "rule_code": "MIXED_METRIC_ON_SAME_AXIS",
+                                "severity": "CRITICAL",
+                                "ax_index": ax_index,
+                                "claim_id": cid_v32,
+                                "detail": (
+                                    f"Axes[{ax_index}] correlation claim '{cid_v32}' has impossible CI "
+                                    f"[{c_lo}, {c_hi}] outside [-1, +1] (wrong SE/metric formula)."
+                                ),
+                            }
+                        )
+
+            # 4) LABEL_ENTITY_PURITY_MISMATCH
+            src_ent = str(ch.get("source_entity") or "").strip()
+            disp_ent = str(ch.get("entity_label") or ch_lbl or "").strip()
+            if src_ent and re.search(r"(?i)(?:^|_|\b)mixed(?:$|_|\b)", src_ent) and disp_ent and not re.search(r"(?i)(?:^|_|\b)mixed(?:$|_|\b)", disp_ent):
+                semantic_polarity_hits.append(
+                    {
+                        "rule_code": "LABEL_ENTITY_PURITY_MISMATCH",
+                        "severity": "CRITICAL",
+                        "ax_index": ax_index,
+                        "claim_id": cid_v32,
+                        "detail": (
+                            f"Axes[{ax_index}] source entity '{src_ent}' contains 'Mixed' but is renamed to "
+                            f"pure label '{disp_ent}' omitting 'Mixed'."
+                        ),
+                    }
+                )
+            pur_f = ch.get("purity_fraction")
+            src_comp = str(ch.get("source_compartment") or "").strip().lower()
+            if (pur_f is not None and float(pur_f) < 0.70) or src_comp in {"bulk", "whole_tissue", "mixed", "unfractionated", "all_cells"}:
+                if _v32_pure_lbl_re.search(f"{disp_ent} {ax_title_txt}") and not re.search(r"(?i)(?:mixed|bulk|purity)", f"{disp_ent} {ax_title_txt}"):
+                    semantic_polarity_hits.append(
+                        {
+                            "rule_code": "LABEL_ENTITY_PURITY_MISMATCH",
+                            "severity": "CRITICAL",
+                            "ax_index": ax_index,
+                            "claim_id": cid_v32,
+                            "detail": (
+                                f"Axes[{ax_index}] low-purity/mixed entity (purity={pur_f}, source='{src_comp}') "
+                                f"is labeled as pure '{disp_ent or ax_title_txt}'."
+                            ),
+                        }
+                    )
+
+        if len(claim_metric_fams) >= 2:
+            stat_graphics_hits.append(
+                {
+                    "rule_code": "MIXED_METRIC_ON_SAME_AXIS",
+                    "severity": "CRITICAL",
+                    "ax_index": ax_index,
+                    "metrics": sorted(claim_metric_fams),
+                    "detail": (
+                        f"Axes[{ax_index}] mixes incompatible Test_Type/metric families "
+                        f"{sorted(claim_metric_fams)} on the same axis."
+                    ),
+                }
+            )
+
+        # 5) LEGEND_COUNT_VS_PLOTTED_MARKERS_MISMATCH (HIGH)
+        leg_obj_v32 = ax.get_legend()
+        if leg_obj_v32 is not None and leg_obj_v32.get_visible():
+            leg_handles_v32 = getattr(leg_obj_v32, "legend_handles", None) or getattr(leg_obj_v32, "legendHandles", []) or []
+            leg_texts_v32 = [t.get_text().strip() for t in leg_obj_v32.get_texts()]
+            # Collect plotted scatter points grouped by RGB color (only for discrete scatter plots <=200 pts)
+            sc_color_counts: list[tuple[tuple[float, float, float], int, str]] = []
+            for coll in getattr(ax, "collections", []):
+                if not coll.get_visible():
+                    continue
+                offs_fn = getattr(coll, "get_offsets", None)
+                if not callable(offs_fn):
+                    continue
+                try:
+                    offs = np.asarray(offs_fn(), dtype=float)
+                except Exception:
+                    continue
+                if offs.ndim != 2 or offs.shape[0] == 0 or offs.shape[0] > 200:
+                    continue
+                fcs = getattr(coll, "get_facecolors", lambda: [])()
+                lbl_c = str(coll.get_label() or "").strip()
+                if len(fcs) == 1:
+                    rgb_t = (float(fcs[0][0]), float(fcs[0][1]), float(fcs[0][2]))
+                    sc_color_counts.append((rgb_t, int(offs.shape[0]), lbl_c))
+                elif len(fcs) == offs.shape[0]:
+                    # Per-point colored scatter: bucket by quantized RGB
+                    buckets: dict[tuple[int, int, int], tuple[tuple[float, float, float], int]] = {}
+                    for pt_c in fcs:
+                        rgb_t = (float(pt_c[0]), float(pt_c[1]), float(pt_c[2]))
+                        key_q = (int(round(rgb_t[0] * 20)), int(round(rgb_t[1] * 20)), int(round(rgb_t[2] * 20)))
+                        prev_rgb, prev_n = buckets.get(key_q, (rgb_t, 0))
+                        buckets[key_q] = (prev_rgb, prev_n + 1)
+                    for rgb_t, cnt_b in buckets.values():
+                        sc_color_counts.append((rgb_t, cnt_b, lbl_c))
+
+            if sc_color_counts:
+                for lh, lt in zip(leg_handles_v32, leg_texts_v32):
+                    m_cnt = re.search(r"\(\s*(\d+)\s*/\s*\d+\s*\)|\(\s*n\s*=\s*(\d+)\s*\)", lt, re.IGNORECASE)
+                    if not m_cnt:
+                        continue
+                    stated_n = int(m_cnt.group(1) or m_cnt.group(2))
+                    lh_rgba = None
+                    for attr_c in ("get_markerfacecolor", "get_facecolor", "get_color"):
+                        fn_c = getattr(lh, attr_c, None)
+                        if callable(fn_c):
+                            try:
+                                raw_c = fn_c()
+                                if isinstance(raw_c, np.ndarray) and raw_c.ndim == 2 and raw_c.shape[0] > 0:
+                                    raw_c = raw_c[0]
+                                lh_rgba = _to_rgba_tuple(raw_c)
+                                if lh_rgba is not None:
+                                    break
+                            except Exception:
+                                pass
+                    if lh_rgba is None:
+                        continue
+                    lh_rgb = lh_rgba[:3]
+                    matched_n = 0
+                    for rgb_t, cnt_b, lbl_c in sc_color_counts:
+                        dist = math.sqrt(sum((a - b) ** 2 for a, b in zip(lh_rgb, rgb_t)))
+                        if dist <= 0.14 or (lbl_c and lbl_c == lt):
+                            matched_n += cnt_b
+                    if matched_n > 0 and matched_n != stated_n:
+                        stat_graphics_hits.append(
+                            {
+                                "rule_code": "LEGEND_COUNT_VS_PLOTTED_MARKERS_MISMATCH",
+                                "severity": "HIGH",
+                                "ax_index": ax_index,
+                                "legend_label": lt,
+                                "stated_count": stated_n,
+                                "plotted_count": matched_n,
+                                "detail": (
+                                    f"Axes[{ax_index}] legend '{lt}' states count={stated_n} "
+                                    f"but {matched_n} plotted marker(s) match its semantic color."
+                                ),
+                            }
+                        )
+
+        # 6) SPARSE_MAIN_DIRECTORY_PANEL (HIGH): >40% empty/NaN matrix cells OR large text-only directory card
+        if not getattr(ax, "_danqing_schematic_ok", False) and not getattr(ax, "_danqing_sparse_matrix_ok", False):
+            # (a) Sparse 2D heatmap/matrix (>40% NaN/masked cells on >=6 cells)
+            for mp_s in list(getattr(ax, "images", [])) + list(getattr(ax, "collections", [])):
+                arr_fn_s = getattr(mp_s, "get_array", None)
+                if not callable(arr_fn_s):
+                    continue
+                try:
+                    raw_s = arr_fn_s()
+                    if raw_s is None:
+                        continue
+                    # Check masked array or 2D float NaNs
+                    if np.ma.isMaskedArray(raw_s):
+                        total_cells = int(raw_s.size)
+                        if total_cells >= 6 and raw_s.ndim >= 2:
+                            mask_arr = np.ma.getmaskarray(raw_s)
+                            data_arr = np.asarray(raw_s.data, dtype=float)
+                            blank_n = int(np.sum(mask_arr | ~np.isfinite(data_arr)))
+                            blank_frac = blank_n / float(total_cells)
+                            if blank_frac > 0.40:
+                                stat_graphics_hits.append(
+                                    {
+                                        "rule_code": "SPARSE_MAIN_DIRECTORY_PANEL",
+                                        "severity": "HIGH",
+                                        "ax_index": ax_index,
+                                        "blank_fraction": round(blank_frac, 4),
+                                        "detail": (
+                                            f"Axes[{ax_index}] matrix panel has {blank_n}/{total_cells} "
+                                            f"({blank_frac * 100:.1f}% > 40%) blank/NaN cells; demote to Extended Data Table."
+                                        ),
+                                    }
+                                )
+                    else:
+                        arr_f = np.asarray(raw_s, dtype=float)
+                        if arr_f.ndim >= 2 and arr_f.size >= 6:
+                            blank_n = int(np.sum(~np.isfinite(arr_f)))
+                            blank_frac = blank_n / float(arr_f.size)
+                            if blank_frac > 0.40:
+                                stat_graphics_hits.append(
+                                    {
+                                        "rule_code": "SPARSE_MAIN_DIRECTORY_PANEL",
+                                        "severity": "HIGH",
+                                        "ax_index": ax_index,
+                                        "blank_fraction": round(blank_frac, 4),
+                                        "detail": (
+                                            f"Axes[{ax_index}] matrix panel has {blank_n}/{arr_f.size} "
+                                            f"({blank_frac * 100:.1f}% > 40%) blank/NaN cells; demote to Extended Data Table."
+                                        ),
+                                    }
+                                )
+                except Exception:
+                    pass
+
         ax_pos = ax.get_position()
         ax_disp_bb = ax.get_window_extent(renderer)
         ax_bb_tuple = (
@@ -2383,6 +2697,63 @@ def extract_figure_canvas_manifest(
                         }
                     )
 
+    # v3.2.0: Build panel_layout, axes_centers, cutpoint_records & intra-figure cutpoint switch check
+    panel_layout: list[dict[str, Any]] = []
+    axes_centers: dict[str, list[float]] = {}
+    for rec in main_axes_records:
+        cx = round(0.5 * (float(rec["x0"]) + float(rec["x1"])), 4)
+        cy = round(0.5 * (float(rec["y0"]) + float(rec["y1"])), 4)
+        w_r = round(float(rec["x1"]) - float(rec["x0"]), 4)
+        h_r = round(float(rec["y1"]) - float(rec["y0"]), 4)
+        tag_k = str(rec["tag"]) if rec.get("tag") is not None else f"ax_{rec['ax_index']}"
+        ax_ref = fig.axes[rec["ax_index"]] if rec["ax_index"] < len(fig.axes) else None
+        title_s = str(ax_ref.get_title() or "").strip() if ax_ref is not None else ""
+        panel_layout.append(
+            {
+                "ax_index": rec["ax_index"],
+                "tag": rec.get("tag"),
+                "x0": round(float(rec["x0"]), 4),
+                "y0": round(float(rec["y0"]), 4),
+                "x1": round(float(rec["x1"]), 4),
+                "y1": round(float(rec["y1"]), 4),
+                "cx": cx,
+                "cy": cy,
+                "width": w_r,
+                "height": h_r,
+                "area_fraction": round(w_r * h_r, 4),
+                "h_region": "left" if cx < 0.38 else ("right" if cx > 0.62 else "center"),
+                "v_region": "bottom" if cy < 0.38 else ("top" if cy > 0.62 else "middle"),
+                "title": title_s,
+            }
+        )
+        axes_centers[tag_k] = [cx, cy]
+
+    cutpoint_records: list[dict[str, Any]] = []
+    tag_by_ax_idx = {r["ax_index"]: r.get("tag") for r in main_axes_records}
+    for ax_g in axes_geometries:
+        ax_i_g = ax_g.get("ax_index")
+        ptag = tag_by_ax_idx.get(ax_i_g) or f"ax_{ax_i_g}"
+        for ch in ax_g.get("claim_handles") or []:
+            if any(ch.get(k) for k in ("cutpoint_id", "cutpoint_method", "cutpoint_value", "subject_group_map_sha256")):
+                cutpoint_records.append(
+                    {
+                        "ax_index": ax_i_g,
+                        "panel_tag": ptag,
+                        "cohort": str(ch.get("cohort") or ""),
+                        "metric": str(ch.get("metric") or ""),
+                        "cutpoint_id": str(ch.get("cutpoint_id") or ""),
+                        "cutpoint_method": str(ch.get("cutpoint_method") or ""),
+                        "cutpoint_value": ch.get("cutpoint_value"),
+                        "subject_group_map_sha256": str(ch.get("subject_group_map_sha256") or ""),
+                        "disclosed": bool(ch.get("cutpoint_disclosed")),
+                    }
+                )
+    if len(cutpoint_records) >= 2:
+        from .evidence_shield import audit_cutpoint_consistency
+
+        for cp_hit in audit_cutpoint_consistency(cutpoint_records, source_name="figure"):
+            stat_graphics_hits.append(cp_hit)
+
     eff_pts = [e["eff_pt"] for e in entries if e["eff_pt"] > 0]
     min_eff_pt = round(min(eff_pts), 3) if eff_pts else None
     median_eff_pt = round(statistics.median(eff_pts), 3) if eff_pts else None
@@ -2417,9 +2788,10 @@ def extract_figure_canvas_manifest(
         else None
     )
 
-    # v3.0: Colorbar saturation/truncation without extend + extreme aspect-ratio guard
+    # v3.0 + v3.2: Colorbar saturation/truncation, axis/direction mismatch & extreme aspect-ratio guard
     colorbar_truncation_hits: list[dict[str, Any]] = []
     aspect_ratio_hits: list[dict[str, Any]] = []
+    colorbar_metadata: list[dict[str, Any]] = []
     try:
         fig_bb_v3 = fig.bbox
         fw_v3 = max(float(fig_bb_v3.width), 1.0)
@@ -2427,8 +2799,13 @@ def extract_figure_canvas_manifest(
         for ax_i, ax in enumerate(fig.axes):
             if not ax.get_visible():
                 continue
-            # 1. Colorbar truncation check on ScalarMappable children
+            # 1. Colorbar truncation & axis-direction check on ScalarMappable children
             mappables = list(getattr(ax, "images", [])) + list(getattr(ax, "collections", []))
+            ax_norm_axes = {
+                str(ch.get("normalization_axis") or "").strip().lower()
+                for ch in (getattr(ax, "_danqing_claim_handles", None) or [])
+                if str(ch.get("normalization_axis") or "").strip()
+            }
             for mp in mappables:
                 norm = getattr(mp, "norm", None)
                 arr_fn = getattr(mp, "get_array", None)
@@ -2439,6 +2816,66 @@ def extract_figure_canvas_manifest(
                 if vmin is None or vmax is None:
                     continue
                 try:
+                    cb = getattr(mp, "colorbar", None)
+                    if cb is not None and getattr(cb, "ax", None) is not None:
+                        cb_ax = cb.ax
+                        orient = str(getattr(cb, "orientation", "vertical") or "vertical").lower()
+                        is_inv = bool(cb_ax.yaxis_inverted() if orient == "vertical" else cb_ax.xaxis_inverted())
+                        cb_lbl = " ".join(
+                            s
+                            for s in (
+                                str(cb_ax.get_ylabel() or "").strip(),
+                                str(cb_ax.get_xlabel() or "").strip(),
+                                str(cb_ax.get_title() or "").strip(),
+                            )
+                            if s
+                        )
+                        colorbar_metadata.append(
+                            {
+                                "parent_ax_index": ax_i,
+                                "orientation": orient,
+                                "vmin": round(float(vmin), 4),
+                                "vmax": round(float(vmax), 4),
+                                "is_inverted": is_inv,
+                                "label": cb_lbl,
+                                "normalization_axis": sorted(ax_norm_axes)[0] if ax_norm_axes else "",
+                            }
+                        )
+                        if is_inv and not re.search(r"(?i)(?:invert|revers)", cb_lbl) and not getattr(cb_ax, "_danqing_inverted_cbar_ok", False):
+                            stat_graphics_hits.append(
+                                {
+                                    "rule_code": "COLORBAR_AXIS_DIRECTION_MISMATCH",
+                                    "severity": "HIGH",
+                                    "ax_index": ax_i,
+                                    "detail": f"Axes[{ax_i}] colorbar ({orient}) has inverted axis without explicit disclosure.",
+                                }
+                            )
+                        if ax_norm_axes and cb_lbl:
+                            norm_dir = sorted(ax_norm_axes)[0]
+                            if norm_dir in {"col", "column", "axis0", "0"} and re.search(r"(?i)\brow[\s_-]*z[- ]?score\b", cb_lbl):
+                                stat_graphics_hits.append(
+                                    {
+                                        "rule_code": "COLORBAR_AXIS_DIRECTION_MISMATCH",
+                                        "severity": "HIGH",
+                                        "ax_index": ax_i,
+                                        "detail": (
+                                            f"Axes[{ax_i}] data is column-standardized ('{norm_dir}') "
+                                            f"but colorbar label says '{cb_lbl}'."
+                                        ),
+                                    }
+                                )
+                            elif norm_dir in {"row", "axis1", "1"} and re.search(r"(?i)\bcol(?:umn)?[\s_-]*z[- ]?score\b", cb_lbl):
+                                stat_graphics_hits.append(
+                                    {
+                                        "rule_code": "COLORBAR_AXIS_DIRECTION_MISMATCH",
+                                        "severity": "HIGH",
+                                        "ax_index": ax_i,
+                                        "detail": (
+                                            f"Axes[{ax_i}] data is row-standardized ('{norm_dir}') "
+                                            f"but colorbar label says '{cb_lbl}'."
+                                        ),
+                                    }
+                                )
                     raw_arr = arr_fn()
                     if raw_arr is None:
                         continue
@@ -2448,7 +2885,6 @@ def extract_figure_canvas_manifest(
                         continue
                     lo_val = float(finite_vals.min())
                     hi_val = float(finite_vals.max())
-                    cb = getattr(mp, "colorbar", None)
                     ext_mode = str(getattr(cb, "extend", "neither") or "neither").lower() if cb is not None else "neither"
                     over_hi = hi_val > float(vmax) + 1e-6 and ext_mode not in ("max", "both")
                     under_lo = lo_val < float(vmin) - 1e-6 and ext_mode not in ("min", "both")
@@ -2528,6 +2964,10 @@ def extract_figure_canvas_manifest(
         "species_ortholog_hits": species_ortholog_hits,
         "collision_report": collision_report,
         "axes_geometries": axes_geometries,
+        "panel_layout": panel_layout,
+        "axes_centers": axes_centers,
+        "cutpoint_records": cutpoint_records,
+        "colorbar_metadata": colorbar_metadata,
         "clipping_hits": clipping_hits,
         "claim_handles": all_claim_handles,
         "label_omission_hits": label_omission_hits,

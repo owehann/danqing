@@ -921,6 +921,39 @@ def export_recipe_outputs(
     if extra_meta:
         meta.update(extra_meta)
 
+    panel_layout: list[dict[str, Any]] = []
+    axes_centers: dict[str, list[float]] = {}
+    for ax_idx, ax in enumerate(fig.get_axes()):
+        if not ax.get_visible():
+            continue
+        if getattr(ax, "_colorbar", None) is not None or str(ax.get_label() or "").startswith("<colorbar"):
+            continue
+        pos = ax.get_position()
+        if float(pos.width) < 0.04 or float(pos.height) < 0.04:
+            continue
+        cx = round(0.5 * (float(pos.x0) + float(pos.x1)), 4)
+        cy = round(0.5 * (float(pos.y0) + float(pos.y1)), 4)
+        tag = f"ax_{ax_idx}"
+        panel_layout.append(
+            {
+                "ax_index": ax_idx,
+                "tag": tag,
+                "x0": round(float(pos.x0), 4),
+                "y0": round(float(pos.y0), 4),
+                "x1": round(float(pos.x1), 4),
+                "y1": round(float(pos.y1), 4),
+                "cx": cx,
+                "cy": cy,
+                "width": round(float(pos.width), 4),
+                "height": round(float(pos.height), 4),
+                "area_fraction": round(float(pos.width) * float(pos.height), 4),
+                "h_region": "left" if cx < 0.38 else ("right" if cx > 0.62 else "center"),
+                "v_region": "bottom" if cy < 0.38 else ("top" if cy > 0.62 else "middle"),
+                "title": str(ax.get_title() or "").strip(),
+            }
+        )
+        axes_centers[tag] = [cx, cy]
+
     canvas_manifest: dict[str, Any] = {
         "schema_version": "danqing.canvas_manifest.v2.0",
         "provenance_format": "unified_v2.1",
@@ -940,6 +973,10 @@ def export_recipe_outputs(
         "clipped_text_count": stats["clipped_text_count"],
         "strict_passed": bool(stats["text_collision_count"] == 0 and stats["clipped_text_count"] == 0),
         "blocking_errors": [],
+        "panel_layout": panel_layout,
+        "axes_centers": axes_centers,
+        "cutpoint_records": [],
+        "colorbar_metadata": [],
         "cjk_leaks": [],
         "internal_jargon_hits": [],
         "label_omission_hits": [],

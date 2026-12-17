@@ -2161,3 +2161,27 @@ def audit_source_data_figure_roundtrip(
         },
     }
 
+
+def audit_cross_panel_canvas_manifests(
+    canvas_manifests: Sequence[dict[str, Any]],
+) -> dict[str, Any]:
+    """Cross-panel & cross-figure audit over Danqing .canvas.json manifests (v3.2.0)."""
+    from .evidence_shield import audit_cutpoint_consistency
+
+    all_cp: list[dict[str, Any]] = []
+    for idx, m in enumerate(canvas_manifests):
+        if not isinstance(m, dict):
+            continue
+        src = str(m.get("output_file") or f"figure_{idx + 1}")
+        for rec in m.get("cutpoint_records") or []:
+            if isinstance(rec, dict):
+                all_cp.append({**rec, "file": rec.get("file") or src})
+    hits = audit_cutpoint_consistency(all_cp, source_name="cross_panel_canvas_bundle")
+    return {
+        "status": "CLEAN" if not hits else "CONTRADICTIONS_DETECTED",
+        "passed": len(hits) == 0,
+        "cutpoint_records_checked": len(all_cp),
+        "findings": hits,
+    }
+
+

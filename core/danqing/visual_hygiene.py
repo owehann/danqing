@@ -1982,6 +1982,33 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                     }
                 )
                 break
+            # v3.2.0 expanded single-axis metric collision check (e.g. Spearman rho vs Hedges' g)
+            _exp_metric_pats = (
+                ("CORRELATION", re.compile(r"(?i)\b(?:spearman|pearson)\b|\brho\s*=|\bρ\s*=")),
+                ("EFFECT_DG", re.compile(r"(?i)\b(?:hedges'?s?\s*g|cohen'?s?\s*d)\b")),
+                ("HAZARD_RATIO", re.compile(r"(?i)\b(?:hazard\s*ratio|hr)\b")),
+                ("LOG2FC", re.compile(r"(?i)\blog2\s*_?\s*fc\b")),
+                ("AUROC", re.compile(r"(?i)\bauroc\b")),
+                ("NES", re.compile(r"\bNES\b")),
+            )
+            exp_fams: dict[str, int] = {}
+            for t_ln, t_s in grp_texts:
+                for mf_k, mf_rx in _exp_metric_pats:
+                    if mf_rx.search(t_s) and mf_k not in exp_fams:
+                        exp_fams[mf_k] = t_ln
+            if len(exp_fams) >= 2:
+                findings.append(
+                    {
+                        "rule_code": "MIXED_METRIC_ON_SAME_AXIS",
+                        "severity": "CRITICAL",
+                        "line": min(exp_fams.values()),
+                        "file": p.name,
+                        "detail": (
+                            f"Incompatible metric types {sorted(exp_fams.keys())} mixed on {recv} {grp_name}{scope_tag}"
+                        ),
+                    }
+                )
+                break
 
         if st["twinx_line"] is not None:
             findings.append(
@@ -2144,6 +2171,107 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                 "detail": sp_hit["detail"],
             }
         )
+
+    # v3.2.0 Static Graphic Semantic Honesty & Hygiene Checks (Python AST / source)
+    # 1) HARDCODED_SYNTHETIC_SE_FORMULA (CRITICAL)
+    if "# EMPIRICAL_SE_VERIFIED:" not in src and "# SIMULATION_ONLY:" not in src:
+        _se_var_rx = re.compile(r"(?i)^(?:se|sem|std_err|stderr|yerr|xerr|ci_err|ci_half|err)$|(?:_se|_sem|_stderr|_yerr|_xerr)$")
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                tgt_names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+                if any(_se_var_rx.match(tn) for tn in tgt_names):
+                    rhs_src = ast.unparse(node.value) if hasattr(ast, "unparse") else ""
+                    # Catch np.sqrt(<const> + <var>**2 / <const>) or <const> * abs(val) or abs(val)/1.96
+                    is_synth_sqrt = bool(
+                        re.search(
+                            r"sqrt\s*\(\s*(?:\d+(?:\.\d+)?|\d+(?:\.\d+)?\s*/\s*\([^)]+\))\s*\+\s*[^)]*\*\*\s*2\s*/\s*\d+(?:\.\d+)?\s*\)",
+                            rhs_src,
+                        )
+                    )
+                    is_prop_mock = bool(
+                        re.search(r"^(?:0?\.\d+\s*\*\s*(?:abs\s*\(|np\.abs\s*\()?\w+|(?:abs\s*\(|np\.abs\s*\()?\w+\)?\s*\*\s*0?\.\d+)$", rhs_src)
+                    ) and not re.search(r"(?i)(?:ci_hi|ci_lo|upper|lower|sd|std)", rhs_src)
+                    is_backcalc_z = bool(re.search(r"/\s*(?:1\.96|1\.645|2\.576|norm\.ppf|norm\.isf)\b", rhs_src)) and not re.search(
+                        r"(?i)(?:ci_hi|ci_lo|upper|lower|3\.92|2\s*\*\s*1\.96)", rhs_src
+                    )
+                    if is_synth_sqrt or is_prop_mock or is_backcalc_z:
+                        findings.append(
+                            {
+                                "rule_code": "HARDCODED_SYNTHETIC_SE_FORMULA",
+                                "severity": "CRITICAL",
+                                "line": getattr(node, "lineno", 1),
+                                "file": p.name,
+                                "detail": (
+                                    f"Synthetic hardcoded SE formula '{tgt_names[0]} = {rhs_src}' lacks empirical "
+                                    "CI or dynamic N1/N2 columns from TSV (use TSV CI/SE or real N1/N2)."
+                                ),
+                            }
+                        )
+
+    # 2) RETROACTIVE_CONTROL_HARKING (CRITICAL)
+    if "# PREREGISTERED_NEGATIVE_CONTROL:" not in src:
+        m_hark = re.search(
+            r"(?i)(?:if\s+[^\n]*(?:p_?val|pval|fdr|padj|q_?val)\s*>=?\s*0\.05[^\n]*[\r\n]+[^\n]*(?:\(\s*ctrl\s*\)|negative\s+control|specificity\s+control)"
+            r"|(?:np\.where\s*\([^)]*(?:p_?val|pval|fdr|padj|q_?val)\s*>=?\s*0\.05[^)]*(?:\(\s*ctrl\s*\)|negative\s+control|specificity\s+control)))",
+            src,
+        )
+        if m_hark:
+            ln_h = src[: m_hark.start()].count("\n") + 1
+            findings.append(
+                {
+                    "rule_code": "RETROACTIVE_CONTROL_HARKING",
+                    "severity": "CRITICAL",
+                    "line": ln_h,
+                    "file": p.name,
+                    "detail": "Conditional relabeling of non-significant feature (p/FDR >= 0.05) as negative/specificity control.",
+                }
+            )
+
+    # 3) LABEL_ENTITY_PURITY_MISMATCH (CRITICAL): renaming a 'Mixed' cluster key to a label omitting 'Mixed'
+    if "# ENTITY_PURITY_VERIFIED:" not in src:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Dict):
+                for k_n, v_n in zip(node.keys, node.values):
+                    if isinstance(k_n, ast.Constant) and isinstance(k_n.value, str) and isinstance(v_n, ast.Constant) and isinstance(v_n.value, str):
+                        if re.search(r"(?i)(?:^|_|\b)mixed(?:$|_|\b)", k_n.value) and not re.search(r"(?i)mixed", v_n.value):
+                            findings.append(
+                                {
+                                    "rule_code": "LABEL_ENTITY_PURITY_MISMATCH",
+                                    "severity": "CRITICAL",
+                                    "line": getattr(k_n, "lineno", 1),
+                                    "file": p.name,
+                                    "detail": (
+                                        f"Source cluster '{k_n.value}' contains 'Mixed' but is mapped to "
+                                        f"pure display label '{v_n.value}' omitting 'Mixed'."
+                                    ),
+                                }
+                            )
+
+    # 4) COLORBAR_AXIS_DIRECTION_MISMATCH (HIGH): column Z-score labeled 'Row Z-score' (or vice versa) or inverted cbar
+    if "# COLORBAR_AXIS_VERIFIED:" not in src:
+        has_col_z = bool(re.search(r"(?i)(?:zscore\s*\([^)]*axis\s*=\s*0|\.mean\s*\(\s*axis\s*=\s*0\s*\)|\.std\s*\(\s*axis\s*=\s*0\s*\))", src))
+        has_row_z = bool(re.search(r"(?i)(?:zscore\s*\([^)]*axis\s*=\s*1|\.mean\s*\(\s*axis\s*=\s*1\s*\)|\.std\s*\(\s*axis\s*=\s*1\s*\))", src))
+        for s_ln, s_txt in plot_strings:
+            if has_col_z and not has_row_z and re.search(r"(?i)\brow[\s_-]*z[- ]?score\b", s_txt):
+                findings.append(
+                    {
+                        "rule_code": "COLORBAR_AXIS_DIRECTION_MISMATCH",
+                        "severity": "HIGH",
+                        "line": s_ln,
+                        "file": p.name,
+                        "detail": f"Column-wise Z-score (axis=0) contradicts colorbar/axis label '{s_txt}'.",
+                    }
+                )
+            elif has_row_z and not has_col_z and re.search(r"(?i)\bcol(?:umn)?[\s_-]*z[- ]?score\b", s_txt):
+                findings.append(
+                    {
+                        "rule_code": "COLORBAR_AXIS_DIRECTION_MISMATCH",
+                        "severity": "HIGH",
+                        "line": s_ln,
+                        "file": p.name,
+                        "detail": f"Row-wise Z-score (axis=1) contradicts colorbar/axis label '{s_txt}'.",
+                    }
+                )
 
     passed = len(findings) == 0
     return {
@@ -3629,6 +3757,7 @@ def verify_figure_provenance_bundle(
     )
     verified_count = 0
     seen_row_hashes: dict[str, str] = {}
+    all_bundle_cutpoints: list[dict[str, Any]] = []
     hit_keys = (
         "label_omission_hits",
         "raster_bypass_hits",
@@ -3709,10 +3838,12 @@ def verify_figure_provenance_bundle(
             hits = mdata.get(hk) or []
             if isinstance(hits, list) and hits:
                 png_ok = False
+                first_h = hits[0]
+                sev = str(first_h.get("severity", "CRITICAL")) if isinstance(first_h, dict) else "CRITICAL"
                 findings.append(
                     {
-                        "rule_code": str(hits[0].get("rule_code", hk.upper())) if isinstance(hits[0], dict) else hk.upper(),
-                        "severity": "CRITICAL",
+                        "rule_code": str(first_h.get("rule_code", hk.upper())) if isinstance(first_h, dict) else hk.upper(),
+                        "severity": sev,
                         "line": 1,
                         "file": png.name,
                         "detail": f"Canvas manifest contains {len(hits)} live hit(s) in {hk}",
@@ -3734,8 +3865,26 @@ def verify_figure_provenance_bundle(
             else:
                 seen_row_hashes[rh] = png.name
 
+        for cp_rec in mdata.get("cutpoint_records") or []:
+            if isinstance(cp_rec, dict):
+                all_bundle_cutpoints.append({**cp_rec, "file": png.name})
+
         if png_ok:
             verified_count += 1
+
+    if len(all_bundle_cutpoints) >= 2:
+        from .evidence_shield import audit_cutpoint_consistency
+
+        for cp_hit in audit_cutpoint_consistency(all_bundle_cutpoints, source_name=fdir.name):
+            findings.append(
+                {
+                    "rule_code": cp_hit["rule_code"],
+                    "severity": cp_hit["severity"],
+                    "line": 1,
+                    "file": str(cp_hit.get("file") or fdir.name),
+                    "detail": cp_hit["detail"],
+                }
+            )
 
     passed = len(findings) == 0
     return {

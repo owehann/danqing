@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import re
 from collections import defaultdict
 from dataclasses import dataclass
 from typing import Any, Iterable, Sequence
@@ -542,3 +543,161 @@ def apply_bijective_fluorescence_lut(rgb01: np.ndarray) -> np.ndarray:
     R, G, B = lin[..., 0], lin[..., 1], lin[..., 2]
     out_lin = np.stack([R, G, np.clip(R + 0.0 * B, 0.0, 1.0)], axis=-1)
     return _linear_rgb_to_srgb(out_lin)
+
+
+# ---------------------------------------------------------------------------
+# Danqing v3.2.0 Graphic Semantic Honesty Oracles
+# ---------------------------------------------------------------------------
+_CONFIRMED_LABEL_RE = re.compile(
+    r"(?i)\b(?:confirm(?:ed|s|ing)?|validat(?:ed|es|ing)?|replicat(?:ed|es|ing)?|concordant|reproduced)\b"
+)
+_OPPOSITE_DISCLOSURE_RE = re.compile(
+    r"(?i)(?:\bopp\.?\b|\bopposite\b|\breversed?\b|\binverted?\b|\brefuted\b|\bdiscordant\b|\bnot\s+confirmed\b)"
+)
+_POSITIVE_CONFIRM_COLOR_RE = re.compile(
+    r"(?i)(?:^green$|^#009e73$|^#2a9d8f$|^#1b9e77$|^#2ca02c$|^#16a34a$|^#10b981$|^#22c55e$|^#2b59c3$|^#1f77b4$|^blue$|^teal$|^emerald$)"
+)
+_NEG_CONTROL_LABEL_RE = re.compile(
+    r"(?i)(?:\(\s*ctrl\s*\)|\bneg(?:ative)?\.?\s*ctrl\b|\bnegative\s+control\b|\bspecificity\s+control\b|\bnull\s+control\b|\bexpected\s+null\b)"
+)
+_PREREG_PRIMARY_ROLE_RE = re.compile(
+    r"(?i)(?:\bprimary\b|\bfamily[_ -]?a\b|\bheadline\b|\bexpected_sign\b|\bpreregistered\b|\bdiscovery_primary\b)"
+)
+
+
+def audit_table_polarity_and_control_honesty(
+    rows: list[dict[str, Any]],
+    *,
+    plot_labels: dict[str, str] | None = None,
+    plot_colors: dict[str, str] | None = None,
+    source_name: str = "table",
+) -> list[dict[str, Any]]:
+    """Verify upstream Expected_Sign / Sign_Match / Verdict / Role against plotted labels & colors."""
+    findings: list[dict[str, Any]] = []
+    p_labels = plot_labels or {}
+    p_colors = plot_colors or {}
+
+    for idx, raw_row in enumerate(rows, start=2):
+        low = {str(k).strip().lower(): v for k, v in raw_row.items() if k is not None}
+        feat = str(
+            low.get("feature")
+            or low.get("gene")
+            or low.get("biomarker")
+            or low.get("marker")
+            or low.get("axis")
+            or low.get("signature")
+            or low.get("name")
+            or f"row_{idx}"
+        ).strip()
+        sign_match = str(low.get("sign_match") or "").strip().lower()
+        verdict = str(low.get("verdict") or low.get("final_verdict") or low.get("status") or "").strip()
+        role = str(low.get("role") or low.get("family") or low.get("hypothesis_family") or low.get("tier") or "").strip()
+        exp_sign_raw = low.get("expected_sign")
+        eff_raw = (
+            low.get("effect")
+            if low.get("effect") is not None
+            else low.get("pooled_hedges_g", low.get("hedges_g", low.get("beta", low.get("log2fc", low.get("rho")))))
+        )
+        is_opposite = False
+        if sign_match in {"false", "0", "no", "f", "mismatch", "opposite"}:
+            is_opposite = True
+        if re.search(r"(?i)refuted_opposite|opposite_sign|sign_mismatch|inverted", verdict):
+            is_opposite = True
+        try:
+            if exp_sign_raw is not None and eff_raw is not None:
+                es = float(exp_sign_raw)
+                ef = float(eff_raw)
+                if es != 0.0 and ef != 0.0 and (es * ef < 0.0):
+                    is_opposite = True
+        except (TypeError, ValueError):
+            pass
+
+        plbl = str(p_labels.get(feat, low.get("plot_label", "")) or "").strip()
+        pcol = str(p_colors.get(feat, low.get("plot_color", "")) or "").strip()
+
+        if is_opposite:
+            painted_confirmed = bool(_CONFIRMED_LABEL_RE.search(plbl) and not _OPPOSITE_DISCLOSURE_RE.search(plbl))
+            painted_pos_col = bool(pcol and _POSITIVE_CONFIRM_COLOR_RE.match(pcol) and not _OPPOSITE_DISCLOSURE_RE.search(plbl))
+            if painted_confirmed or painted_pos_col:
+                findings.append(
+                    {
+                        "rule_code": "OPPOSITE_POLARITY_PAINTED_AS_CONFIRMED",
+                        "severity": "CRITICAL",
+                        "line": idx,
+                        "file": source_name,
+                        "feature": feat,
+                        "detail": (
+                            f"Feature '{feat}' has opposite polarity (Sign_Match={sign_match or 'FALSE'}, "
+                            f"Verdict='{verdict}') yet is plotted with confirmation label/color "
+                            f"(label='{plbl}', color='{pcol}') without explicit 'opp.' warning."
+                        ),
+                    }
+                )
+
+        is_prereg_primary = bool(
+            _PREREG_PRIMARY_ROLE_RE.search(role)
+            or (exp_sign_raw is not None and str(exp_sign_raw).strip() not in {"", "0", "NA", "nan", "None"})
+        )
+        if is_prereg_primary and _NEG_CONTROL_LABEL_RE.search(plbl):
+            findings.append(
+                {
+                    "rule_code": "RETROACTIVE_CONTROL_HARKING",
+                    "severity": "CRITICAL",
+                    "line": idx,
+                    "file": source_name,
+                    "feature": feat,
+                    "detail": (
+                        f"Preregistered/primary feature '{feat}' (role='{role or 'Expected_Sign'}') "
+                        f"was retroactively relabeled as control '{plbl}' in plot."
+                    ),
+                }
+            )
+    return findings
+
+
+def audit_cutpoint_consistency(
+    cutpoint_records: list[dict[str, Any]],
+    *,
+    source_name: str = "figure",
+) -> list[dict[str, Any]]:
+    """Detect undisclosed cutpoint_id or subject_group_map_sha256 switches across panels/figures."""
+    findings: list[dict[str, Any]] = []
+    if len(cutpoint_records) < 2:
+        return findings
+
+    grouped: dict[tuple[str, str], list[dict[str, Any]]] = {}
+    for rec in cutpoint_records:
+        coh = str(rec.get("cohort") or "_shared_").strip().lower()
+        met = str(rec.get("metric") or "_shared_").strip().lower()
+        grouped.setdefault((coh, met), []).append(rec)
+
+    for (coh, met), recs in grouped.items():
+        if len(recs) < 2:
+            continue
+        if any(bool(r.get("disclosed")) for r in recs):
+            continue
+        sigs: list[tuple[str, str, str]] = []
+        for r in recs:
+            cp_id = str(r.get("cutpoint_id") or r.get("cutpoint_method") or "").strip().lower()
+            cp_val = str(r.get("cutpoint_value") if r.get("cutpoint_value") is not None else "").strip().lower()
+            s_sha = str(r.get("subject_group_map_sha256") or "").strip().lower()
+            if cp_id or cp_val or s_sha:
+                sigs.append((cp_id, cp_val, s_sha))
+        if len(set(sigs)) >= 2:
+            panels = [str(r.get("panel_tag") or r.get("file") or f"ax_{r.get('ax_index', '?')}") for r in recs]
+            findings.append(
+                {
+                    "rule_code": "UNDISCLOSED_CROSS_PANEL_CUTPOINT_SWITCH",
+                    "severity": "CRITICAL",
+                    "file": source_name,
+                    "cohort": coh,
+                    "metric": met,
+                    "panels": panels,
+                    "signatures": [list(s) for s in sorted(set(sigs))],
+                    "detail": (
+                        f"Undisclosed cutpoint or subject-group assignment switch across panels {panels} "
+                        f"for ({coh}, {met}): distinct (cutpoint_id, value, group_map_sha256)={sorted(set(sigs))}."
+                    ),
+                }
+            )
+    return findings
