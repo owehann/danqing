@@ -669,15 +669,64 @@ def _dict_pairs(node: ast.Dict) -> list[tuple[str, ast.AST]]:
     return pairs
 
 
+_NON_BAR_STAT_COL_RE = re.compile(
+    r"(?i)(?:^|_)(?:"
+    r"id|idx|row|rank|seed|iter|year|month|months|day|days|hour|hours|time|date|"
+    r"p|pval|p_val|pvalue|p_value|padj|p_adj|adj_p|raw_p|p_raw|fdr|bh_fdr|spatialfdr|"
+    r"q|qval|q_val|q_value|qvalue|bh_q|lfsr|svalue|"
+    r"lopo_max_p|p_firth|p_cox|p_unadj|p_mwu|p_wilcox|p_perm|p_exact|p_plate|p_3m|p_t0|p_no|"
+    r"ci|ci_lo|ci_hi|ci_lo95|ci_hi95|lo95|hi95|lower|upper|se|sd|std|sem|var|"
+    r"hr|or|beta|coef|slope|rho|cor|corr|r2|auc|c_index|log2fc|logfc|lfc|hedges|cohen|"
+    r"z_score|zscore|t_stat|stat|deviance|loading|weight|entropy|rogue|purity|score|ucell|"
+    r"pct_expr|pct_expressed|pct_exp|mean_expr|avg_expr|conc|concentration|foldpct"
+    r")(?:$|_|\d)"
+)
+
+
+def _is_non_bar_stat_col(col_name: str) -> bool:
+    k_low = str(col_name or "").strip().lower()
+    if not k_low:
+        return True
+    if (
+        k_low.endswith("_p")
+        or k_low.startswith("p_")
+        or k_low.endswith("_q")
+        or k_low.startswith("q_")
+        or "pvalue" in k_low
+        or "p_value" in k_low
+        or "fdr" in k_low
+        or "padj" in k_low
+    ):
+        return True
+    return bool(_NON_BAR_STAT_COL_RE.search(k_low))
+
+
+def _is_homogeneous_crush(vals: list[float]) -> tuple[bool, float, float]:
+    """Check dominant-class (>50%) crushing minor-class (<5%) within ONE homogeneous positive series."""
+    pos = [v for v in vals if v > 0]
+    if len(pos) < 2:
+        return False, 0.0, 0.0
+    mx_v = max(pos)
+    mn_v = min(pos)
+    if mx_v <= 1.05:
+        return (mx_v > 0.50 and mn_v < 0.05), mx_v, mn_v
+    if mx_v <= 100.5:
+        return (mx_v > 50.0 and mn_v < 5.0), mx_v, mn_v
+    tot = sum(pos)
+    if tot > 0:
+        return ((mx_v / tot) > 0.50 and (mn_v / tot) < 0.05), mx_v, mn_v
+    return False, mx_v, mn_v
+
+
 def _inspect_referenced_csv_stats(src: str, base_dir: Path) -> dict[str, Any]:
-    """Read row count and positive numeric values from CSV/TSV files referenced in a plotting script."""
+    """Read row count and per-column homogeneous positive values from CSV/TSV files referenced in a plotting script."""
     import csv
     from .visual_forensics_v321 import resolve_referenced_tables
 
     paths_seen: list[str] = []
     max_rows = 0
     min_rows: int | None = None
-    pos_vals: list[float] = []
+    col_pos_vals: list[tuple[str, str, list[float]]] = []
     headers: list[str] = []
 
     for rel, cand in resolve_referenced_tables(src, base_dir / "__probe__.py"):
@@ -689,24 +738,32 @@ def _inspect_referenced_csv_stats(src: str, base_dir: Path) -> dict[str, Any]:
             with cand.open("r", encoding="utf-8", errors="replace") as f:
                 reader = csv.DictReader(f, delimiter=delim)
                 rows = list(reader)
-                if reader.fieldnames:
-                    headers.extend([str(h) for h in reader.fieldnames if h])
+                fnames = [str(h) for h in (reader.fieldnames or []) if h]
+                if fnames:
+                    headers.extend(fnames)
                 n_r = len(rows)
                 if n_r > max_rows:
                     max_rows = n_r
                 if n_r > 0 and (min_rows is None or n_r < min_rows):
                     min_rows = n_r
-                for row in rows[:2000]:
-                    for col_k, raw_v in row.items():
-                        k_low = str(col_k or "").lower()
-                        if any(skip in k_low for skip in ("id", "year", "time", "day", "hour", "idx", "p_val", "pval", "padj", "fdr", "ci_")):
-                            continue
+                for col_k in fnames:
+                    if _is_non_bar_stat_col(col_k):
+                        continue
+                    c_vals: list[float] = []
+                    has_neg = False
+                    for row in rows[:2000]:
+                        raw_v = row.get(col_k)
                         try:
                             fv = float(str(raw_v or "").strip())
                         except ValueError:
                             continue
+                        if fv < 0:
+                            has_neg = True
+                            break
                         if fv > 0:
-                            pos_vals.append(fv)
+                            c_vals.append(fv)
+                    if not has_neg and len(c_vals) >= 2:
+                        col_pos_vals.append((rel, col_k, c_vals))
         except Exception:
             continue
 
@@ -714,7 +771,8 @@ def _inspect_referenced_csv_stats(src: str, base_dir: Path) -> dict[str, Any]:
         "files": paths_seen,
         "max_rows": max_rows,
         "min_rows": min_rows,
-        "pos_vals": pos_vals,
+        "pos_vals": list(col_pos_vals[0][2]) if len(col_pos_vals) == 1 else [],
+        "col_pos_vals": col_pos_vals,
         "headers": headers,
     }
 
@@ -812,6 +870,8 @@ def audit_plotting_script(
                 "barh_line": None,
                 "bar_vals": None,
                 "bar_has_err": False,
+                "bar_stacked": False,
+                "bar_exprs": [],
                 "has_points_or_lines": False,
                 "twinx_line": None,
                 "y_log": False,
@@ -1325,8 +1385,14 @@ def audit_plotting_script(
             st["bar_line"] = ln
             if ("yerr" in kw) or ("xerr" in kw):
                 st["bar_has_err"] = True
+            if "bottom" in kw:
+                st["bar_stacked"] = True
             h_node = kw.get("height") or (node.args[1] if len(node.args) >= 2 else None)
             if h_node is not None:
+                try:
+                    st["bar_exprs"].append(ast.unparse(h_node))
+                except Exception:
+                    pass
                 seq = _eval_num_seq(h_node)
                 if seq is not None:
                     st["bar_vals"] = seq
@@ -1336,8 +1402,14 @@ def audit_plotting_script(
             st["barh_line"] = ln
             if ("xerr" in kw) or ("yerr" in kw):
                 st["bar_has_err"] = True
+            if "left" in kw:
+                st["bar_stacked"] = True
             w_node = kw.get("width") or (node.args[1] if len(node.args) >= 2 else None)
             if w_node is not None:
+                try:
+                    st["bar_exprs"].append(ast.unparse(w_node))
+                except Exception:
+                    pass
                 seq = _eval_num_seq(w_node)
                 if seq is not None:
                     st["bar_vals"] = seq
@@ -2041,21 +2113,43 @@ def audit_plotting_script(
                             "detail": f"Naked {recv}.bar/barh on small-N/cohort data (N <= 30) without error bars or individual points{scope_tag}",
                         }
                     )
-            if not is_log_bar and not has_split_or_inset:
-                cand_pos = [v for v in (b_vals or csv_stats["pos_vals"]) if v > 0]
-                if len(cand_pos) >= 2:
-                    mx_v = max(cand_pos)
-                    mn_v = min(cand_pos)
-                    if (mx_v > 50.0 and mn_v < 5.0) or (mx_v <= 1.05 and mx_v > 0.50 and mn_v < 0.05):
-                        findings.append(
-                            {
-                                "rule_code": "DOMINANT_CLASS_CRUSH",
-                                "severity": "HIGH",
-                                "line": bar_ln,
-                                "file": p.name,
-                                "detail": f"Dominant class ({mx_v:g}) crushes minor class ({mn_v:g}) on linear single bar scale; split or add inset{scope_tag}",
-                            }
+            if not is_log_bar and not has_split_or_inset and not st.get("bar_stacked"):
+                crush_hit: tuple[float, float] | None = None
+                if b_vals is not None:
+                    if all(v >= 0 for v in b_vals):
+                        is_cr, mx_v, mn_v = _is_homogeneous_crush(b_vals)
+                        if is_cr:
+                            crush_hit = (mx_v, mn_v)
+                else:
+                    col_series = csv_stats.get("col_pos_vals") or []
+                    is_single_bar_csv = (
+                        len(csv_stats["files"]) == 1
+                        and len(axes_state) <= 1
+                        and len(col_series) == 1
+                    )
+                    bar_exprs = st.get("bar_exprs") or []
+                    for _f_rel, col_nm, c_vals in col_series:
+                        col_bound = any(
+                            re.search(rf"(?<![A-Za-z0-9_]){re.escape(col_nm)}(?![A-Za-z0-9_])", expr)
+                            for expr in bar_exprs
                         )
+                        if not (col_bound or is_single_bar_csv):
+                            continue
+                        is_cr, mx_v, mn_v = _is_homogeneous_crush(c_vals)
+                        if is_cr:
+                            crush_hit = (mx_v, mn_v)
+                            break
+                if crush_hit is not None:
+                    mx_v, mn_v = crush_hit
+                    findings.append(
+                        {
+                            "rule_code": "DOMINANT_CLASS_CRUSH",
+                            "severity": "HIGH",
+                            "line": bar_ln,
+                            "file": p.name,
+                            "detail": f"Dominant class ({mx_v:g}) crushes minor class ({mn_v:g}) on linear single bar scale; split or add inset{scope_tag}",
+                        }
+                    )
 
     if forest_evidence_line is None:
         m_for = re.search(r"(?:odds\s+ratio|hazard\s+ratio|forest\s+plot)", src, re.I)
@@ -2412,22 +2506,37 @@ def audit_r_plotting_script(path: str | Path, target_width_in: float = 9.2) -> d
                     })
                     break
 
-        # 3. Dominant class >50% crushing minor <5%
+        # 3. Dominant class >50% crushing minor <5% (evaluated per homogeneous vector/column, never cross-unit)
         if not has_log_y and not has_free_split:
-            pos_candidates = list(csv_stats["pos_vals"])
+            r_crush_hit: tuple[float, float] | None = None
             for vec in inline_vecs:
-                pos_candidates.extend(v for v in vec if v > 0)
-            if len(pos_candidates) >= 2:
-                mx_v = max(pos_candidates)
-                mn_v = min(pos_candidates)
-                if (mx_v > 50.0 and mn_v < 5.0) or (mx_v <= 1.05 and mx_v > 0.50 and mn_v < 0.05):
-                    findings.append({
-                        "rule_code": "DOMINANT_CLASS_CRUSH",
-                        "severity": "HIGH",
-                        "line": bar_line,
-                        "file": p.name,
-                        "detail": f"Dominant class ({mx_v:g}) crushes minor class ({mn_v:g}) on linear single bar scale; use facet_wrap(..., scales='free_y') or inset",
-                    })
+                if all(v >= 0 for v in vec):
+                    is_cr, mx_v, mn_v = _is_homogeneous_crush(vec)
+                    if is_cr:
+                        r_crush_hit = (mx_v, mn_v)
+                        break
+            if r_crush_hit is None:
+                col_series = csv_stats.get("col_pos_vals") or []
+                is_single_r_csv = len(csv_stats["files"]) == 1 and len(col_series) == 1
+                for _f_rel, col_nm, c_vals in col_series:
+                    if not (
+                        is_single_r_csv
+                        or re.search(rf"(?<![A-Za-z0-9_]){re.escape(col_nm)}(?![A-Za-z0-9_])", src)
+                    ):
+                        continue
+                    is_cr, mx_v, mn_v = _is_homogeneous_crush(c_vals)
+                    if is_cr:
+                        r_crush_hit = (mx_v, mn_v)
+                        break
+            if r_crush_hit is not None:
+                mx_v, mn_v = r_crush_hit
+                findings.append({
+                    "rule_code": "DOMINANT_CLASS_CRUSH",
+                    "severity": "HIGH",
+                    "line": bar_line,
+                    "file": p.name,
+                    "detail": f"Dominant class ({mx_v:g}) crushes minor class ({mn_v:g}) on linear single bar scale; use facet_wrap(..., scales='free_y') or inset",
+                })
 
     # 4. Dual y-axis trap
     m_sec = re.search(r"\bsec(?:_|\.)axis\s*(?:\(|=)", src)
