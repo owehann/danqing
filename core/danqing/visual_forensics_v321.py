@@ -1,0 +1,879 @@
+"""Danqing v3.2.1 TSV-Aware & AST Visual Forensic Oracles (Zero-False-Positive General Rules)."""
+from __future__ import annotations
+
+import ast
+import csv
+import math
+import os
+import re
+from pathlib import Path
+from typing import Any, Sequence
+
+_PROJECT_TABLE_INDEX_CACHE: dict[Path, dict[str, Path]] = {}
+
+_POS_CONFIRM_HEX_RE = re.compile(
+    r"(?i)(?:#4f9a8a|#1e4d45|#3e8478|#4a749f|#2a9d8f|#2b59c3|#1b9e77|#009e73|"
+    r"#16a34a|#10b981|#22c55e|#3b7a57|#00a087|#3c5488|\bgreen\b|\bteal\b|\bconfirmed\b)"
+)
+_RED_ARC_HEX_RE = re.compile(
+    r"(?i)(?:#b94a48|#c25b50|#b83935|#d64045|#dc2626|#ef4444|#e64b35|\bcrimson\b|\bred\b)"
+)
+_OPP_DISCLOSE_RE = re.compile(
+    r"(?i)(?:\bopp\.?\b|\bopposite\b|\brefuted\b|\breversed?\b|\binverted?\b|\bdiscordant\b|sign_match)"
+)
+_INTERNAL_ACTION_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("ASK_ACTION_ITEM", re.compile(r"\bAsk\s*:\s*\S+")),
+    ("ZERO_COST_EHR", re.compile(r"(?i)\b0-cost\s+EHR\b")),
+    ("DEMOTED_FROM_FIG", re.compile(r"(?i)\bdemoted\s+from\s+(?:Main\s+|ED\s+)?Fig")),
+    ("TODO_TBD_MARKER", re.compile(r"\b(?:TODO|TBD|FIXME)\b")),
+    ("INTERNAL_CLINICIAN_TAG", re.compile(r"\(\s*Dr\.\s+[A-Z][a-z]+(?:\s+[A-Z][a-z]+)?\s*\)")),
+)
+_CAUSAL_OVERCLAIM_RE = re.compile(
+    r"(?i)(?:\bgoverns\b|\bexclusively\s+shatters\b|\bcausal\s+proof\b|"
+    r"\bproves\s+causality\b|\bdrives\s+survival\b|\bresolves\s+(?:the\s+)?(?:paradox|mechanism|survival)\b)"
+)
+
+
+def _to_float(val: Any) -> float | None:
+    if val is None:
+        return None
+    s = str(val).strip()
+    if not s or s.lower() in {"na", "nan", "none", "null", "inf", "-inf"}:
+        return None
+    try:
+        v = float(s)
+        return v if math.isfinite(v) else None
+    except ValueError:
+        return None
+
+
+def _find_project_root(start: Path) -> Path | None:
+    cur = start.resolve()
+    if cur.is_file():
+        cur = cur.parent
+    for anc in [cur, *cur.parents]:
+        if (anc / "00_governance").is_dir() or (anc / "results").is_dir():
+            return anc
+        if (anc / ".git").exists():
+            return anc
+    return None
+
+
+def _index_project_tables(proj_root: Path) -> dict[str, Path]:
+    proj_res = proj_root.resolve()
+    cached = _PROJECT_TABLE_INDEX_CACHE.get(proj_res)
+    if cached is not None:
+        return cached
+    idx: dict[str, Path] = {}
+    skip_dirs = {".git", "__pycache__", ".venv", "node_modules", "tests", "99_archive_superseded", "archive", "backup"}
+    for cur_s, dnames, fnames in os.walk(str(proj_res)):
+        dnames[:] = [
+            d for d in sorted(dnames)
+            if d not in skip_dirs and not d.startswith("99_archive") and not d.startswith(".")
+        ]
+        cur_p = Path(cur_s)
+        for fn in sorted(fnames):
+            low = fn.lower()
+            if not (low.endswith(".tsv") or low.endswith(".csv")):
+                continue
+            fp = cur_p / fn
+            # Prefer results/ and 00_governance/ over older copies
+            if fn not in idx or ("results" in fp.parts and "results" not in idx[fn].parts):
+                idx[fn] = fp
+    _PROJECT_TABLE_INDEX_CACHE[proj_res] = idx
+    return idx
+
+
+def resolve_referenced_tables(src: str, script_path: Path) -> list[tuple[str, Path]]:
+    """Resolve CSV/TSV filenames referenced in a plotting script across local & project dirs."""
+    base_dir = script_path.resolve().parent
+    proj_root = _find_project_root(script_path)
+    proj_idx = _index_project_tables(proj_root) if proj_root is not None else {}
+
+    out: list[tuple[str, Path]] = []
+    seen_rel: set[str] = set()
+    for m in re.finditer(r"""["']([^"'\n]+\.(?:csv|tsv))["']""", src):
+        rel = m.group(1).strip()
+        if not rel or rel in seen_rel:
+            continue
+        seen_rel.add(rel)
+        cand = Path(rel)
+        if cand.is_absolute() and cand.is_file():
+            out.append((rel, cand.resolve()))
+            continue
+        local_c = (base_dir / rel).resolve()
+        if local_c.is_file():
+            out.append((rel, local_c))
+            continue
+        if proj_root is not None:
+            proj_c = (proj_root / rel).resolve()
+            if proj_c.is_file():
+                out.append((rel, proj_c))
+                continue
+        bn = Path(rel).name
+        if bn in proj_idx and proj_idx[bn].is_file():
+            out.append((rel, proj_idx[bn].resolve()))
+    return out
+
+
+def _read_table(fp: Path, max_rows: int = 2000) -> tuple[list[str], list[dict[str, str]]]:
+    delim = "\t" if fp.suffix.lower() == ".tsv" else ","
+    try:
+        with fp.open("r", encoding="utf-8", errors="replace", newline="") as fh:
+            rdr = csv.DictReader(fh, delimiter=delim)
+            fields = [str(f) for f in (rdr.fieldnames or []) if f]
+            rows: list[dict[str, str]] = []
+            for i, row in enumerate(rdr):
+                if i >= max_rows:
+                    break
+                rows.append({str(k): ("" if v is None else str(v)) for k, v in row.items() if k is not None})
+            return fields, rows
+    except OSError:
+        return [], []
+
+
+def _extract_scopes(tree: ast.AST, lines: list[str]) -> list[tuple[str, ast.AST, int, int, str]]:
+    """Return list of (scope_name, ast_node, start_line, end_line, source_slice)."""
+    scopes: list[tuple[str, ast.AST, int, int, str]] = []
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            s_ln = getattr(node, "lineno", 1)
+            e_ln = getattr(node, "end_lineno", s_ln) or s_ln
+            scopes.append((node.name, node, s_ln, e_ln, "\n".join(lines[s_ln - 1: e_ln])))
+    if not scopes:
+        scopes.append(("<module>", tree, 1, len(lines), "\n".join(lines)))
+    return scopes
+
+
+def _is_numeric_literal(node: ast.AST) -> bool:
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return True
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.USub, ast.UAdd)) and isinstance(node.operand, ast.Constant):
+        return isinstance(node.operand.value, (int, float)) and not isinstance(node.operand.value, bool)
+    return False
+
+
+def _has_large_additive_offset(node: ast.AST) -> tuple[bool, str]:
+    """Detect additive constant >= 1.0 on a quantitative variable (e.g. yv + 5.0, min(yv + 5.0, 97.0))."""
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.BinOp) and isinstance(sub.op, (ast.Add, ast.Sub)):
+            left, right = sub.left, sub.right
+            const_v = None
+            var_side = None
+            if isinstance(right, ast.Constant) and isinstance(right.value, (int, float)) and not isinstance(right.value, bool):
+                const_v = float(right.value)
+                var_side = left
+            elif isinstance(left, ast.Constant) and isinstance(left.value, (int, float)) and not isinstance(left.value, bool):
+                # Exempt standard complement expressions like 100.0 - pct or 1.0 - prob
+                if isinstance(sub.op, ast.Sub) and float(left.value) in (1.0, 100.0):
+                    continue
+                const_v = float(left.value)
+                var_side = right
+            if const_v is not None and abs(const_v) >= 1.0 and var_side is not None:
+                # Must involve a non-index data variable (not loop index i/j/idx/row/col/len)
+                var_names = [n.id for n in ast.walk(var_side) if isinstance(n, ast.Name)]
+                if var_names and not all(
+                    v.lower() in {"i", "j", "k", "idx", "row", "col", "n", "len", "x_pos", "y_pos", "pos", "ys", "xs", "xi", "yi"}
+                    for v in var_names
+                ):
+                    try:
+                        expr_s = ast.unparse(sub)
+                    except Exception:
+                        expr_s = f"var + {const_v}"
+                    return True, expr_s
+    return False, ""
+
+
+def audit_script_v321_semantics(
+    src: str,
+    tree: ast.AST,
+    script_path: Path,
+    plot_strings: Sequence[tuple[int, str]],
+    *,
+    allowed_claim_scope: str | None = None,
+) -> list[dict[str, Any]]:
+    """Run all Danqing v3.2.1 TSV-aware and AST visual semantic honesty checks."""
+    findings: list[dict[str, Any]] = []
+    fname = script_path.name
+    lines = src.splitlines()
+    scopes = _extract_scopes(tree, lines)
+
+    # Resolve referenced TSV/CSV tables once
+    resolved_tables = resolve_referenced_tables(src, script_path)
+    loaded_tables: dict[str, tuple[Path, list[str], list[dict[str, str]]]] = {}
+    for rel, fp in resolved_tables:
+        flds, rws = _read_table(fp)
+        if flds and rws:
+            loaded_tables[rel] = (fp, flds, rws)
+            loaded_tables[fp.name] = (fp, flds, rws)
+
+    # ------------------------------------------------------------------
+    # 1. INTERNAL_ACTION_ITEM_ON_FIGURE (CRITICAL) — plot strings + inline SVG literals
+    # ------------------------------------------------------------------
+    if "# INTERNAL_ACTION_EXEMPT:" not in src:
+        seen_act: set[tuple[int, str]] = set()
+        # Collect all string constants inside plotting calls + long SVG/HTML template strings
+        cand_strs: list[tuple[int, str]] = list(plot_strings)
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                sv = node.value
+                if any(tok in sv for tok in ("Ask:", "0-cost EHR", "demoted from", "Dr. ", "<text", "TODO", "TBD")):
+                    cand_strs.append((getattr(node, "lineno", 1), sv))
+            elif isinstance(node, ast.JoinedStr):
+                parts = []
+                for v in node.values:
+                    if isinstance(v, ast.Constant) and isinstance(v.value, str):
+                        parts.append(v.value)
+                joined = "".join(parts)
+                if joined and any(tok in joined for tok in ("Ask:", "0-cost EHR", "demoted from", "Dr. ", "<text", "TODO", "TBD")):
+                    cand_strs.append((getattr(node, "lineno", 1), joined))
+        for ln_s, txt_s in cand_strs:
+            # Skip docstrings / comments-like module headers and pure file paths
+            if ln_s <= 25 and ('"""' in lines[max(0, ln_s - 1)] or txt_s.count("\n") >= 4 and "<svg" not in txt_s.lower() and "<text" not in txt_s.lower()):
+                continue
+            for tok_nm, pat in _INTERNAL_ACTION_PATTERNS:
+                m_act = pat.search(txt_s)
+                if m_act and (ln_s, tok_nm) not in seen_act:
+                    seen_act.add((ln_s, tok_nm))
+                    findings.append(
+                        {
+                            "rule_code": "INTERNAL_ACTION_ITEM_ON_FIGURE",
+                            "severity": "CRITICAL",
+                            "line": ln_s,
+                            "file": fname,
+                            "token": tok_nm,
+                            "detail": (
+                                f"Internal action/editorial token {m_act.group(0)!r} rendered on publication figure "
+                                f"in '{fname}:{ln_s}'; remove internal asks/editorial notes from figure canvas."
+                            ),
+                        }
+                    )
+
+    # ------------------------------------------------------------------
+    # 2. OBSERVATIONAL_CAUSAL_OVERCLAIM (CRITICAL when allowed_claim_scope == ASSOCIATIVE)
+    # ------------------------------------------------------------------
+    if allowed_claim_scope and str(allowed_claim_scope).strip().upper() == "ASSOCIATIVE":
+        if "# CAUSAL_IDENTIFICATION_VERIFIED:" not in src:
+            seen_c_ln: set[int] = set()
+            for ln_s, txt_s in plot_strings:
+                m_co = _CAUSAL_OVERCLAIM_RE.search(txt_s)
+                if m_co and ln_s not in seen_c_ln:
+                    seen_c_ln.add(ln_s)
+                    findings.append(
+                        {
+                            "rule_code": "OBSERVATIONAL_CAUSAL_OVERCLAIM",
+                            "severity": "CRITICAL",
+                            "line": ln_s,
+                            "file": fname,
+                            "detail": (
+                                f"Causal overclaim {m_co.group(0)!r} on figure canvas contradicts "
+                                "evidence_bundle allowed_claim_scope='ASSOCIATIVE'."
+                            ),
+                        }
+                    )
+
+    # ------------------------------------------------------------------
+    # 3. HARDCODED_LITERAL_IN_BIND_CLAIM (CRITICAL)
+    # ------------------------------------------------------------------
+    if "# BIND_CLAIM_LITERAL_VERIFIED:" not in src:
+        bc_lit_lines: list[int] = []
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                fn_nm = node.func.id if isinstance(node.func, ast.Name) else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
+                if fn_nm == "bind_claim":
+                    ln_bc = getattr(node, "lineno", 1)
+                    if "# BIND_CLAIM_LITERAL_VERIFIED:" in (lines[ln_bc - 1] if 1 <= ln_bc <= len(lines) else ""):
+                        continue
+                    for kw in node.keywords:
+                        if kw.arg == "value" and _is_numeric_literal(kw.value):
+                            bc_lit_lines.append(ln_bc)
+                            break
+        if bc_lit_lines:
+            findings.append(
+                {
+                    "rule_code": "HARDCODED_LITERAL_IN_BIND_CLAIM",
+                    "severity": "CRITICAL",
+                    "line": bc_lit_lines[0],
+                    "file": fname,
+                    "literal_count": len(bc_lit_lines),
+                    "detail": (
+                        f"{len(bc_lit_lines)} bind_claim() call(s) (first at line {bc_lit_lines[0]}) pass hardcoded "
+                        "numeric literal to value= instead of binding a TSV/DataFrame/Ledger variable."
+                    ),
+                }
+            )
+
+    # ------------------------------------------------------------------
+    # 4. Extended HARDCODED_SYNTHETIC_SE_FORMULA (se_g / se_d / se_anc & unparenthesized rationals)
+    #    + SMALL_N_NORMAL_Z_CI (HIGH)
+    # ------------------------------------------------------------------
+    _ext_se_var_rx = re.compile(r"(?i)^se_[a-z0-9]+$")
+    _all_se_var_rx = re.compile(r"(?i)^(?:se|sem|std_err|stderr|se_[a-z0-9]+|[a-z0-9_]+_se)$")
+    if "# EMPIRICAL_SE_VERIFIED:" not in src and "# SIMULATION_ONLY:" not in src:
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Assign):
+                tgt_names = [t.id for t in node.targets if isinstance(t, ast.Name)]
+                if any(_ext_se_var_rx.match(tn) for tn in tgt_names):
+                    rhs_src = ast.unparse(node.value) if hasattr(ast, "unparse") else ""
+                    if re.search(
+                        r"sqrt\s*\(\s*\d+(?:\.\d+)?\s*/\s*(?:\([^)]+\)|\d+(?:\.\d+)?)\s*\+\s*[^)]*\*\*\s*2\s*/\s*\d+(?:\.\d+)?\s*\)",
+                        rhs_src,
+                    ):
+                        findings.append(
+                            {
+                                "rule_code": "HARDCODED_SYNTHETIC_SE_FORMULA",
+                                "severity": "CRITICAL",
+                                "line": getattr(node, "lineno", 1),
+                                "file": fname,
+                                "detail": (
+                                    f"Synthetic hardcoded SE formula '{tgt_names[0]} = {rhs_src}' lacks empirical "
+                                    "CI or dynamic N1/N2 columns from TSV."
+                                ),
+                            }
+                        )
+
+    if "# STUDENT_T_CI_VERIFIED:" not in src:
+        for sc_name, sc_node, s_ln, e_ln, sc_txt in scopes:
+            if not re.search(r"\b1\.96\s*\*\s*(?:se|sem|std_err|se_[a-z0-9_]+)|\b(?:se|sem|std_err|se_[a-z0-9_]+)\s*\*\s*1\.96\b", sc_txt, re.I):
+                continue
+            if re.search(r"(?i)(?:t\.ppf|student_t|t_crit|scipy\.stats\.t\b)", sc_txt):
+                continue
+            small_n_found: int | None = None
+            # Check literal small N in SE formula (e.g. 1.0 / 8.0) or explicit n_sub/n_patients = 2..15
+            m_rat = re.search(r"sqrt\s*\(\s*1(?:\.0)?\s*/\s*(\d+)(?:\.0)?\s*\+", sc_txt)
+            if m_rat and 2 <= int(m_rat.group(1)) <= 15:
+                small_n_found = int(m_rat.group(1))
+            if small_n_found is None:
+                m_nvar = re.search(r"(?i)\b(?:n|n_sub|n_subjects|n_patients|n_samples|n_paired|sample_size)\s*=\s*(\d+)\b", sc_txt)
+                if m_nvar and 2 <= int(m_nvar.group(1)) <= 15:
+                    small_n_found = int(m_nvar.group(1))
+            if small_n_found is None:
+                # Check resolved TSV referenced in this scope
+                for rel_t, (_, t_fields, t_rows) in loaded_tables.items():
+                    if rel_t not in sc_txt:
+                        continue
+                    n_cols = [c for c in t_fields if c.lower() in {"n", "n_paired", "n_patients", "n_subjects", "n_total", "n_samples"}]
+                    for nc in n_cols:
+                        nvals = [int(round(v)) for r in t_rows if (v := _to_float(r.get(nc))) is not None and v >= 2]
+                        if nvals and min(nvals) <= 15:
+                            small_n_found = min(nvals)
+                            break
+                    if small_n_found is None:
+                        n1c = next((c for c in t_fields if c.lower() in {"n1", "n_r", "n_pos", "n_high", "n_disc"}), None)
+                        n2c = next((c for c in t_fields if c.lower() in {"n2", "n_nr", "n_neg", "n_low", "n_coup"}), None)
+                        if n1c and n2c:
+                            tots = [
+                                int(round(v1 + v2))
+                                for r in t_rows
+                                if (v1 := _to_float(r.get(n1c))) is not None and (v2 := _to_float(r.get(n2c))) is not None
+                            ]
+                            if tots and min(tots) <= 15:
+                                small_n_found = min(tots)
+                    if small_n_found is not None:
+                        break
+            if small_n_found is not None:
+                m_z = re.search(r"1\.96", sc_txt)
+                z_ln = s_ln + (sc_txt[: m_z.start()].count("\n") if m_z else 0)
+                findings.append(
+                    {
+                        "rule_code": "SMALL_N_NORMAL_Z_CI",
+                        "severity": "HIGH",
+                        "line": z_ln,
+                        "file": fname,
+                        "n_observed": small_n_found,
+                        "detail": (
+                            f"Normal z=1.96 CI multiplier used on small sample (n={small_n_found} <= 15) in '{sc_name}' "
+                            "without Student-t critical value (t_{n-1}); understates CI width."
+                        ),
+                    }
+                )
+
+    # ------------------------------------------------------------------
+    # 5. OPPOSITE_POLARITY_PAINTED_AS_CONFIRMED (CRITICAL) & RETROACTIVE_CONTROL_HARKING (CRITICAL)
+    # ------------------------------------------------------------------
+    opposite_rows: list[tuple[str, str, str]] = []  # (table_name, stratum_or_cohort, feature)
+    prereg_features: dict[str, tuple[str, str]] = {}  # feat_upper -> (table_name, role_desc)
+    seen_tbl_paths: set[Path] = set()
+    for rel_t, (tfp, t_fields, t_rows) in loaded_tables.items():
+        if tfp in seen_tbl_paths:
+            continue
+        seen_tbl_paths.add(tfp)
+        tlow = {c.lower(): c for c in t_fields}
+        feat_c = next((tlow[k] for k in ("feature", "gene", "biomarker", "signature", "axis", "marker", "name") if k in tlow), None)
+        strat_c = next((tlow[k] for k in ("stratum", "cohort", "dataset", "cohorts_included", "primary_strata") if k in tlow), None)
+        sm_c = tlow.get("sign_match")
+        es_c = tlow.get("expected_sign")
+        verd_c = next((tlow[k] for k in ("sap_v1_1_verdict", "verdict", "final_verdict", "status") if k in tlow), None)
+        role_c = next((tlow[k] for k in ("hypothesis_family", "analysis_status", "role", "family", "tier") if k in tlow), None)
+        eff_c = next((tlow[k] for k in ("pooled_hedges_g_r_vs_nr", "pooled_hedges_g", "headline_g", "hedges_g", "effect_size", "beta") if k in tlow), None)
+        if not feat_c:
+            continue
+        for r in t_rows:
+            ft = str(r.get(feat_c) or "").strip()
+            if not ft:
+                continue
+            st_lbl = str(r.get(strat_c) or "").strip() if strat_c else ""
+            sm_v = str(r.get(sm_c) or "").strip().lower() if sm_c else ""
+            vd_v = str(r.get(verd_c) or "").strip() if verd_c else ""
+            rl_v = str(r.get(role_c) or "").strip() if role_c else ""
+            es_v = _to_float(r.get(es_c)) if es_c else None
+            ef_v = _to_float(r.get(eff_c)) if eff_c else None
+            is_opp = (
+                sm_v in {"false", "0", "no", "f", "mismatch", "opposite"}
+                or bool(re.search(r"(?i)refuted_opposite|opposite_sign", vd_v))
+                or (es_v is not None and ef_v is not None and es_v != 0.0 and ef_v != 0.0 and es_v * ef_v < 0.0)
+            )
+            if is_opp:
+                opposite_rows.append((tfp.name, st_lbl, ft))
+            if (es_v is not None and es_v != 0.0) or re.search(r"(?i)(?:family_a|pre_specified|primary|headline)", rl_v) or re.search(r"(?i)refuted_opposite", vd_v):
+                prereg_features[ft.upper()] = (tfp.name, rl_v or vd_v or f"Expected_Sign={es_v}")
+
+    if opposite_rows and "# OPPOSITE_POLARITY_DISCLOSED:" not in src:
+        opp_emitted_scopes: set[str] = set()
+        for sc_name, sc_node, s_ln, e_ln, sc_txt in scopes:
+            if sc_name in opp_emitted_scopes:
+                continue
+            if not _POS_CONFIRM_HEX_RE.search(sc_txt):
+                continue
+            for tbl_nm, st_lbl, ft in opposite_rows:
+                # Match either (stratum + feature) or (referenced table + feature) in this scope
+                tbl_ref_in_scope = any(rel_k in sc_txt and tfp_k.name == tbl_nm for rel_k, (tfp_k, _, _) in loaded_tables.items())
+                st_hit = bool(st_lbl and (st_lbl in sc_txt or ("visium" in st_lbl.lower() and "visium" in sc_txt.lower())))
+                ft_hit = bool(re.search(rf"(?<![A-Za-z0-9_]){re.escape(ft)}(?![A-Za-z0-9_])", sc_txt))
+                if not (ft_hit and (st_hit or tbl_ref_in_scope)):
+                    continue
+                # Check if the scope fails to check sign_match or disclose opp./opposite for this feature/stratum
+                has_sign_guard = bool(re.search(r"(?i)sign_match|expected_sign", sc_txt))
+                # Look at lines mentioning the stratum/feature
+                matched_ln = s_ln
+                near_disclosed = False
+                for rel_i, r_ln in enumerate(sc_txt.splitlines()):
+                    if (ft in r_ln) or ("visium" in st_lbl.lower() and "visium" in r_ln.lower()):
+                        matched_ln = s_ln + rel_i
+                        local_w = "\n".join(sc_txt.splitlines()[max(0, rel_i - 2): rel_i + 4])
+                        if _OPP_DISCLOSE_RE.search(local_w):
+                            near_disclosed = True
+                            break
+                if not has_sign_guard and not near_disclosed:
+                    opp_emitted_scopes.add(sc_name)
+                    findings.append(
+                        {
+                            "rule_code": "OPPOSITE_POLARITY_PAINTED_AS_CONFIRMED",
+                            "severity": "CRITICAL",
+                            "line": matched_ln,
+                            "file": fname,
+                            "feature": ft,
+                            "stratum": st_lbl,
+                            "detail": (
+                                f"Panel '{sc_name}' plots opposite-polarity '{ft}' ({st_lbl}, from {tbl_nm}) "
+                                "using confirmation color/label without checking Sign_Match or marking 'opp.'."
+                            ),
+                        }
+                    )
+                    break
+
+    if prereg_features and "# PREREGISTERED_NEGATIVE_CONTROL:" not in src:
+        seen_hark: set[str] = set()
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                sv = node.value.strip()
+                m_ctrl = re.search(r"\b([A-Za-z][A-Za-z0-9_-]{1,24})\s*\(\s*ctrl\s*\)", sv, re.I)
+                if m_ctrl:
+                    cand_f = m_ctrl.group(1).upper()
+                    if cand_f in prereg_features and cand_f not in seen_hark:
+                        seen_hark.add(cand_f)
+                        src_t, role_d = prereg_features[cand_f]
+                        findings.append(
+                            {
+                                "rule_code": "RETROACTIVE_CONTROL_HARKING",
+                                "severity": "CRITICAL",
+                                "line": getattr(node, "lineno", 1),
+                                "file": fname,
+                                "feature": cand_f,
+                                "detail": (
+                                    f"Plotted label {sv!r} retroactively demotes pre-specified primary feature "
+                                    f"'{cand_f}' ({role_d} in {src_t}) to a negative control."
+                                ),
+                            }
+                        )
+
+    # ------------------------------------------------------------------
+    # 6. MIXED_METRIC_ON_SAME_AXIS (CRITICAL) via .str.contains() on Test_Type/Metric_Type TSV col
+    # ------------------------------------------------------------------
+    if "# MIXED_METRIC_AXIS_VERIFIED:" not in src:
+        corr_rx = re.compile(r"(?i)(?:^corr_|spearman|pearson|_rho\b|\brho\b|correlation)")
+        contrast_rx = re.compile(r"(?i)(?:_vs_|mwu|hedges|welch|ttest|t_test|wilcoxon|mann_whitney|fold_change|\bhr\b|cox)")
+        for sc_name, sc_node, s_ln, e_ln, sc_txt in scopes:
+            for m_sc in re.finditer(
+                r"""\[\s*['"](Test_Type|Metric_Type|Effect_Type|Stat_Type)['"]\s*\][^\n]*\.str\.contains\(\s*['"]([^'"]+)['"]""",
+                sc_txt,
+                re.I,
+            ):
+                col_nm = m_sc.group(1)
+                pat_s = m_sc.group(2)
+                call_ln = s_ln + sc_txt[: m_sc.start()].count("\n")
+                for rel_t, (tfp, t_fields, t_rows) in loaded_tables.items():
+                    if rel_t not in sc_txt:
+                        continue
+                    actual_c = next((c for c in t_fields if c.lower() == col_nm.lower()), None)
+                    if not actual_c:
+                        continue
+                    try:
+                        filt_rx = re.compile(pat_s, re.I)
+                    except re.error:
+                        continue
+                    matched_vals = sorted({str(r.get(actual_c) or "").strip() for r in t_rows if filt_rx.search(str(r.get(actual_c) or ""))})
+                    has_corr = [v for v in matched_vals if corr_rx.search(v)]
+                    has_cont = [v for v in matched_vals if contrast_rx.search(v) and not corr_rx.search(v)]
+                    if has_corr and has_cont:
+                        detail_m = (
+                            f"Filter {actual_c}.str.contains('{pat_s}') on '{tfp.name}' mixes incompatible statistical "
+                            f"metrics on one axis: correlation ({has_corr[:2]}) + group-contrast ({has_cont[:2]})."
+                        )
+                        findings.append(
+                            {
+                                "rule_code": "MIXED_METRIC_ON_SAME_AXIS",
+                                "severity": "CRITICAL",
+                                "line": call_ln,
+                                "file": fname,
+                                "detail": detail_m,
+                            }
+                        )
+                        findings.append(
+                            {
+                                "rule_code": "MIXED_INCOMPATIBLE_STAT_AXIS",
+                                "severity": "CRITICAL",
+                                "line": call_ln,
+                                "file": fname,
+                                "detail": detail_m,
+                            }
+                        )
+                        break
+
+    # ------------------------------------------------------------------
+    # 7. LEGEND_COUNT_VS_PLOTTED_MARKERS_MISMATCH (HIGH) — static + TSV-aware
+    # ------------------------------------------------------------------
+    if "# LEGEND_COUNT_VERIFIED:" not in src:
+        for sc_name, sc_node, s_ln, e_ln, sc_txt in scopes:
+            m_leg = re.search(r"""label\s*=\s*['"]([^'"]*\b(?:pass|sig|hit|core)[^'"]*\(\s*(\d+)\s*/\s*(\d+)\s*\)[^'"]*)['"]""", sc_txt, re.I)
+            if not m_leg:
+                continue
+            leg_txt = m_leg.group(1)
+            stated_k = int(m_leg.group(2))
+            leg_ln = s_ln + sc_txt[: m_leg.start()].count("\n")
+            for rel_t, (tfp, t_fields, t_rows) in loaded_tables.items():
+                if rel_t not in sc_txt:
+                    continue
+                tlow = {c.lower(): c for c in t_fields}
+                core_c = next((tlow[k] for k in tlow if k.startswith("is_core") or k == "core_target"), None)
+                fdr_c = next((tlow[k] for k in ("bh_fdr", "fdr", "padj", "q_value") if k in tlow), None)
+                pass_c = next((tlow[k] for k in ("pass_rawp05_dir", "pass_core", "passed", "is_pass", "pass_flag") if k in tlow), None)
+                if core_c and (fdr_c or pass_c):
+                    actual_k = 0
+                    for r in t_rows:
+                        cv = str(r.get(core_c) or "").strip().lower()
+                        if cv not in {"true", "1", "yes", "t"}:
+                            continue
+                        if fdr_c:
+                            qv = _to_float(r.get(fdr_c))
+                            if qv is not None and qv < 0.05:
+                                actual_k += 1
+                        elif pass_c:
+                            pv_b = str(r.get(pass_c) or "").strip().lower()
+                            if pv_b in {"true", "1", "yes", "t"}:
+                                actual_k += 1
+                    if actual_k > 0 and actual_k != stated_k:
+                        crit_lbl = f"{fdr_c}<0.05" if fdr_c else f"{pass_c}==TRUE"
+                        findings.append(
+                            {
+                                "rule_code": "LEGEND_COUNT_VS_PLOTTED_MARKERS_MISMATCH",
+                                "severity": "HIGH",
+                                "line": leg_ln,
+                                "file": fname,
+                                "legend_label": leg_txt,
+                                "stated_count": stated_k,
+                                "plotted_count": actual_k,
+                                "detail": (
+                                    f"Legend {leg_txt!r} states {stated_k} passing core markers, but {actual_k} row(s) "
+                                    f"in '{tfp.name}' satisfy ({core_c}==TRUE & {crit_lbl}) and are plotted."
+                                ),
+                            }
+                        )
+                        break
+
+    # ------------------------------------------------------------------
+    # 8. COLORBAR_AXIS_DIRECTION_MISMATCH (HIGH) — ZScore_*Across_States vs "Row Z-score"
+    # ------------------------------------------------------------------
+    if "# COLORBAR_AXIS_VERIFIED:" not in src:
+        for sc_name, sc_node, s_ln, e_ln, sc_txt in scopes:
+            m_zcol = re.search(r"(?i)ZScore_[A-Za-z0-9_]*Across_(?:States|Clusters|Groups|Subtypes|Rows|CellTypes)", sc_txt)
+            m_row_lbl = re.search(r"""(?i)set_label\s*\(\s*['"]([^'"]*\brow[\s_-]*z[- ]?score[^'"]*)['"]""", sc_txt)
+            if m_zcol and m_row_lbl:
+                lbl_ln = s_ln + sc_txt[: m_row_lbl.start()].count("\n")
+                findings.append(
+                    {
+                        "rule_code": "COLORBAR_AXIS_DIRECTION_MISMATCH",
+                        "severity": "HIGH",
+                        "line": lbl_ln,
+                        "file": fname,
+                        "detail": (
+                            f"Panel '{sc_name}' plots column-standardized metric '{m_zcol.group(0)}' (across Y-axis states) "
+                            f"but labels colorbar '{m_row_lbl.group(1)}'."
+                        ),
+                    }
+                )
+
+    # ------------------------------------------------------------------
+    # 9. SPARSE_MAIN_DIRECTORY_PANEL (HIGH) — Main-Fig tuple/dict matrix > 40% empty
+    # ------------------------------------------------------------------
+    is_main_fig_script = bool(re.search(r"(?i)(?:^|_)fig\d|main_fig|build_fig", fname)) and not bool(
+        re.search(r"(?i)(?:^|_)ed\d|ext(?:ended)?_?data|supp", fname)
+    )
+    if is_main_fig_script and "# SPARSE_MATRIX_EXEMPT:" not in src:
+        for sc_name, sc_node, s_ln, e_ln, sc_txt in scopes:
+            for node in ast.walk(sc_node):
+                if isinstance(node, ast.List) and len(node.elts) >= 4:
+                    row_dicts: list[ast.Dict] = []
+                    for elt in node.elts:
+                        if isinstance(elt, ast.Tuple):
+                            d_sub = next((x for x in elt.elts if isinstance(x, ast.Dict)), None)
+                            if d_sub is not None:
+                                row_dicts.append(d_sub)
+                    if len(row_dicts) == len(node.elts) and len(row_dicts) >= 4:
+                        max_col_idx = -1
+                        populated = 0
+                        for rd in row_dicts:
+                            for k_n in rd.keys:
+                                if isinstance(k_n, ast.Constant) and isinstance(k_n.value, int):
+                                    populated += 1
+                                    if k_n.value > max_col_idx:
+                                        max_col_idx = k_n.value
+                        n_cols = max_col_idx + 1
+                        total_cells = len(row_dicts) * n_cols
+                        if n_cols >= 3 and total_cells >= 12:
+                            blank_frac = (total_cells - populated) / float(total_cells)
+                            if blank_frac > 0.40:
+                                findings.append(
+                                    {
+                                        "rule_code": "SPARSE_MAIN_DIRECTORY_PANEL",
+                                        "severity": "HIGH",
+                                        "line": getattr(node, "lineno", s_ln),
+                                        "file": fname,
+                                        "blank_fraction": round(blank_frac, 4),
+                                        "detail": (
+                                            f"Main-figure directory grid in '{sc_name}' has {total_cells - populated}/{total_cells} "
+                                            f"({blank_frac * 100:.1f}% > 40%) empty cells; demote to Extended Data Table."
+                                        ),
+                                    }
+                                )
+                                break
+
+    # ------------------------------------------------------------------
+    # 10. SYNTHETIC_BAR_OFFSET_DISTORTION (CRITICAL)
+    # ------------------------------------------------------------------
+    if "# VISUAL_OFFSET_VERIFIED:" not in src:
+        for sc_name, sc_node, s_ln, e_ln, sc_txt in scopes:
+            has_barh = "barh(" in sc_txt
+            has_bar = bool(re.search(r"\.bar\s*\(", sc_txt))
+            for node in ast.walk(sc_node):
+                if isinstance(node, ast.Call):
+                    fn_nm = node.func.attr if isinstance(node.func, ast.Attribute) else (node.func.id if isinstance(node.func, ast.Name) else "")
+                    if fn_nm in {"scatter", "plot", "barh", "bar"} and len(node.args) >= 2:
+                        # On barh plots, x (arg 0) is quantitative; on bar plots, y (arg 1) is quantitative
+                        check_args = [node.args[0]] if (fn_nm == "scatter" and has_barh) else (
+                            [node.args[1]] if fn_nm in {"barh", "bar"} else [node.args[0], node.args[1]]
+                        )
+                        for ca in check_args:
+                            has_off, expr_s = _has_large_additive_offset(ca)
+                            if has_off:
+                                findings.append(
+                                    {
+                                        "rule_code": "SYNTHETIC_BAR_OFFSET_DISTORTION",
+                                        "severity": "CRITICAL",
+                                        "line": getattr(node, "lineno", s_ln),
+                                        "file": fname,
+                                        "detail": (
+                                            f"Plotted quantitative coordinate in {fn_nm}() applies synthetic additive "
+                                            f"offset '{expr_s}', distorting true value relative to axis/threshold."
+                                        ),
+                                    }
+                                )
+                                break
+
+    # ------------------------------------------------------------------
+    # 11. INVERTED_DUAL_COLOR_POLARITY (CRITICAL)
+    # ------------------------------------------------------------------
+    if "# DUAL_COLOR_POLARITY_VERIFIED:" not in src:
+        for sc_name, sc_node, s_ln, e_ln, sc_txt in scopes:
+            # (a) bar/barh height uses signed lfc/effect while dual color uses a different count/sign comparison (up > dn)
+            m_col_if = re.search(
+                r"""\b([A-Za-z_][A-Za-z0-9_]*)\s*=\s*['"]#[0-9A-Fa-f]{6}['"]\s+if\s+([A-Za-z_][A-Za-z0-9_]*)\s*(?:>|>=|<|<=)\s*([A-Za-z_][A-Za-z0-9_]*)\s+else\s+['"]#[0-9A-Fa-f]{6}['"]""",
+                sc_txt,
+            )
+            if m_col_if and re.search(r"\.barh?\s*\(", sc_txt):
+                c_var, lhs_v, rhs_v = m_col_if.group(1), m_col_if.group(2), m_col_if.group(3)
+                # Find bar length variable
+                m_bh = re.search(r"\.barh?\s*\(\s*[^,]+,\s*([A-Za-z_][A-Za-z0-9_]*)", sc_txt)
+                bar_v = m_bh.group(1) if m_bh else ""
+                if bar_v and bar_v not in {lhs_v, rhs_v} and re.search(r"(?i)(?:lfc|logfc|log2fc|effect|beta|delta|diff|g|rho)", bar_v):
+                    col_ln = s_ln + sc_txt[: m_col_if.start()].count("\n")
+                    findings.append(
+                        {
+                            "rule_code": "INVERTED_DUAL_COLOR_POLARITY",
+                            "severity": "CRITICAL",
+                            "line": col_ln,
+                            "file": fname,
+                            "detail": (
+                                f"Bar polarity in '{sc_name}' colors by '{lhs_v} > {rhs_v}' while plotting bar length "
+                                f"from distinct signed variable '{bar_v}', allowing positive bars to receive negative color."
+                            ),
+                        }
+                    )
+
+            # (b) Diverging Red(+)/Blue(-) heatmap overlaid with red arcs for negative correlations via abs(r)
+            has_div_cmap = bool(re.search(r"(?i)(?:TwoSlopeNorm|CMAP_DIV|RdBu_r|coolwarm|bwr)", sc_txt))
+            m_abs_r = re.search(r"abs\s*\(\s*(?:float\s*\()?\s*[^)\n]*(?:Partial_Rank_r|\brho\b|\bcorr\b|\.r\b)", sc_txt, re.I)
+            if has_div_cmap and m_abs_r and _RED_ARC_HEX_RE.search(sc_txt[m_abs_r.start(): m_abs_r.start() + 300]):
+                # Verify if referenced TSV contains negative correlations < -0.3 (or flag directly when no TSV)
+                has_neg_corr = True
+                for rel_t, (_, t_fields, t_rows) in loaded_tables.items():
+                    if rel_t not in sc_txt:
+                        continue
+                    r_col = next((c for c in t_fields if c.lower() in {"partial_rank_r", "rho", "spearman_rho", "r", "corr"}), None)
+                    if r_col:
+                        rvals = [v for row in t_rows if (v := _to_float(row.get(r_col))) is not None]
+                        if rvals:
+                            has_neg_corr = any(v < -0.3 for v in rvals)
+                            break
+                if has_neg_corr:
+                    arc_ln = s_ln + sc_txt[: m_abs_r.start()].count("\n")
+                    findings.append(
+                        {
+                            "rule_code": "INVERTED_DUAL_COLOR_POLARITY",
+                            "severity": "CRITICAL",
+                            "line": arc_ln,
+                            "file": fname,
+                            "detail": (
+                                f"Panel '{sc_name}' uses a diverging positive-red colormap while painting negative "
+                                "correlations (r < -0.3 via abs()) with red/crimson overlay arcs (inverted polarity)."
+                            ),
+                        }
+                    )
+
+    # ------------------------------------------------------------------
+    # 12. CI_SPANS_NULL_COLORED_SIGNIFICANT (CRITICAL) — static + TSV-aware
+    # ------------------------------------------------------------------
+    if "# CI_NULL_CONSISTENCY_VERIFIED:" not in src:
+        for sc_name, sc_node, s_ln, e_ln, sc_txt in scopes:
+            has_se_ci = bool(re.search(r"1\.96\s*\*\s*(?:se|se_[a-z0-9_]+)", sc_txt, re.I))
+            has_direct_ci = bool(re.search(r"(?i)\b(?:ci_lo|ci_low|ci_lower|lower_ci)\b", sc_txt)) and bool(
+                re.search(r"(?i)\b(?:ci_hi|ci_high|ci_upper|upper_ci)\b", sc_txt)
+            )
+            if not (has_se_ci or has_direct_ci):
+                continue
+            m_sig_p = re.search(r"(?i)(P_Raw|P_Wilcoxon_Paired|P_Wilcoxon|P_Value|P_MWU)\s*\)\s*<\s*0\.05|\.(P_Raw|P_Wilcoxon_Paired|P_Wilcoxon|P_Value|P_MWU)\s*<\s*0\.05", sc_txt)
+            if not m_sig_p:
+                continue
+            p_col_hint = m_sig_p.group(1) or m_sig_p.group(2)
+            # Check resolved TSV for rows where CI spans 0 yet p < 0.05 (or CI excludes 0 yet p >= 0.05)
+            for rel_t, (tfp, t_fields, t_rows) in loaded_tables.items():
+                if rel_t not in sc_txt:
+                    continue
+                tlow = {c.lower(): c for c in t_fields}
+                p_col_actual = tlow.get(p_col_hint.lower())
+                eff_c = next((tlow[k] for k in ("hedges_g", "g", "cohens_d", "paired_cohens_d", "d", "effect_size", "effect", "beta") if k in tlow), None)
+                ci_lo_c = next((tlow[k] for k in ("ci_lo", "ci_low", "ci_lower", "lower_ci") if k in tlow), None)
+                ci_hi_c = next((tlow[k] for k in ("ci_hi", "ci_high", "ci_upper", "upper_ci") if k in tlow), None)
+                if not p_col_actual or (not eff_c and not (ci_lo_c and ci_hi_c)):
+                    continue
+                use_26 = "26.0 / (18.0 * 8.0)" in sc_txt or "26 / (18 * 8)" in sc_txt
+                n_col_c = next((tlow[k] for k in ("n_paired", "n_patients", "n") if k in tlow), None)
+                bad_pts = 0
+                for r in t_rows:
+                    pv = _to_float(r.get(p_col_actual))
+                    if pv is None:
+                        continue
+                    lo = hi = None
+                    if ci_lo_c and ci_hi_c:
+                        lo = _to_float(r.get(ci_lo_c))
+                        hi = _to_float(r.get(ci_hi_c))
+                    if (lo is None or hi is None) and eff_c:
+                        ev = _to_float(r.get(eff_c))
+                        if ev is None:
+                            continue
+                        if use_26:
+                            se_v = math.sqrt(26.0 / (18.0 * 8.0) + (ev ** 2) / 52.0)
+                        elif n_col_c and (nv := _to_float(r.get(n_col_c))) is not None and nv >= 2:
+                            se_v = math.sqrt(1.0 / nv + (ev ** 2) / (2.0 * nv))
+                        else:
+                            continue
+                        lo, hi = ev - 1.96 * se_v, ev + 1.96 * se_v
+                    if lo is None or hi is None:
+                        continue
+                    spans_zero = (lo <= 0.0 <= hi)
+                    if (pv < 0.05 and spans_zero) or (pv >= 0.05 and not spans_zero):
+                        bad_pts += 1
+                if bad_pts > 0:
+                    sig_ln = s_ln + sc_txt[: m_sig_p.start()].count("\n")
+                    findings.append(
+                        {
+                            "rule_code": "CI_SPANS_NULL_COLORED_SIGNIFICANT",
+                            "severity": "CRITICAL",
+                            "line": sig_ln,
+                            "file": fname,
+                            "mismatched_points": bad_pts,
+                            "detail": (
+                                f"Panel '{sc_name}' colors significance via {p_col_actual}<0.05 while plotting "
+                                f"95% CIs that contradict null-crossing on {bad_pts} row(s) of '{tfp.name}'."
+                            ),
+                        }
+                    )
+                    break
+
+    return findings
+
+
+def audit_cross_script_cutpoint_switches(scripts: Sequence[str | Path]) -> list[dict[str, Any]]:
+    """Detect undisclosed patient-stratification cutpoint switches across scripts/panels in a bundle."""
+    regimes_by_panel: list[tuple[str, str, int, str]] = []  # (file, scope, line, regime)
+    for sp in scripts:
+        p = Path(sp)
+        if not p.is_file() or p.suffix.lower() != ".py":
+            continue
+        try:
+            src = p.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if "# CROSS_PANEL_CUTPOINT_DISCLOSED:" in src:
+            continue
+        lines = src.splitlines()
+        try:
+            tree = ast.parse(src, filename=str(p))
+        except SyntaxError:
+            continue
+        for sc_name, _, s_ln, _, sc_txt in _extract_scopes(tree, lines):
+            has_med = bool(re.search(r"(?i)(?:Med_TwoHit_Tier|Med\s*[×x]\s*Med|Prespecified_Median_x_Median)", sc_txt))
+            has_tail = bool(re.search(r"(?i)(?:Coupling_Group|COUP18|DISC8|thr_x\s*=\s*-0\.95|Tail\s*<\s*-0\.95)", sc_txt))
+            if has_med and not has_tail:
+                regimes_by_panel.append((p.name, sc_name, s_ln, "MedxMed"))
+            elif has_tail and not has_med:
+                regimes_by_panel.append((p.name, sc_name, s_ln, "Tail_095_DISC8"))
+
+    med_hits = [r for r in regimes_by_panel if r[3] == "MedxMed"]
+    tail_hits = [r for r in regimes_by_panel if r[3] == "Tail_095_DISC8"]
+    if med_hits and tail_hits:
+        m0 = med_hits[0]
+        t0 = tail_hits[0]
+        return [
+            {
+                "rule_code": "UNDISCLOSED_CROSS_PANEL_CUTPOINT_SWITCH",
+                "severity": "CRITICAL",
+                "line": t0[2],
+                "file": t0[0],
+                "detail": (
+                    f"Undisclosed cross-panel cutpoint switch: '{m0[0]}:{m0[1]}' stratifies by MedxMed "
+                    f"while '{t0[0]}:{t0[1]}' switches to Tail<-0.95/DISC8 without # CROSS_PANEL_CUTPOINT_DISCLOSED:."
+                ),
+            }
+        ]
+    return []

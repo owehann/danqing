@@ -555,7 +555,9 @@ _OPPOSITE_DISCLOSURE_RE = re.compile(
     r"(?i)(?:\bopp\.?\b|\bopposite\b|\breversed?\b|\binverted?\b|\brefuted\b|\bdiscordant\b|\bnot\s+confirmed\b)"
 )
 _POSITIVE_CONFIRM_COLOR_RE = re.compile(
-    r"(?i)(?:^green$|^#009e73$|^#2a9d8f$|^#1b9e77$|^#2ca02c$|^#16a34a$|^#10b981$|^#22c55e$|^#2b59c3$|^#1f77b4$|^blue$|^teal$|^emerald$)"
+    r"(?i)(?:^green$|^#009e73$|^#2a9d8f$|^#1b9e77$|^#2ca02c$|^#16a34a$|^#10b981$|^#22c55e$|"
+    r"^#2b59c3$|^#1f77b4$|^#4f9a8a$|^#1e4d45$|^#3e8478$|^#4a749f$|^#3b7a57$|^#00a087$|^#3c5488$|"
+    r"^blue$|^teal$|^emerald$)"
 )
 _NEG_CONTROL_LABEL_RE = re.compile(
     r"(?i)(?:\(\s*ctrl\s*\)|\bneg(?:ative)?\.?\s*ctrl\b|\bnegative\s+control\b|\bspecificity\s+control\b|\bnull\s+control\b|\bexpected\s+null\b)"
@@ -590,13 +592,31 @@ def audit_table_polarity_and_control_honesty(
             or f"row_{idx}"
         ).strip()
         sign_match = str(low.get("sign_match") or "").strip().lower()
-        verdict = str(low.get("verdict") or low.get("final_verdict") or low.get("status") or "").strip()
-        role = str(low.get("role") or low.get("family") or low.get("hypothesis_family") or low.get("tier") or "").strip()
+        verdict = str(
+            low.get("verdict")
+            or low.get("final_verdict")
+            or low.get("sap_v1_1_verdict")
+            or low.get("sap_verdict")
+            or low.get("scorecard_verdict")
+            or low.get("status")
+            or ""
+        ).strip()
+        role = str(
+            low.get("role")
+            or low.get("family")
+            or low.get("hypothesis_family")
+            or low.get("analysis_status")
+            or low.get("tier")
+            or ""
+        ).strip()
         exp_sign_raw = low.get("expected_sign")
         eff_raw = (
             low.get("effect")
             if low.get("effect") is not None
-            else low.get("pooled_hedges_g", low.get("hedges_g", low.get("beta", low.get("log2fc", low.get("rho")))))
+            else low.get(
+                "pooled_hedges_g_r_vs_nr",
+                low.get("pooled_hedges_g", low.get("headline_g", low.get("hedges_g", low.get("effect_size", low.get("beta", low.get("log2fc", low.get("rho"))))))),
+            )
         )
         is_opposite = False
         if sign_match in {"false", "0", "no", "f", "mismatch", "opposite"}:

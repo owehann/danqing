@@ -384,6 +384,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             scripts=ns.scripts,
             images=ns.images,
             figures_dir=ns.figures_dir or None,
+            evidence_bundle=ns.evidence_bundle or None,
             target_width_in=ns.target_width_in,
             min_l=ns.min_l,
             max_delta_l=ns.max_delta_l,

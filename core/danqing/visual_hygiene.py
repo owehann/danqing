@@ -672,6 +672,7 @@ def _dict_pairs(node: ast.Dict) -> list[tuple[str, ast.AST]]:
 def _inspect_referenced_csv_stats(src: str, base_dir: Path) -> dict[str, Any]:
     """Read row count and positive numeric values from CSV/TSV files referenced in a plotting script."""
     import csv
+    from .visual_forensics_v321 import resolve_referenced_tables
 
     paths_seen: list[str] = []
     max_rows = 0
@@ -679,14 +680,8 @@ def _inspect_referenced_csv_stats(src: str, base_dir: Path) -> dict[str, Any]:
     pos_vals: list[float] = []
     headers: list[str] = []
 
-    for m in re.finditer(r"""["']([^"'\n]+\.(?:csv|tsv))["']""", src):
-        rel = m.group(1)
-        if rel in paths_seen:
-            continue
-        cand = Path(rel)
-        if not cand.is_absolute():
-            cand = (base_dir / rel).resolve()
-        if not cand.is_file():
+    for rel, cand in resolve_referenced_tables(src, base_dir / "__probe__.py"):
+        if rel in paths_seen or not cand.is_file():
             continue
         paths_seen.append(rel)
         delim = "\t" if cand.suffix.lower() == ".tsv" else ","
@@ -724,7 +719,12 @@ def _inspect_referenced_csv_stats(src: str, base_dir: Path) -> dict[str, Any]:
     }
 
 
-def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dict[str, Any]:
+def audit_plotting_script(
+    path: str | Path,
+    target_width_in: float = 9.2,
+    *,
+    allowed_claim_scope: str | None = None,
+) -> dict[str, Any]:
     """Static AST + source inspection for publication visual & projected typography hygiene.
 
     Checks:
@@ -2273,6 +2273,22 @@ def audit_plotting_script(path: str | Path, target_width_in: float = 9.2) -> dic
                     }
                 )
 
+    # v3.2.1 TSV-aware & AST visual semantic forensics
+    from .visual_forensics_v321 import audit_script_v321_semantics
+
+    seen_v321 = {(f.get("rule_code"), f.get("file"), int(f.get("line") or 0)) for f in findings}
+    for vhit in audit_script_v321_semantics(
+        src,
+        tree,
+        p,
+        plot_strings,
+        allowed_claim_scope=allowed_claim_scope,
+    ):
+        vkey = (vhit.get("rule_code"), vhit.get("file"), int(vhit.get("line") or 0))
+        if vkey not in seen_v321:
+            seen_v321.add(vkey)
+            findings.append(vhit)
+
     passed = len(findings) == 0
     return {
         "path": p.name,
@@ -3755,7 +3771,13 @@ def verify_figure_provenance_bundle(
     pngs = sorted(
         p for p in fdir.iterdir() if p.is_file() and p.suffix.lower() == ".png" and not p.name.startswith(".")
     )
+    if not pngs:
+        pngs = sorted(
+            p for p in fdir.rglob("*.png") if p.is_file() and not p.name.startswith(".")
+        )
     verified_count = 0
+    child_canvas_manifests: list[dict[str, Any]] = []
+    seen_child_manifest_paths: set[Path] = set()
     seen_row_hashes: dict[str, str] = {}
     all_bundle_cutpoints: list[dict[str, Any]] = []
     hit_keys = (
@@ -3773,7 +3795,8 @@ def verify_figure_provenance_bundle(
         cand_a = Path(f"{png}.canvas.json")
         cand_b = png.with_suffix(".canvas.json")
         cand_cert = Path(f"{png}.cert.json")
-        m_path = cand_a if cand_a.is_file() else (cand_b if cand_b.is_file() else (cand_cert if cand_cert.is_file() else None))
+        cand_cert_b = png.with_suffix(".cert.json")
+        m_path = next((c for c in (cand_a, cand_b, cand_cert, cand_cert_b) if c.is_file()), None)
         if m_path is None:
             if require_all:
                 findings.append(
@@ -3869,10 +3892,57 @@ def verify_figure_provenance_bundle(
             if isinstance(cp_rec, dict):
                 all_bundle_cutpoints.append({**cp_rec, "file": png.name})
 
+        # Follow Typst plate .cert.json -> inputs[] child .canvas.json manifests
+        if m_path.name.endswith(".cert.json") and isinstance(mdata.get("inputs"), list):
+            for inp in mdata["inputs"]:
+                cand_rel = inp.get("canvas_manifest") or inp.get("manifest") or inp.get("path") if isinstance(inp, dict) else (str(inp) if isinstance(inp, str) else "")
+                if not cand_rel:
+                    continue
+                cp_p = Path(cand_rel)
+                if not cp_p.is_absolute():
+                    cp_p = (m_path.parent / cp_p).resolve()
+                if not cp_p.name.endswith(".canvas.json"):
+                    for cp_cand in (
+                        Path(f"{cp_p}.canvas.json"),
+                        cp_p.with_suffix(".png.canvas.json"),
+                        cp_p.with_suffix(".canvas.json"),
+                    ):
+                        if cp_cand.is_file():
+                            cp_p = cp_cand
+                            break
+                if cp_p.is_file() and cp_p.name.endswith(".canvas.json") and cp_p not in seen_child_manifest_paths:
+                    seen_child_manifest_paths.add(cp_p)
+                    try:
+                        cm_obj = json.loads(cp_p.read_text(encoding="utf-8"))
+                        if isinstance(cm_obj, dict):
+                            child_canvas_manifests.append(cm_obj)
+                            for cp_rec in cm_obj.get("cutpoint_records") or []:
+                                if isinstance(cp_rec, dict):
+                                    all_bundle_cutpoints.append({**cp_rec, "file": cp_p.name})
+                    except Exception:
+                        pass
+        elif m_path.name.endswith(".canvas.json") and m_path.resolve() not in seen_child_manifest_paths:
+            seen_child_manifest_paths.add(m_path.resolve())
+            child_canvas_manifests.append(mdata)
+
         if png_ok:
             verified_count += 1
 
-    if len(all_bundle_cutpoints) >= 2:
+    if child_canvas_manifests:
+        from .cross_modal_forensics import audit_cross_panel_canvas_manifests
+
+        cm_rep = audit_cross_panel_canvas_manifests(child_canvas_manifests)
+        for cp_hit in cm_rep.get("findings") or []:
+            findings.append(
+                {
+                    "rule_code": cp_hit["rule_code"],
+                    "severity": cp_hit["severity"],
+                    "line": 1,
+                    "file": str(cp_hit.get("file") or fdir.name),
+                    "detail": cp_hit["detail"],
+                }
+            )
+    elif len(all_bundle_cutpoints) >= 2:
         from .evidence_shield import audit_cutpoint_consistency
 
         for cp_hit in audit_cutpoint_consistency(all_bundle_cutpoints, source_name=fdir.name):
@@ -3893,6 +3963,7 @@ def verify_figure_provenance_bundle(
         "figures_dir": str(fdir),
         "total_images": len(pngs),
         "verified_count": verified_count,
+        "child_canvas_manifests_verified": len(child_canvas_manifests),
         "findings": findings,
     }
 
@@ -3902,22 +3973,44 @@ def audit_visual_bundle(
     scripts: Sequence[str | Path] = (),
     images: Sequence[str | Path] = (),
     figures_dir: str | Path | None = None,
+    evidence_bundle: str | Path | None = None,
     target_width_in: float = 9.2,
     min_l: float = 95.0,
     max_delta_l: float = 22.0,
     max_blank_frac: float = 0.35,
 ) -> dict[str, Any]:
-    """Run all P5 + v3.0 visual hygiene & provenance gates over plotting scripts and raster images."""
+    """Run all P5 + v3.0 + v3.2.1 visual hygiene, cross-panel & provenance gates over plotting scripts and raster images."""
     script_reports: list[dict[str, Any]] = []
     all_findings: list[dict[str, Any]] = []
+
+    allowed_scope: str | None = None
+    if evidence_bundle:
+        eb_p = Path(evidence_bundle)
+        if eb_p.is_file():
+            try:
+                eb_obj = json.loads(eb_p.read_text(encoding="utf-8"))
+                if isinstance(eb_obj, dict):
+                    dc_obj = eb_obj.get("design_constraints") if isinstance(eb_obj.get("design_constraints"), dict) else {}
+                    raw_scope = eb_obj.get("allowed_claim_scope") or dc_obj.get("allowed_claim_scope")
+                    if raw_scope:
+                        allowed_scope = str(raw_scope).strip()
+            except Exception:
+                pass
 
     for sp in scripts:
         if Path(sp).suffix.lower() == ".r":
             rep = audit_r_plotting_script(sp, target_width_in=target_width_in)
         else:
-            rep = audit_plotting_script(sp, target_width_in=target_width_in)
+            rep = audit_plotting_script(sp, target_width_in=target_width_in, allowed_claim_scope=allowed_scope)
         script_reports.append(rep)
         all_findings.extend(rep["findings"])
+
+    if scripts:
+        from .visual_forensics_v321 import audit_cross_script_cutpoint_switches
+
+        for cp_hit in audit_cross_script_cutpoint_switches(scripts):
+            if not any(f.get("rule_code") == cp_hit["rule_code"] for f in all_findings):
+                all_findings.append(cp_hit)
 
     lum_report: dict[str, Any] | None = None
     margin_reports: list[dict[str, Any]] = []
@@ -3932,7 +4025,12 @@ def audit_visual_bundle(
     provenance_report: dict[str, Any] | None = None
     if figures_dir:
         provenance_report = verify_figure_provenance_bundle(figures_dir, require_all=True)
-        all_findings.extend(provenance_report["findings"])
+        for pf in provenance_report["findings"]:
+            if not any(
+                f.get("rule_code") == pf.get("rule_code") and f.get("file") == pf.get("file")
+                for f in all_findings
+            ):
+                all_findings.append(pf)
 
     passed = len(all_findings) == 0
     out: dict[str, Any] = {

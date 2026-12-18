@@ -2165,10 +2165,11 @@ def audit_source_data_figure_roundtrip(
 def audit_cross_panel_canvas_manifests(
     canvas_manifests: Sequence[dict[str, Any]],
 ) -> dict[str, Any]:
-    """Cross-panel & cross-figure audit over Danqing .canvas.json manifests (v3.2.0)."""
+    """Cross-panel & cross-figure audit over Danqing .canvas.json manifests (v3.2.1)."""
     from .evidence_shield import audit_cutpoint_consistency
 
     all_cp: list[dict[str, Any]] = []
+    inferred_regimes: list[tuple[str, str, str]] = []
     for idx, m in enumerate(canvas_manifests):
         if not isinstance(m, dict):
             continue
@@ -2176,11 +2177,34 @@ def audit_cross_panel_canvas_manifests(
         for rec in m.get("cutpoint_records") or []:
             if isinstance(rec, dict):
                 all_cp.append({**rec, "file": rec.get("file") or src})
-    hits = audit_cutpoint_consistency(all_cp, source_name="cross_panel_canvas_bundle")
+        blob = " ".join(str(s) for s in (m.get("canvas_strings") or []))
+        if re.search(r"(?i)(?:Med\s*[×x]\s*Med|Median\s*[×x]\s*Median|Med_TwoHit)", blob):
+            inferred_regimes.append((src, "median_x_median", "MedxMed"))
+        if re.search(r"(?i)(?:COUP18|DISC8|Tail\s*<\s*-?0\.95|Coupling\s*<\s*-?0\.95)", blob):
+            inferred_regimes.append((src, "tail_threshold_095", "Tail<-0.95/DISC8"))
+    hits = list(audit_cutpoint_consistency(all_cp, source_name="cross_panel_canvas_bundle"))
+    if not hits and inferred_regimes:
+        regimes_seen = {r[1] for r in inferred_regimes}
+        if len(regimes_seen) >= 2:
+            files_a = sorted({r[0] for r in inferred_regimes if r[1] == "median_x_median"})
+            files_b = sorted({r[0] for r in inferred_regimes if r[1] == "tail_threshold_095"})
+            if files_a and files_b and set(files_a) != set(files_b):
+                hits.append(
+                    {
+                        "rule_code": "UNDISCLOSED_CROSS_PANEL_CUTPOINT_SWITCH",
+                        "severity": "CRITICAL",
+                        "file": files_b[0],
+                        "detail": (
+                            f"Cross-panel cutpoint switch detected across canvas manifests without reconciliation: "
+                            f"{files_a[0]} uses MedxMed stratification while {files_b[0]} switches to Tail<-0.95/DISC8."
+                        ),
+                    }
+                )
     return {
         "status": "CLEAN" if not hits else "CONTRADICTIONS_DETECTED",
         "passed": len(hits) == 0,
         "cutpoint_records_checked": len(all_cp),
+        "manifests_checked": len(canvas_manifests),
         "findings": hits,
     }
 

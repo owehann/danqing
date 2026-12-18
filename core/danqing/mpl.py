@@ -1841,35 +1841,38 @@ def extract_figure_canvas_manifest(
         if leg_obj_v32 is not None and leg_obj_v32.get_visible():
             leg_handles_v32 = getattr(leg_obj_v32, "legend_handles", None) or getattr(leg_obj_v32, "legendHandles", []) or []
             leg_texts_v32 = [t.get_text().strip() for t in leg_obj_v32.get_texts()]
-            # Collect plotted scatter points grouped by RGB color (only for discrete scatter plots <=200 pts)
+            # Collect plotted scatter points grouped by RGB color (also aggregate sibling axes if legend is shared)
             sc_color_counts: list[tuple[tuple[float, float, float], int, str]] = []
-            for coll in getattr(ax, "collections", []):
-                if not coll.get_visible():
-                    continue
-                offs_fn = getattr(coll, "get_offsets", None)
-                if not callable(offs_fn):
-                    continue
-                try:
-                    offs = np.asarray(offs_fn(), dtype=float)
-                except Exception:
-                    continue
-                if offs.ndim != 2 or offs.shape[0] == 0 or offs.shape[0] > 200:
-                    continue
-                fcs = getattr(coll, "get_facecolors", lambda: [])()
-                lbl_c = str(coll.get_label() or "").strip()
-                if len(fcs) == 1:
-                    rgb_t = (float(fcs[0][0]), float(fcs[0][1]), float(fcs[0][2]))
-                    sc_color_counts.append((rgb_t, int(offs.shape[0]), lbl_c))
-                elif len(fcs) == offs.shape[0]:
-                    # Per-point colored scatter: bucket by quantized RGB
-                    buckets: dict[tuple[int, int, int], tuple[tuple[float, float, float], int]] = {}
-                    for pt_c in fcs:
-                        rgb_t = (float(pt_c[0]), float(pt_c[1]), float(pt_c[2]))
-                        key_q = (int(round(rgb_t[0] * 20)), int(round(rgb_t[1] * 20)), int(round(rgb_t[2] * 20)))
-                        prev_rgb, prev_n = buckets.get(key_q, (rgb_t, 0))
-                        buckets[key_q] = (prev_rgb, prev_n + 1)
-                    for rgb_t, cnt_b in buckets.values():
-                        sc_color_counts.append((rgb_t, cnt_b, lbl_c))
+            axes_for_leg = [ax]
+            if len(fig.axes) > 1 and sum(1 for a2 in fig.axes if a2.get_legend() is not None and a2.get_legend().get_visible()) == 1:
+                axes_for_leg = [a2 for a2 in fig.axes if a2.get_visible()]
+            for ax_sc in axes_for_leg:
+                for coll in getattr(ax_sc, "collections", []):
+                    if not coll.get_visible():
+                        continue
+                    offs_fn = getattr(coll, "get_offsets", None)
+                    if not callable(offs_fn):
+                        continue
+                    try:
+                        offs = np.asarray(offs_fn(), dtype=float)
+                    except Exception:
+                        continue
+                    if offs.ndim != 2 or offs.shape[0] == 0 or offs.shape[0] > 200:
+                        continue
+                    fcs = getattr(coll, "get_facecolors", lambda: [])()
+                    lbl_c = str(coll.get_label() or "").strip()
+                    if len(fcs) == 1:
+                        rgb_t = (float(fcs[0][0]), float(fcs[0][1]), float(fcs[0][2]))
+                        sc_color_counts.append((rgb_t, int(offs.shape[0]), lbl_c))
+                    elif len(fcs) == offs.shape[0]:
+                        buckets: dict[tuple[int, int, int], tuple[tuple[float, float, float], int]] = {}
+                        for pt_c in fcs:
+                            rgb_t = (float(pt_c[0]), float(pt_c[1]), float(pt_c[2]))
+                            key_q = (int(round(rgb_t[0] * 20)), int(round(rgb_t[1] * 20)), int(round(rgb_t[2] * 20)))
+                            prev_rgb, prev_n = buckets.get(key_q, (rgb_t, 0))
+                            buckets[key_q] = (prev_rgb, prev_n + 1)
+                        for rgb_t, cnt_b in buckets.values():
+                            sc_color_counts.append((rgb_t, cnt_b, lbl_c))
 
             if sc_color_counts:
                 for lh, lt in zip(leg_handles_v32, leg_texts_v32):
@@ -1966,6 +1969,63 @@ def extract_figure_canvas_manifest(
                                 )
                 except Exception:
                     pass
+            # (b) Sparse categorical integer-lattice scatter/bubble directory matrix (>40% empty cells on >=12-cell grid)
+            def _is_num_tick(lbl_s: str) -> bool:
+                s_c = str(lbl_s or "").strip().replace("−", "-").rstrip("%")
+                try:
+                    float(s_c)
+                    return True
+                except ValueError:
+                    return False
+
+            x_is_cat = len(x_ticks) >= 3 and not all(_is_num_tick(t) for t in x_ticks)
+            y_is_cat = len(y_ticks) >= 4 and not all(_is_num_tick(t) for t in y_ticks)
+            if x_is_cat and y_is_cat and not getattr(ax, "images", []):
+                total_grid = len(x_ticks) * len(y_ticks)
+                if total_grid >= 12:
+                    data_coords: set[tuple[int, int]] = set()
+                    all_coords: set[tuple[int, int]] = set()
+                    for coll_g in getattr(ax, "collections", []):
+                        if not coll_g.get_visible():
+                            continue
+                        offs_fn_g = getattr(coll_g, "get_offsets", None)
+                        if not callable(offs_fn_g):
+                            continue
+                        try:
+                            offs_g = np.asarray(offs_fn_g(), dtype=float)
+                            sizes_g = np.asarray(getattr(coll_g, "get_sizes", lambda: [])(), dtype=float)
+                        except Exception:
+                            continue
+                        if offs_g.ndim != 2 or offs_g.shape[0] == 0:
+                            continue
+                        is_int_grid = all(
+                            abs(pt[0] - round(pt[0])) < 0.05 and abs(pt[1] - round(pt[1])) < 0.05
+                            for pt in offs_g[:50]
+                        )
+                        if not is_int_grid:
+                            continue
+                        is_tiny_placeholder = (sizes_g.size > 0 and float(np.max(sizes_g)) <= 10.0)
+                        for pt in offs_g:
+                            coord = (int(round(pt[0])), int(round(pt[1])))
+                            all_coords.add(coord)
+                            if not is_tiny_placeholder:
+                                data_coords.add(coord)
+                    if all_coords and data_coords and len(all_coords) <= total_grid:
+                        blank_grid = max(0, total_grid - len(data_coords))
+                        blank_frac_g = blank_grid / float(total_grid)
+                        if blank_frac_g > 0.40:
+                            stat_graphics_hits.append(
+                                {
+                                    "rule_code": "SPARSE_MAIN_DIRECTORY_PANEL",
+                                    "severity": "HIGH",
+                                    "ax_index": ax_index,
+                                    "blank_fraction": round(blank_frac_g, 4),
+                                    "detail": (
+                                        f"Axes[{ax_index}] discrete bubble/directory grid has {blank_grid}/{total_grid} "
+                                        f"({blank_frac_g * 100:.1f}% > 40%) empty cells; demote to Extended Data Table."
+                                    ),
+                                }
+                            )
 
         ax_pos = ax.get_position()
         ax_disp_bb = ax.get_window_extent(renderer)
@@ -2542,6 +2602,9 @@ def extract_figure_canvas_manifest(
         axes_geometries.append(
             {
                 "ax_index": ax_index,
+                "bbox": [round(float(ax_pos.x0), 4), round(float(ax_pos.y0), 4), round(float(ax_pos.width), 4), round(float(ax_pos.height), 4)],
+                "cx": round(0.5 * (float(ax_pos.x0) + float(ax_pos.x1)), 4),
+                "cy": round(0.5 * (float(ax_pos.y0) + float(ax_pos.y1)), 4),
                 "ax_strings": ax_strings,
                 "tick_labels": {"x": x_ticks, "y": y_ticks},
                 "xlim": xlim,
