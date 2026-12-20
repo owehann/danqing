@@ -878,30 +878,36 @@ def audit_image_duplications(
 # ---------------------------------------------------------------------------
 
 def _strip_slide_footer_band(rgb: np.ndarray) -> np.ndarray:
-    """Strip a thin native slide footer band below a clear whitespace gap in the bottom 12%."""
+    """Strip native slide footer text and thin divider rules below a clear whitespace gap in the bottom 15%."""
     h = rgb.shape[0]
     if h < 100:
         return rgb
     gray = 0.2126 * rgb[..., 0].astype(np.float64) + 0.7152 * rgb[..., 1].astype(np.float64) + 0.0722 * rgb[..., 2].astype(np.float64)
     row_has_ink = (gray < 245.0).mean(axis=1) > 0.002
-    # Scan upward from bottom 12% for a whitespace gap >= 8px separating footer from plate body
-    start_scan = int(h * 0.86)
-    gap_run = 0
-    cut_y: int | None = None
-    has_bottom_ink = bool(row_has_ink[int(h * 0.925):].any())
-    if has_bottom_ink:
-        for y in range(h - 1, start_scan, -1):
-            if not row_has_ink[y]:
-                gap_run += 1
-            else:
-                if gap_run >= 8 and y < int(h * 0.96):
-                    cut_y = y + 1
-                    break
-                gap_run = 0
-        if cut_y is None:
-            cut_y = int(h * 0.925)
-        return rgb[:cut_y]
-    return rgb
+    if not bool(row_has_ink[int(h * 0.92):].any()):
+        return rgb
+    # Find all whitespace gaps inside bottom 15% (y in [0.85*h, 0.98*h]) that lie above footer ink
+    y_start = int(h * 0.85)
+    y_end = int(h * 0.98)
+    gaps: list[tuple[int, int]] = []  # (gap_len, gap_start_y)
+    run_len = 0
+    run_start = y_start
+    for y in range(y_start, y_end):
+        if not row_has_ink[y]:
+            if run_len == 0:
+                run_start = y
+            run_len += 1
+        else:
+            if run_len >= 8:
+                gaps.append((run_len, run_start))
+            run_len = 0
+    if not gaps:
+        return rgb[: int(h * 0.925)]
+    # Prefer the largest whitespace gap (separates main plate from divider line + footer text)
+    best_len, best_start = max(gaps, key=lambda item: (item[0], -item[1]))
+    if best_len >= 8:
+        return rgb[:best_start]
+    return rgb[: int(h * 0.925)]
 
 
 def _shift_invariant_ink_diff(

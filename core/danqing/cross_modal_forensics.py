@@ -2503,17 +2503,27 @@ def audit_vector_cell_text_overflow(
         try:
             cm = json.loads(c_cand.read_text(encoding="utf-8"))
             fig_w_pt = float(cm.get("fig_width_in") or 0.0) * 72.0
-            root_el = ET.fromstring(p.read_text(encoding="utf-8", errors="replace"))
+            fig_h_pt = float(cm.get("fig_height_in") or 0.0) * 72.0
+            svg_raw = p.read_text(encoding="utf-8", errors="replace")
+            root_el = ET.fromstring(svg_raw)
         except Exception:
             return findings
-        if fig_w_pt <= 0:
+        if fig_w_pt <= 0 or fig_h_pt <= 0:
             return findings
-        # Check heatmap axes in canvas manifest (xlim=[-0.5, n-0.5] with n xticks)
+        # Only inspect SVGs that actually render a heatmap (<image> or >=4 <rect> cell patches)
+        has_heatmap_elem = ("<image" in svg_raw) or (svg_raw.count("<rect") >= 8)
+        if not has_heatmap_elem:
+            return findings
+        # Check heatmap axes in canvas manifest (xlim=[-0.5, n-0.5] with n xticks and >=2 yticks, no line/bar/scatter series)
         for ag in cm.get("axes_geometries") or []:
+            if ag.get("line_series") or ag.get("bar_series") or ag.get("scatter_series"):
+                continue
             xlim = ag.get("xlim") or []
+            ylim = ag.get("ylim") or []
             ticks_x = (ag.get("tick_labels") or {}).get("x") or []
+            ticks_y = (ag.get("tick_labels") or {}).get("y") or []
             bbox = ag.get("bbox") or []
-            if len(xlim) != 2 or len(bbox) != 4 or len(ticks_x) < 2:
+            if len(xlim) != 2 or len(ylim) != 2 or len(bbox) != 4 or len(ticks_x) < 2 or len(ticks_y) < 2:
                 continue
             span_x = abs(float(xlim[1]) - float(xlim[0]))
             if abs(span_x - float(len(ticks_x))) > 0.6:
@@ -2521,25 +2531,34 @@ def audit_vector_cell_text_overflow(
             cell_w_pt = (fig_w_pt * float(bbox[2])) / float(len(ticks_x))
             if cell_w_pt <= 2.0 or cell_w_pt > 60.0:
                 continue
-            # Scan <text> elements inside the SVG that are centered cell annotations (text-anchor: middle)
             ax_x0_pt = fig_w_pt * float(bbox[0])
             ax_x1_pt = fig_w_pt * (float(bbox[0]) + float(bbox[2]))
+            # SVG y=0 is top; Matplotlib bbox y0 is bottom
+            ax_y_top_pt = fig_h_pt * (1.0 - (float(bbox[1]) + float(bbox[3])))
+            ax_y_bot_pt = fig_h_pt * (1.0 - float(bbox[1]))
             seen_svg: set[str] = set()
             for el in root_el.iter():
                 if not el.tag.endswith("text"):
                     continue
                 txt = "".join(el.itertext()).strip()
-                if not txt or len(txt) <= 1 or txt in seen_svg:
+                if not txt or len(txt) <= 1 or len(txt) > 16 or txt in seen_svg:
                     continue
                 style = el.attrib.get("style", "")
                 if "text-anchor: middle" not in style and el.attrib.get("text-anchor") != "middle":
                     continue
-                # Extract x coordinate if available to confirm text is inside heatmap horizontal bounds
                 x_attr = el.attrib.get("x")
+                y_attr = el.attrib.get("y")
                 if x_attr is not None:
                     try:
                         xv = float(x_attr)
                         if xv < ax_x0_pt - 2.0 or xv > ax_x1_pt + 2.0:
+                            continue
+                    except ValueError:
+                        pass
+                if y_attr is not None:
+                    try:
+                        yv = float(y_attr)
+                        if yv < ax_y_top_pt - 2.0 or yv > ax_y_bot_pt + 2.0:
                             continue
                     except ValueError:
                         pass
