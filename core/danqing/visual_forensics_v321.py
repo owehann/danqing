@@ -830,6 +830,197 @@ def audit_script_v321_semantics(
                     )
                     break
 
+    # v3.3.0: Static script checks for LEGEND_DATA_CURVE_OCCLUSION, LEGEND_COLOR_PARITY_MISMATCH, VACUOUS_BIND_CLAIM_ON_UNPLOTTED_ENTITY
+    import json
+
+    script_dir = script_path.parent
+    # Find sibling panels directory (e.g. ../panels/ relative to scripts/)
+    panels_root_cand = script_dir.parent / "panels"
+    all_canvas_by_stem: dict[str, Path] = {}
+    if panels_root_cand.is_dir():
+        for cp in panels_root_cand.rglob("*.canvas.json"):
+            all_canvas_by_stem[cp.name.replace(".png.canvas.json", "").replace(".canvas.json", "").lower()] = cp
+
+    for sc_name, _, s_ln, _, sc_txt in scopes:
+        # 1. LEGEND_DATA_CURVE_OCCLUSION: inside-axes legend(loc="upper right"|...) vs companion .canvas.json points
+        for m_leg in re.finditer(
+            r"\.legend\s*\(([^)]*loc\s*=\s*['\"](upper right|upper left|lower right|lower left)['\"][^)]*)\)",
+            sc_txt,
+        ):
+            leg_args = m_leg.group(1)
+            loc_str = m_leg.group(2)
+            # Skip legends anchored outside the plot area (bbox_to_anchor with y>1 or x>1 or y<0)
+            m_bta = re.search(r"bbox_to_anchor\s*=\s*\(\s*([-0-9.]+)\s*,\s*([-0-9.]+)", leg_args)
+            if m_bta:
+                bx, by = float(m_bta.group(1)), float(m_bta.group(2))
+                if bx > 1.0 or bx < 0.0 or by > 1.0 or by < 0.0:
+                    continue
+            # Resolve companion .canvas.json referenced in this scope
+            comp_cm: dict[str, Any] | None = None
+            comp_name = ""
+            for m_out in re.finditer(r"['\"]([A-Za-z0-9_.-]+\.png)['\"]", sc_txt):
+                stem_k = Path(m_out.group(1)).stem.lower()
+                if stem_k in all_canvas_by_stem:
+                    try:
+                        comp_cm = json.loads(all_canvas_by_stem[stem_k].read_text(encoding="utf-8"))
+                        comp_name = all_canvas_by_stem[stem_k].name
+                        break
+                    except Exception:
+                        pass
+            if comp_cm is not None:
+                occluded = False
+                for ag in comp_cm.get("axes_geometries") or []:
+                    xlim = ag.get("xlim") or []
+                    ylim = ag.get("ylim") or []
+                    if len(xlim) != 2 or len(ylim) != 2:
+                        continue
+                    xlo, xhi = min(float(xlim[0]), float(xlim[1])), max(float(xlim[0]), float(xlim[1]))
+                    ylo, yhi = min(float(ylim[0]), float(ylim[1])), max(float(ylim[0]), float(ylim[1]))
+                    dx, dy = xhi - xlo, yhi - ylo
+                    if dx <= 0 or dy <= 0:
+                        continue
+                    pts: list[tuple[float, float]] = []
+                    for ls in ag.get("line_series") or []:
+                        p_list = ls.get("points") or []
+                        if len(p_list) >= 3:
+                            for pt in p_list:
+                                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                                    pts.append((float(pt[0]), float(pt[1])))
+                    for ss in ag.get("scatter_series") or []:
+                        for pt in ss.get("points") or []:
+                            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                                pts.append((float(pt[0]), float(pt[1])))
+                    for px_v, py_v in pts:
+                        fx = (px_v - xlo) / dx
+                        fy = (py_v - ylo) / dy
+                        in_corner = (
+                            (loc_str == "upper right" and fx >= 0.65 and fy >= 0.72)
+                            or (loc_str == "upper left" and fx <= 0.35 and fy >= 0.72)
+                            or (loc_str == "lower right" and fx >= 0.65 and fy <= 0.28)
+                            or (loc_str == "lower left" and fx <= 0.35 and fy <= 0.28)
+                        )
+                        if in_corner:
+                            occluded = True
+                            break
+                    if occluded:
+                        break
+                if occluded:
+                    leg_ln = s_ln + sc_txt[: m_leg.start()].count("\n")
+                    findings.append(
+                        {
+                            "rule_code": "LEGEND_DATA_CURVE_OCCLUSION",
+                            "severity": "CRITICAL",
+                            "line": leg_ln,
+                            "file": fname,
+                            "detail": (
+                                f"Panel '{sc_name}' places inside-axes legend(loc='{loc_str}') directly over "
+                                f"plotted data curve/points recorded in '{comp_name}'."
+                            ),
+                        }
+                    )
+
+        # 2. LEGEND_COLOR_PARITY_MISMATCH: merged multi-arm Patch ('A/B') or omitted subplot highlight color or missing legend
+        if re.search(r"Patch\s*\([^)]*label\s*=\s*['\"][^'\"]+/[^'\"]+['\"]", sc_txt):
+            # Check if scope explicitly plots >= 2 distinct categorical arm/group hex colors
+            hexes_plotted = set(re.findall(r"#[0-9A-Fa-f]{6}", sc_txt))
+            if len(hexes_plotted) >= 3:
+                m_mp = re.search(r"Patch\s*\([^)]*label\s*=\s*['\"]([^'\"]+/[^'\"]+)['\"]", sc_txt)
+                if m_mp:
+                    p_ln = s_ln + sc_txt[: m_mp.start()].count("\n")
+                    findings.append(
+                        {
+                            "rule_code": "LEGEND_COLOR_PARITY_MISMATCH",
+                            "severity": "HIGH",
+                            "line": p_ln,
+                            "file": fname,
+                            "detail": (
+                                f"Panel '{sc_name}' merges multiple plotted categories under single-color legend "
+                                f"patch '{m_mp.group(1)}' despite plotting multiple distinct categorical colors."
+                            ),
+                        }
+                    )
+        # Missing legend on dual-color semantic scatter/barh panel (e.g. ED_Fig6a PH violated amber vs slate)
+        if (
+            re.search(r"(?:ax\d?\.barh|ax\d?\.scatter|ax\d?\.bar)\s*\(", sc_txt)
+            and re.search(r"(?:if\s+[^:\n]+else\s+|#B89364|adverse_high|neutral_reference)", sc_txt)
+            and not re.search(r"\.legend\s*\(|colorbar\s*\(", sc_txt)
+            and "# LEGEND_OMITTED_INTENTIONAL:" not in sc_txt
+        ):
+            hex_c = {h.upper() for h in re.findall(r"#[0-9A-Fa-f]{6}", sc_txt)} - {
+                "#FFFFFF", "#000000", "#111111", "#1E293B", "#334155", "#475569", "#64748B", "#94A3B8", "#CBD5E1", "#E2E8F0", "#F8FAFC"
+            }
+            if len(hex_c) >= 1 and re.search(r"SURV\[|TRT4\[|PAL\[", sc_txt):
+                findings.append(
+                    {
+                        "rule_code": "LEGEND_COLOR_PARITY_MISMATCH",
+                        "severity": "HIGH",
+                        "line": s_ln,
+                        "file": fname,
+                        "detail": (
+                            f"Panel '{sc_name}' encodes multiple categorical states with distinct semantic colors "
+                            "without rendering a legend."
+                        ),
+                    }
+                )
+        # Multi-subplot (ax1 + ax2) using 2 distinct highlight colors where shared legend only lists 1 highlight color
+        if "ax1" in sc_txt and "ax2" in sc_txt and re.search(r"\.legend\s*\(", sc_txt):
+            c_ax1 = set(re.findall(r"(?:SURV|TRT4|PAL)\[['\"]([^'\"]+)['\"]\]", sc_txt))
+            m_h_blk = re.search(r"(handles\w*\s*=\s*\[[\s\S]{10,500}?\])", sc_txt)
+            if m_h_blk and len(c_ax1) >= 3:
+                h_cols = set(re.findall(r"(?:SURV|TRT4|PAL)\[['\"]([^'\"]+)['\"]\]", m_h_blk.group(1)))
+                non_neut_used = {c for c in c_ax1 if "neutral" not in c.lower() and "gray" not in c.lower()}
+                non_neut_leg = {c for c in h_cols if "neutral" not in c.lower() and "gray" not in c.lower()}
+                if len(non_neut_used) >= 2 and len(non_neut_leg) < len(non_neut_used):
+                    h_ln = s_ln + sc_txt[: m_h_blk.start()].count("\n")
+                    findings.append(
+                        {
+                            "rule_code": "LEGEND_COLOR_PARITY_MISMATCH",
+                            "severity": "HIGH",
+                            "line": h_ln,
+                            "file": fname,
+                            "detail": (
+                                f"Panel '{sc_name}' plots semantic highlight colors {sorted(non_neut_used)} across subplots "
+                                f"but legend handles only include {sorted(non_neut_leg)}."
+                            ),
+                        }
+                    )
+
+        # 3. VACUOUS_BIND_CLAIM_ON_UNPLOTTED_ENTITY: bind_claim references external cohort accession never plotted/labeled in scope
+        for m_bc in re.finditer(r"bind_claim\s*\(\s*[^,]+,\s*['\"]([^'\"]+)['\"]([^)]*)\)", sc_txt):
+            cid_s = m_bc.group(1)
+            bc_tail = m_bc.group(2)
+            coh_hits = {
+                m.group(1).upper().replace("_", "-")
+                for m in re.finditer(
+                    r"(?i)(?:^|[^a-z0-9])(GSE\d{4,}|TCGA[-_][A-Z0-9]{2,8}|ZENODO\d{4,}|HRA\d{4,}|IMBRAVE150|HIMALAYA)(?:$|[^a-z0-9])",
+                    cid_s + " " + bc_tail,
+                )
+            }
+            if not coh_hits:
+                continue
+            # Remove bind_claim(...) lines & file-load lines to see if the cohort is actually plotted or labeled
+            non_bc_lines = [
+                ln for ln in sc_txt.splitlines()
+                if "bind_claim" not in ln and "read_csv" not in ln and ".tsv" not in ln and ".csv" not in ln
+            ]
+            render_txt = "\n".join(non_bc_lines).upper()
+            unplotted = [c for c in sorted(coh_hits) if c not in render_txt and c.replace("-", "_") not in render_txt]
+            if unplotted:
+                bc_ln = s_ln + sc_txt[: m_bc.start()].count("\n")
+                findings.append(
+                    {
+                        "rule_code": "VACUOUS_BIND_CLAIM_ON_UNPLOTTED_ENTITY",
+                        "severity": "CRITICAL",
+                        "line": bc_ln,
+                        "file": fname,
+                        "claim_id": cid_s,
+                        "detail": (
+                            f"Panel '{sc_name}' binds claim '{cid_s}' for external cohort(s) {unplotted} "
+                            "that have zero rendered visual elements or labels in this panel."
+                        ),
+                    }
+                )
+
     return findings
 
 

@@ -198,6 +198,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_plot.add_argument("--dpi", type=int, default=300, help="Raster PNG export DPI (default: 300)")
     p_plot.add_argument("-o", "--out-prefix", default="", dest="out_prefix", help="Output path prefix (writes .pdf, .svg, .png, .meta.json)")
     p_plot.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+
+    p_sync = sub.add_parser("verify-slides-sync", help="Verify zero shift-invariant ink diff between live slide renders and local 300-DPI plates")
+    p_sync.add_argument("--slides-dir", required=True, dest="slides_dir", help="Directory containing exported live slide render PNGs")
+    p_sync.add_argument("--plates-dir", required=True, dest="plates_dir", help="Directory containing local 300-DPI plate PNGs")
+    p_sync.add_argument("--blueprint", default="", dest="blueprint_json", help="Optional deck blueprint JSON mapping slide_num -> plate_file")
+    p_sync.add_argument("--dilate-px", type=int, default=3, dest="dilate_px", help="Shift-invariant morphological dilation radius in px (default: 3)")
+    p_sync.add_argument("--ink-thresh", type=float, default=200.0, dest="ink_thresh", help="Dark ink luminance threshold (default: 200)")
+    p_sync.add_argument("--tol-thresh", type=float, default=235.0, dest="tol_thresh", help="Tolerance band luminance threshold (default: 235)")
+    p_sync.add_argument("--max-ink-diff-px", type=int, default=0, dest="max_ink_diff_px", help="Maximum allowed shift-invariant ink diff pixels (default: 0)")
+    p_sync.add_argument("-o", "--output", default="", dest="output_path", help="Optional JSON report destination path")
+    p_sync.add_argument("--emit-defect-tickets", default="", dest="emit_defect_tickets", help="Write Contract E suite.defect_ticket.v1.1 JSON")
+    p_sync.add_argument("--fail-on-anomaly", action="store_true", help="Exit non-zero when any slide diverges from its local plate")
+    p_sync.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     return parser
 
 
@@ -427,6 +440,33 @@ def main(argv: Sequence[str] | None = None) -> int:
             command="audit-visual",
             report=res,
             evidence_path=ev_src,
+        )
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        if ns.fail_on_anomaly and not res.get("passed", False):
+            return 1
+        return 0
+
+    if ns.command == "verify-slides-sync":
+        from .image_forensics import verify_slides_sync
+
+        res = verify_slides_sync(
+            ns.slides_dir,
+            ns.plates_dir,
+            blueprint_json=ns.blueprint_json or None,
+            dilate_px=int(ns.dilate_px),
+            ink_thresh=float(ns.ink_thresh),
+            tol_thresh=float(ns.tol_thresh),
+            max_ink_diff_px=int(ns.max_ink_diff_px),
+        )
+        if ns.output_path:
+            out_p = Path(ns.output_path).expanduser().resolve()
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _maybe_emit_defect_tickets(
+            ns.emit_defect_tickets,
+            command="verify-slides-sync",
+            report=res,
+            evidence_path=ns.slides_dir,
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         if ns.fail_on_anomaly and not res.get("passed", False):

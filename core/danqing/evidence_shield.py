@@ -721,3 +721,117 @@ def audit_cutpoint_consistency(
                 }
             )
     return findings
+
+
+_COHORT_ENTITY_RE = re.compile(
+    r"(?i)(?:^|[^a-z0-9])(GSE\d{4,}|TCGA[-_][A-Z0-9]{2,8}|ZENODO\d{4,}|HRA\d{4,}|PRJNA\d{4,}|IMBRAVE150|HIMALAYA)(?:$|[^a-z0-9])"
+)
+
+
+def audit_vacuous_bind_claims(
+    canvas_manifest: dict[str, Any],
+    *,
+    source_name: str = "figure",
+) -> list[dict[str, Any]]:
+    """Detect bind_claim() calls attached to axes with no plotted primitives or unplotted cohort entities (v3.3.0)."""
+    findings: list[dict[str, Any]] = []
+    if not isinstance(canvas_manifest, dict):
+        return findings
+    src = str(canvas_manifest.get("output_file") or source_name)
+    all_canvas_txt = " ".join(str(s) for s in (canvas_manifest.get("canvas_strings") or [])).upper()
+
+    for ag in canvas_manifest.get("axes_geometries") or []:
+        if not isinstance(ag, dict):
+            continue
+        claims = ag.get("claim_handles") or []
+        if not claims:
+            continue
+        ax_idx = ag.get("ax_index", 0)
+        ax_strings = list(ag.get("ax_strings") or [])
+        ticks = ag.get("tick_labels") or {}
+        ax_blob = " ".join(
+            [str(s) for s in ax_strings]
+            + [str(t) for t in (ticks.get("x") or [])]
+            + [str(t) for t in (ticks.get("y") or [])]
+        ).upper()
+        n_prims = (
+            len(ag.get("scatter_series") or [])
+            + len(ag.get("line_series") or [])
+            + len(ag.get("bar_series") or [])
+        )
+        # Collect plotted numeric coordinates on this axis
+        plotted_vals: list[float] = []
+        for s in ag.get("scatter_series") or []:
+            for pt in (s.get("points") or [])[:500]:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    for v in pt[:2]:
+                        if isinstance(v, (int, float)) and math.isfinite(float(v)):
+                            plotted_vals.append(float(v))
+        for s in ag.get("line_series") or []:
+            for pt in (s.get("points") or [])[:500]:
+                if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                    for v in pt[:2]:
+                        if isinstance(v, (int, float)) and math.isfinite(float(v)):
+                            plotted_vals.append(float(v))
+        for s in ag.get("bar_series") or []:
+            for v in (s.get("values") or [])[:500]:
+                if isinstance(v, (int, float)) and math.isfinite(float(v)):
+                    plotted_vals.append(float(v))
+
+        for ch in claims:
+            if not isinstance(ch, dict):
+                continue
+            cid = str(ch.get("claim_id") or "").strip()
+            if not cid:
+                continue
+            # 1. Axes has zero plotted data primitives AND zero text annotations
+            if n_prims == 0 and not ax_strings:
+                findings.append(
+                    {
+                        "rule_code": "VACUOUS_BIND_CLAIM_ON_UNPLOTTED_ENTITY",
+                        "severity": "CRITICAL",
+                        "line": 1,
+                        "file": src,
+                        "claim_id": cid,
+                        "ax_index": ax_idx,
+                        "detail": (
+                            f"bind_claim('{cid}') on ax[{ax_idx}] of '{src}' has zero plotted data "
+                            "primitives and zero rendered text elements."
+                        ),
+                    }
+                )
+                continue
+            # 2. Claim explicitly names a specific external cohort/accession not rendered anywhere on this panel
+            probe_str = " ".join(
+                str(ch.get(k) or "") for k in ("claim_id", "metric", "cohort", "entity_label", "label")
+            )
+            cohorts_in_claim = {m.group(1).upper().replace("_", "-") for m in _COHORT_ENTITY_RE.finditer(probe_str)}
+            if cohorts_in_claim:
+                missing_c = [
+                    c for c in sorted(cohorts_in_claim)
+                    if c not in ax_blob and c.replace("-", "_") not in ax_blob
+                    and c not in all_canvas_txt and c.replace("-", "_") not in all_canvas_txt
+                ]
+                if missing_c:
+                    cval = ch.get("value")
+                    val_plotted = False
+                    if isinstance(cval, (int, float)) and math.isfinite(float(cval)) and plotted_vals:
+                        fv = float(cval)
+                        val_plotted = any(abs(pv - fv) <= max(1e-3, 0.01 * abs(fv)) for pv in plotted_vals)
+                    if not val_plotted:
+                        findings.append(
+                            {
+                                "rule_code": "VACUOUS_BIND_CLAIM_ON_UNPLOTTED_ENTITY",
+                                "severity": "CRITICAL",
+                                "line": 1,
+                                "file": src,
+                                "claim_id": cid,
+                                "ax_index": ax_idx,
+                                "missing_entities": missing_c,
+                                "detail": (
+                                    f"bind_claim('{cid}') on ax[{ax_idx}] of '{src}' references unplotted cohort/entity "
+                                    f"{missing_c} absent from panel labels and plotted coordinates."
+                                ),
+                            }
+                        )
+    return findings

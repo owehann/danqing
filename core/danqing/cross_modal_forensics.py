@@ -2209,3 +2209,365 @@ def audit_cross_panel_canvas_manifests(
     }
 
 
+# ---------------------------------------------------------------------------
+# v3.3.0: Vector PDF/SVG Cell Text Overflow & CJK/Fallback Font Scanners
+# (100% Apache-2.0 stack: pikepdf + pypdfium2 under PDFIUM_LOCK + stdlib ET)
+# ---------------------------------------------------------------------------
+
+_CJK_FALLBACK_FONT_RE = re.compile(
+    r"(?i)(?:SIL-Hei|Heiti|PingFang|Songti|STHeiti|STSong|STFangsong|STKaiti|"
+    r"SimSun|SimHei|MicrosoftYaHei|NotoSansCJK|NotoSerifCJK|SourceHan|"
+    r"DroidSansFallback|Hiragino|YuGothic|Meiryo|AppleGothic|Malgun|"
+    r"WenQuanYi|ARPL|KaiTi|FangSong|GB18030|CNS1|Japan1|Korea1)"
+)
+
+
+def audit_pdf_fallback_fonts(pdf_path: str | Path) -> list[dict[str, Any]]:
+    """Recursively audit PDF page and Form XObject fonts for CJK/fallback fonts on English canvases."""
+    p = Path(pdf_path)
+    findings: list[dict[str, Any]] = []
+    if not p.is_file() or p.suffix.lower() != ".pdf":
+        return findings
+    try:
+        import pikepdf
+    except Exception:
+        return findings
+
+    bad_fonts: set[str] = set()
+
+    def _walk_resources(res: Any, visited: set[int]) -> None:
+        if not res or not hasattr(res, "get"):
+            return
+        try:
+            obj_id = id(res)
+            if obj_id in visited:
+                return
+            visited.add(obj_id)
+        except Exception:
+            pass
+        fdict = res.get("/Font")
+        if fdict and hasattr(fdict, "items"):
+            for _, fobj in fdict.items():
+                try:
+                    bf = str(fobj.get("/BaseFont", ""))
+                    if bf and _CJK_FALLBACK_FONT_RE.search(bf):
+                        bad_fonts.add(bf.lstrip("/"))
+                    desc = fobj.get("/DescendantFonts")
+                    if desc:
+                        for df in desc:
+                            dbf = str(df.get("/BaseFont", ""))
+                            if dbf and _CJK_FALLBACK_FONT_RE.search(dbf):
+                                bad_fonts.add(dbf.lstrip("/"))
+                except Exception:
+                    continue
+        xdict = res.get("/XObject")
+        if xdict and hasattr(xdict, "items"):
+            for _, xobj in xdict.items():
+                try:
+                    if str(xobj.get("/Subtype", "")) == "/Form":
+                        _walk_resources(xobj.get("/Resources"), visited)
+                except Exception:
+                    continue
+
+    try:
+        with pikepdf.open(p) as pdf:
+            visited: set[int] = set()
+            for page in pdf.pages:
+                _walk_resources(page.get("/Resources"), visited)
+    except Exception:
+        return findings
+
+    for bf in sorted(bad_fonts):
+        findings.append(
+            {
+                "rule_code": "CJK_OR_FALLBACK_FONT_ON_ENGLISH_CANVAS",
+                "severity": "CRITICAL",
+                "line": 1,
+                "file": p.name,
+                "font": bf,
+                "detail": (
+                    f"Vector PDF '{p.name}' embeds CJK/system fallback font '{bf}' on an English canvas "
+                    "(replace glyph/symbol so Arial/Helvetica/DejaVu Sans renders cleanly)."
+                ),
+            }
+        )
+    return findings
+
+
+def _cluster_1d_positions(vals: Sequence[float], tol: float = 2.0) -> list[float]:
+    if not vals:
+        return []
+    s = sorted(vals)
+    groups: list[list[float]] = [[s[0]]]
+    for v in s[1:]:
+        if v - groups[-1][-1] <= tol:
+            groups[-1].append(v)
+        else:
+            groups.append([v])
+    return [sum(g) / float(len(g)) for g in groups]
+
+
+def audit_vector_cell_text_overflow(
+    path: str | Path,
+    *,
+    tol_pt: float = 0.5,
+) -> list[dict[str, Any]]:
+    """Detect heatmap/matrix cell text labels overflowing enclosing cell boundaries (> tol_pt)."""
+    p = Path(path)
+    findings: list[dict[str, Any]] = []
+    if not p.is_file():
+        return findings
+
+    suf = p.suffix.lower()
+    if suf == ".pdf":
+        try:
+            import pypdfium2
+            from .pdf_engine import PDFIUM_LOCK
+        except Exception:
+            return findings
+
+        seen_hits: set[tuple[str, int]] = set()
+        with PDFIUM_LOCK:
+            try:
+                doc = pypdfium2.PdfDocument(str(p))
+            except Exception:
+                return findings
+            try:
+                for page_idx in range(len(doc)):
+                    page = doc[page_idx]
+                    tp = page.get_textpage()
+                    n_chars = int(tp.count_chars())
+                    if n_chars <= 0:
+                        continue
+                    # Group contiguous non-whitespace characters by exact PDFium char index (0..count_chars-1)
+                    tokens: list[dict[str, Any]] = []
+                    cur_chars: list[str] = []
+                    cur_boxes: list[tuple[float, float, float, float]] = []
+
+                    def _flush_tok() -> None:
+                        if not cur_chars:
+                            return
+                        x0 = min(b[0] for b in cur_boxes)
+                        y0 = min(b[1] for b in cur_boxes)
+                        x1 = max(b[2] for b in cur_boxes)
+                        y1 = max(b[3] for b in cur_boxes)
+                        tokens.append({"text": "".join(cur_chars), "bbox": (x0, y0, x1, y1)})
+                        cur_chars.clear()
+                        cur_boxes.clear()
+
+                    for ci in range(n_chars):
+                        ch = tp.get_text_range(ci, 1)
+                        if not ch or ch.isspace():
+                            _flush_tok()
+                            continue
+                        try:
+                            cb = tp.get_charbox(ci)
+                        except Exception:
+                            cb = None
+                        if cb is None or (cb[2] <= cb[0] and cb[3] <= cb[1]):
+                            continue
+                        b_t = (float(cb[0]), float(cb[1]), float(cb[2]), float(cb[3]))
+                        if ch in "•·●○*†‡":
+                            _flush_tok()
+                            tokens.append({"text": ch, "bbox": b_t})
+                            continue
+                        if cur_boxes and (abs(b_t[1] - cur_boxes[-1][1]) > 3.5 or (b_t[0] - cur_boxes[-1][2]) > 1.8):
+                            _flush_tok()
+                        cur_chars.append(ch)
+                        cur_boxes.append(b_t)
+                    _flush_tok()
+
+                    # 1. Check imshow/raster heatmap panels (FPDF_PAGEOBJ_IMAGE == 3)
+                    img_boxes: list[tuple[float, float, float, float]] = []
+                    rect_cells: list[tuple[float, float, float, float]] = []
+                    for obj in page.get_objects(max_depth=8):
+                        try:
+                            b = tuple(float(v) for v in obj.get_bounds())
+                        except Exception:
+                            continue
+                        w, h = b[2] - b[0], b[3] - b[1]
+                        if obj.type == 3 and w >= 18.0 and h >= 18.0:
+                            img_boxes.append(b)
+                        elif obj.type == 2 and 4.0 <= w <= 80.0 and 4.0 <= h <= 80.0:
+                            rect_cells.append(b)
+
+                    for ib in img_boxes:
+                        ix0, iy0, ix1, iy1 = ib
+                        iw, ih = ix1 - ix0, iy1 - iy0
+                        in_toks = [
+                            t for t in tokens
+                            if ix0 - 1.5 <= 0.5 * (t["bbox"][0] + t["bbox"][2]) <= ix1 + 1.5
+                            and iy0 - 1.5 <= 0.5 * (t["bbox"][1] + t["bbox"][3]) <= iy1 + 1.5
+                        ]
+                        if len(in_toks) < 4:
+                            continue
+                        x_centers = _cluster_1d_positions([0.5 * (t["bbox"][0] + t["bbox"][2]) for t in in_toks], tol=2.2)
+                        if len(x_centers) < 2:
+                            continue
+                        steps = [x_centers[k + 1] - x_centers[k] for k in range(len(x_centers) - 1) if (x_centers[k + 1] - x_centers[k]) > 3.0]
+                        if not steps:
+                            continue
+                        med_step = sorted(steps)[len(steps) // 2]
+                        # Verify regular column lattice (steps consistent and matches image width / n_cols)
+                        n_cols = max(2, int(round(iw / med_step)))
+                        cell_w = iw / float(n_cols)
+                        if abs(cell_w - med_step) > max(2.0, 0.20 * cell_w):
+                            continue
+                        for t in in_toks:
+                            tx0, ty0, tx1, ty1 = t["bbox"]
+                            tw = tx1 - tx0
+                            tcx = 0.5 * (tx0 + tx1)
+                            col_i = max(0, min(n_cols - 1, int((tcx - ix0) / cell_w)))
+                            cx0 = ix0 + col_i * cell_w
+                            cx1 = cx0 + cell_w
+                            ov_w = max(tw - cell_w, cx0 - tx0, tx1 - cx1)
+                            if ov_w > float(tol_pt):
+                                key = (t["text"], page_idx)
+                                if key not in seen_hits:
+                                    seen_hits.add(key)
+                                    findings.append(
+                                        {
+                                            "rule_code": "VECTOR_CELL_TEXT_OVERFLOW",
+                                            "severity": "CRITICAL",
+                                            "line": page_idx + 1,
+                                            "file": p.name,
+                                            "text": t["text"],
+                                            "text_width_pt": round(tw, 2),
+                                            "cell_width_pt": round(cell_w, 2),
+                                            "overflow_pt": round(ov_w, 2),
+                                            "detail": (
+                                                f"Cell label '{t['text']}' (width {tw:.2f} pt) overflows heatmap cell "
+                                                f"width {cell_w:.2f} pt by {ov_w:.2f} pt (> {tol_pt:.1f} pt) in '{p.name}'."
+                                            ),
+                                        }
+                                    )
+
+                    # 2. Check regular rectangular vector cell grids (pcolormesh / Rectangle patches)
+                    if len(rect_cells) >= 4:
+                        by_size: dict[tuple[int, int], list[tuple[float, float, float, float]]] = {}
+                        for rb in rect_cells:
+                            rk = (int(round((rb[2] - rb[0]) * 2.0)), int(round((rb[3] - rb[1]) * 2.0)))
+                            by_size.setdefault(rk, []).append(rb)
+                        for rk, cells in by_size.items():
+                            if len(cells) < 4:
+                                continue
+                            # Deduplicate overlapping identical rects
+                            uniq_cells: list[tuple[float, float, float, float]] = []
+                            for c in cells:
+                                if not any(abs(c[0] - u[0]) < 0.5 and abs(c[1] - u[1]) < 0.5 for u in uniq_cells):
+                                    uniq_cells.append(c)
+                            if len(uniq_cells) < 4:
+                                continue
+                            for t in tokens:
+                                tx0, ty0, tx1, ty1 = t["bbox"]
+                                tcx, tcy = 0.5 * (tx0 + tx1), 0.5 * (ty0 + ty1)
+                                for cx0, cy0, cx1, cy1 in uniq_cells:
+                                    if cx0 <= tcx <= cx1 and cy0 <= tcy <= cy1:
+                                        cw, ch = cx1 - cx0, cy1 - cy0
+                                        ov = max(cx0 - tx0, tx1 - cx1, cy0 - ty0, ty1 - cy1)
+                                        if ov > float(tol_pt):
+                                            key = (t["text"], page_idx)
+                                            if key not in seen_hits:
+                                                seen_hits.add(key)
+                                                findings.append(
+                                                    {
+                                                        "rule_code": "VECTOR_CELL_TEXT_OVERFLOW",
+                                                        "severity": "CRITICAL",
+                                                        "line": page_idx + 1,
+                                                        "file": p.name,
+                                                        "text": t["text"],
+                                                        "text_width_pt": round(tx1 - tx0, 2),
+                                                        "cell_width_pt": round(cw, 2),
+                                                        "overflow_pt": round(ov, 2),
+                                                        "detail": (
+                                                            f"Cell label '{t['text']}' ({tx1 - tx0:.2f}x{ty1 - ty0:.2f} pt) "
+                                                            f"overflows cell ({cw:.2f}x{ch:.2f} pt) by {ov:.2f} pt (> {tol_pt:.1f} pt) in '{p.name}'."
+                                                        ),
+                                                    }
+                                                )
+                                        break
+            finally:
+                doc.close()
+        return findings
+
+    if suf == ".svg":
+        import json
+        import xml.etree.ElementTree as ET
+
+        # Use companion .canvas.json (for exact axes/grid width) + SVG <text> items
+        c_cand = p.with_suffix(".png.canvas.json")
+        if not c_cand.is_file():
+            c_cand = Path(f"{p}.canvas.json")
+        if not c_cand.is_file():
+            return findings
+        try:
+            cm = json.loads(c_cand.read_text(encoding="utf-8"))
+            fig_w_pt = float(cm.get("fig_width_in") or 0.0) * 72.0
+            root_el = ET.fromstring(p.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            return findings
+        if fig_w_pt <= 0:
+            return findings
+        # Check heatmap axes in canvas manifest (xlim=[-0.5, n-0.5] with n xticks)
+        for ag in cm.get("axes_geometries") or []:
+            xlim = ag.get("xlim") or []
+            ticks_x = (ag.get("tick_labels") or {}).get("x") or []
+            bbox = ag.get("bbox") or []
+            if len(xlim) != 2 or len(bbox) != 4 or len(ticks_x) < 2:
+                continue
+            span_x = abs(float(xlim[1]) - float(xlim[0]))
+            if abs(span_x - float(len(ticks_x))) > 0.6:
+                continue
+            cell_w_pt = (fig_w_pt * float(bbox[2])) / float(len(ticks_x))
+            if cell_w_pt <= 2.0 or cell_w_pt > 60.0:
+                continue
+            # Scan <text> elements inside the SVG that are centered cell annotations (text-anchor: middle)
+            ax_x0_pt = fig_w_pt * float(bbox[0])
+            ax_x1_pt = fig_w_pt * (float(bbox[0]) + float(bbox[2]))
+            seen_svg: set[str] = set()
+            for el in root_el.iter():
+                if not el.tag.endswith("text"):
+                    continue
+                txt = "".join(el.itertext()).strip()
+                if not txt or len(txt) <= 1 or txt in seen_svg:
+                    continue
+                style = el.attrib.get("style", "")
+                if "text-anchor: middle" not in style and el.attrib.get("text-anchor") != "middle":
+                    continue
+                # Extract x coordinate if available to confirm text is inside heatmap horizontal bounds
+                x_attr = el.attrib.get("x")
+                if x_attr is not None:
+                    try:
+                        xv = float(x_attr)
+                        if xv < ax_x0_pt - 2.0 or xv > ax_x1_pt + 2.0:
+                            continue
+                    except ValueError:
+                        pass
+                # Skip tick labels and axis titles (usually outside cell set)
+                if txt in ticks_x or txt in ((ag.get("tick_labels") or {}).get("y") or []):
+                    continue
+                m_fs = re.search(r"font-size:\s*([0-9.]+)", style)
+                fs_pt = float(m_fs.group(1)) if m_fs else 8.0
+                # Conservative proportional width estimate (~0.56 * fs * len for Arial/DejaVu)
+                est_w_pt = fs_pt * 0.56 * len(txt)
+                if est_w_pt > cell_w_pt + float(tol_pt):
+                    seen_svg.add(txt)
+                    findings.append(
+                        {
+                            "rule_code": "VECTOR_CELL_TEXT_OVERFLOW",
+                            "severity": "CRITICAL",
+                            "line": 1,
+                            "file": p.name,
+                            "text": txt,
+                            "text_width_pt": round(est_w_pt, 2),
+                            "cell_width_pt": round(cell_w_pt, 2),
+                            "overflow_pt": round(est_w_pt - cell_w_pt, 2),
+                            "detail": (
+                                f"SVG cell label '{txt}' (est. width {est_w_pt:.2f} pt at {fs_pt:.1f} pt) "
+                                f"overflows heatmap cell width {cell_w_pt:.2f} pt (> {tol_pt:.1f} pt) in '{p.name}'."
+                            ),
+                        }
+                    )
+    return findings
+
+

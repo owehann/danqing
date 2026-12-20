@@ -578,7 +578,7 @@ def test_p3_4_preflight_typst_defect_tickets_and_cli_parity(tmp_path: Path, caps
     subparsers_actions = [a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict)]
     assert len(subparsers_actions) == 1
     sub_names = list(subparsers_actions[0].choices.keys())
-    assert len(sub_names) == 12
+    assert len(sub_names) == 13
     assert sub_names == [
         "verify-cert",
         "inspect",
@@ -592,4 +592,5 @@ def test_p3_4_preflight_typst_defect_tickets_and_cli_parity(tmp_path: Path, caps
         "audit-vlm",
         "recipes",
         "plot",
+        "verify-slides-sync",
     ]

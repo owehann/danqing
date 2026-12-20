@@ -28,7 +28,7 @@ def test_p10_version_manifest_header_and_exact_10_cli_subcommands(tmp_path: Path
     subparsers_action = next(
         a for a in parser._actions if getattr(a, "choices", None) is not None and isinstance(a.choices, dict)
     )
-    assert len(subparsers_action.choices) == 12
+    assert len(subparsers_action.choices) == 13
 
     fig, ax = plt.subplots(figsize=(9.2, 4.5), dpi=120)
     ax.bar(["Arm A", "Arm B", "Arm C", "Arm D"], [1.2, 1.8, 2.1, 2.5])

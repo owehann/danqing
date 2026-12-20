@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import io
 import math
+import re
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -868,5 +869,221 @@ def audit_image_duplications(
         "pages_scanned": pages_scanned,
         "cv2_orb_available": bool(_CV2 is not None),
         "n_findings": len(findings),
+        "findings": findings,
+    }
+
+
+# ---------------------------------------------------------------------------
+# v3.3.0: Live Slides vs Local Plates Zero-Pixel Shift-Invariant Sync Gate
+# ---------------------------------------------------------------------------
+
+def _strip_slide_footer_band(rgb: np.ndarray) -> np.ndarray:
+    """Strip a thin native slide footer band below a clear whitespace gap in the bottom 12%."""
+    h = rgb.shape[0]
+    if h < 100:
+        return rgb
+    gray = 0.2126 * rgb[..., 0].astype(np.float64) + 0.7152 * rgb[..., 1].astype(np.float64) + 0.0722 * rgb[..., 2].astype(np.float64)
+    row_has_ink = (gray < 245.0).mean(axis=1) > 0.002
+    # Scan upward from bottom 12% for a whitespace gap >= 8px separating footer from plate body
+    start_scan = int(h * 0.86)
+    gap_run = 0
+    cut_y: int | None = None
+    has_bottom_ink = bool(row_has_ink[int(h * 0.925):].any())
+    if has_bottom_ink:
+        for y in range(h - 1, start_scan, -1):
+            if not row_has_ink[y]:
+                gap_run += 1
+            else:
+                if gap_run >= 8 and y < int(h * 0.96):
+                    cut_y = y + 1
+                    break
+                gap_run = 0
+        if cut_y is None:
+            cut_y = int(h * 0.925)
+        return rgb[:cut_y]
+    return rgb
+
+
+def _shift_invariant_ink_diff(
+    slide_rgb: np.ndarray,
+    plate_rgb: np.ndarray,
+    *,
+    ink_thresh: float = 200.0,
+    tol_thresh: float = 235.0,
+    dilate_px: int = 3,
+) -> dict[str, int]:
+    """Compute shift-invariant morphological ink diff between a slide render and its local plate."""
+    from scipy.ndimage import binary_dilation
+
+    s_body = _strip_slide_footer_band(slide_rgb)
+    sg = 0.2126 * s_body[..., 0].astype(np.float64) + 0.7152 * s_body[..., 1].astype(np.float64) + 0.0722 * s_body[..., 2].astype(np.float64)
+    pg = 0.2126 * plate_rgb[..., 0].astype(np.float64) + 0.7152 * plate_rgb[..., 1].astype(np.float64) + 0.0722 * plate_rgb[..., 2].astype(np.float64)
+
+    sy, sx = np.where(sg < 245.0)
+    py, px = np.where(pg < 245.0)
+    if len(sy) == 0 or len(py) == 0:
+        return {
+            "only_slide_px": int(len(sy)),
+            "only_plate_px": int(len(py)),
+            "total_ink_diff_px": int(len(sy) + len(py)),
+        }
+
+    scrop = s_body[int(sy.min()):int(sy.max()) + 1, int(sx.min()):int(sx.max()) + 1]
+    pcrop = plate_rgb[int(py.min()):int(py.max()) + 1, int(px.min()):int(px.max()) + 1]
+    pres = np.asarray(
+        Image.fromarray(pcrop).resize((scrop.shape[1], scrop.shape[0]), Image.Resampling.LANCZOS),
+        dtype=np.float64,
+    )
+    sf = scrop.astype(np.float64)
+    sg_c = 0.2126 * sf[..., 0] + 0.7152 * sf[..., 1] + 0.0722 * sf[..., 2]
+    pg_c = 0.2126 * pres[..., 0] + 0.7152 * pres[..., 1] + 0.0722 * pres[..., 2]
+
+    s_ink = sg_c < float(ink_thresh)
+    p_ink = pg_c < float(ink_thresh)
+    s_tol = binary_dilation(sg_c < float(tol_thresh), iterations=int(dilate_px))
+    p_tol = binary_dilation(pg_c < float(tol_thresh), iterations=int(dilate_px))
+
+    only_s = int((s_ink & ~p_tol).sum())
+    only_p = int((p_ink & ~s_tol).sum())
+    return {
+        "only_slide_px": only_s,
+        "only_plate_px": only_p,
+        "total_ink_diff_px": only_s + only_p,
+    }
+
+
+def verify_slides_sync(
+    slides_dir: str | Path,
+    plates_dir: str | Path,
+    *,
+    blueprint_json: str | Path | None = None,
+    dilate_px: int = 3,
+    ink_thresh: float = 200.0,
+    tol_thresh: float = 235.0,
+    max_ink_diff_px: int = 0,
+) -> dict[str, Any]:
+    """Compare exported slide render PNGs against local 300-DPI plates using shift-invariant ink diff."""
+    import json
+
+    sdir = Path(slides_dir).resolve()
+    pdir = Path(plates_dir).resolve()
+    if not sdir.is_dir():
+        return {
+            "status": "SYNC-REJECTED",
+            "passed": False,
+            "slides_checked": 0,
+            "findings": [{"rule_code": "SLIDES_DIR_NOT_FOUND", "severity": "CRITICAL", "file": str(sdir), "detail": f"Slides directory not found: {sdir}"}],
+        }
+    if not pdir.is_dir():
+        return {
+            "status": "SYNC-REJECTED",
+            "passed": False,
+            "slides_checked": 0,
+            "findings": [{"rule_code": "PLATES_DIR_NOT_FOUND", "severity": "CRITICAL", "file": str(pdir), "detail": f"Plates directory not found: {pdir}"}],
+        }
+
+    pairs: list[tuple[int, Path, Path]] = []
+    if blueprint_json:
+        bp_p = Path(blueprint_json).resolve()
+        if bp_p.is_file():
+            bp_obj = json.loads(bp_p.read_text(encoding="utf-8"))
+            slides_list = bp_obj.get("slides") if isinstance(bp_obj, dict) else bp_obj
+            if isinstance(slides_list, list):
+                for s_rec in slides_list:
+                    if not isinstance(s_rec, dict):
+                        continue
+                    sn = s_rec.get("slide_num")
+                    fig_ref = s_rec.get("figure_file") or s_rec.get("plate_file") or s_rec.get("image_path")
+                    if sn is None or not fig_ref:
+                        continue
+                    sn_int = int(sn)
+                    sp = sdir / f"slide_{sn_int:02d}.png"
+                    if not sp.is_file():
+                        sp = sdir / f"slide_{sn_int}.png"
+                    pp = pdir / Path(str(fig_ref)).name
+                    if not pp.is_file():
+                        cand_pp = Path(str(fig_ref))
+                        if cand_pp.is_file():
+                            pp = cand_pp
+                    if sp.is_file() and pp.is_file():
+                        pairs.append((sn_int, sp, pp))
+
+    if not pairs:
+        slide_pngs = sorted(sdir.glob("*.png"))
+        plate_pngs = sorted(pdir.glob("*.png"))
+        # Match by identical filename stem first
+        plate_by_stem = {p.stem.lower(): p for p in plate_pngs}
+        for idx_s, sp in enumerate(slide_pngs, start=1):
+            if sp.stem.lower() in plate_by_stem:
+                pairs.append((idx_s, sp, plate_by_stem[sp.stem.lower()]))
+        if not pairs and slide_pngs and plate_pngs:
+            # Skip slide_01 cover when len(slides) == len(plates) + 1
+            eff_slides = slide_pngs[1:] if len(slide_pngs) == len(plate_pngs) + 1 else slide_pngs
+            for idx_s, (sp, pp) in enumerate(zip(eff_slides, plate_pngs), start=1):
+                m_sn = re.search(r"(\d+)", sp.stem)
+                sn_int = int(m_sn.group(1)) if m_sn else idx_s
+                pairs.append((sn_int, sp, pp))
+
+    comparisons: list[dict[str, Any]] = []
+    findings: list[dict[str, Any]] = []
+    for sn_int, sp, pp in pairs:
+        with Image.open(sp) as im_s:
+            s_rgb = np.asarray(im_s.convert("RGB"))
+        with Image.open(pp) as im_p:
+            p_rgb = np.asarray(im_p.convert("RGB"))
+        res = _shift_invariant_ink_diff(
+            s_rgb,
+            p_rgb,
+            ink_thresh=ink_thresh,
+            tol_thresh=tol_thresh,
+            dilate_px=dilate_px,
+        )
+        rec = {
+            "slide_num": sn_int,
+            "slide_file": sp.name,
+            "plate_file": pp.name,
+            **res,
+            "synced": res["total_ink_diff_px"] <= int(max_ink_diff_px),
+        }
+        comparisons.append(rec)
+        if not rec["synced"]:
+            findings.append(
+                {
+                    "rule_code": "STALE_LIVE_SLIDE_IMAGE",
+                    "severity": "CRITICAL",
+                    "line": 1,
+                    "file": sp.name,
+                    "slide_num": sn_int,
+                    "plate_file": pp.name,
+                    "only_slide_px": res["only_slide_px"],
+                    "only_plate_px": res["only_plate_px"],
+                    "total_ink_diff_px": res["total_ink_diff_px"],
+                    "detail": (
+                        f"Slide {sn_int:02d} ({sp.name}) diverges from local plate '{pp.name}' by "
+                        f"{res['total_ink_diff_px']} shift-invariant ink px "
+                        f"(only_slide={res['only_slide_px']}, only_plate={res['only_plate_px']}, limit={max_ink_diff_px})."
+                    ),
+                }
+            )
+
+    if not pairs:
+        findings.append(
+            {
+                "rule_code": "NO_SLIDE_PLATE_PAIRS_MATCHED",
+                "severity": "CRITICAL",
+                "line": 1,
+                "file": str(sdir),
+                "detail": f"Could not pair any slide PNGs in '{sdir}' with plates in '{pdir}'.",
+            }
+        )
+
+    passed = len(findings) == 0
+    return {
+        "status": "SLIDES-SYNCED" if passed else "SLIDES-OUT-OF-SYNC",
+        "passed": passed,
+        "slides_checked": len(comparisons),
+        "max_ink_diff_px": int(max_ink_diff_px),
+        "comparisons": comparisons,
+        "total_findings": len(findings),
         "findings": findings,
     }

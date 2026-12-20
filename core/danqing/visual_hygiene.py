@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import ast
 import json
+import math
 import re
 import statistics
 from pathlib import Path
@@ -2367,6 +2368,58 @@ def audit_plotting_script(
                     }
                 )
 
+    # v3.3.0: BLIND_LABEL_SLICE_TRUNCATION (HIGH) on legend/tick/text labels (e.g. [:6] -> "Th1/Th", "NK3 Ad")
+    if "# SLICE_TRUNCATION_INTENTIONAL:" not in src:
+        _hash_id_var_rx = re.compile(r"(?i)(?:sha|hash|hex|md5|uuid|digest|commit|date|iso|utc|time|ts|ver)")
+        seen_trunc_ln: set[int] = set()
+        for call_n in ast.walk(tree):
+            if not isinstance(call_n, ast.Call):
+                continue
+            fn_name = (
+                call_n.func.attr
+                if isinstance(call_n.func, ast.Attribute)
+                else (call_n.func.id if isinstance(call_n.func, ast.Name) else "")
+            )
+            is_label_call = fn_name in {"set_xticklabels", "set_yticklabels", "text", "annotate"}
+            label_exprs: list[ast.AST] = []
+            if is_label_call:
+                label_exprs.extend(call_n.args)
+            for kw in call_n.keywords:
+                if kw.arg in {"label", "labels", "text", "s"}:
+                    label_exprs.append(kw.value)
+            for expr in label_exprs:
+                for sub in ast.walk(expr):
+                    if not isinstance(sub, ast.Subscript):
+                        continue
+                    sl = sub.slice
+                    if not isinstance(sl, ast.Slice):
+                        continue
+                    if sl.lower is not None and not (isinstance(sl.lower, ast.Constant) and sl.lower.value == 0):
+                        continue
+                    if isinstance(sl.upper, ast.Constant) and isinstance(sl.upper.value, int) and 1 <= sl.upper.value <= 12:
+                        try:
+                            base_src = ast.unparse(sub.value)
+                        except Exception:
+                            base_src = ""
+                        if _hash_id_var_rx.search(base_src):
+                            continue
+                        ln_tr = getattr(sub, "lineno", getattr(call_n, "lineno", 1))
+                        if ln_tr not in seen_trunc_ln:
+                            seen_trunc_ln.add(ln_tr)
+                            findings.append(
+                                {
+                                    "rule_code": "BLIND_LABEL_SLICE_TRUNCATION",
+                                    "severity": "HIGH",
+                                    "line": ln_tr,
+                                    "file": p.name,
+                                    "slice_len": int(sl.upper.value),
+                                    "detail": (
+                                        f"Line {ln_tr} blindly slices display label expression '{base_src[:40]}[:{sl.upper.value}]', "
+                                        "risking mid-word truncation (e.g. 'Th1/Th', 'NK3 Ad'); use an explicit display map."
+                                    ),
+                                }
+                            )
+
     # v3.2.1 TSV-aware & AST visual semantic forensics
     from .visual_forensics_v321 import audit_script_v321_semantics
 
@@ -3268,11 +3321,11 @@ def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]
     fig_bb = _bbox_tuple(fig.bbox)
     collisions: list[dict[str, Any]] = []
 
-    def _add(rule: str, kind_a: str, kind_b: str, detail: str) -> None:
+    def _add(rule: str, kind_a: str, kind_b: str, detail: str, *, severity: str = "HIGH") -> None:
         collisions.append(
             {
                 "rule_code": rule,
-                "severity": "HIGH",
+                "severity": severity,
                 "artist_a": kind_a,
                 "artist_b": kind_b,
                 "detail": detail,
@@ -3636,6 +3689,224 @@ def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]
                 _add("LEGEND_DATA_COLLISION", nl, nd, f"Legend {nl} overlaps plotted data artist {nd}")
                 break
 
+    # v3.3.0: Live LEGEND_DATA_CURVE_OCCLUSION (Line2D curves & individual PathCollection scatter points)
+    for nl, bl, leg_ax in legends:
+        if leg_ax is None:
+            continue
+        ax_hit_curve = False
+        for l_idx, line in enumerate(getattr(leg_ax, "lines", []) or []):
+            if not line.get_visible() or line.get_transform() is not leg_ax.transData:
+                continue
+            ls_s = str(line.get_linestyle() or "")
+            if ls_s in ("None", "none", "", " "):
+                continue
+            disp = _line_display_points(line, leg_ax)
+            if disp is None or len(disp) < 2:
+                continue
+            # Skip pure 2-point axis-spanning reference lines
+            if len(disp) == 2:
+                if abs(float(disp[0, 0] - disp[1, 0])) <= 1.5 or abs(float(disp[0, 1] - disp[1, 1])) <= 1.5:
+                    continue
+            for k_s in range(len(disp) - 1):
+                p0 = (float(disp[k_s, 0]), float(disp[k_s, 1]))
+                p1 = (float(disp[k_s + 1, 0]), float(disp[k_s + 1, 1]))
+                if _segment_intersects_bbox(p0, p1, bl, pad_px=0.5):
+                    _add(
+                        "LEGEND_DATA_CURVE_OCCLUSION",
+                        nl,
+                        f"line[{l_idx}]",
+                        f"Legend {nl} occludes plotted data curve line[{l_idx}]",
+                        severity="CRITICAL",
+                    )
+                    ax_hit_curve = True
+                    break
+            if ax_hit_curve:
+                break
+        if not ax_hit_curve:
+            for c_idx, col in enumerate(getattr(leg_ax, "collections", []) or []):
+                if not col.get_visible() or not hasattr(col, "get_offsets"):
+                    continue
+                try:
+                    offs = np.asarray(col.get_offsets(), dtype=float)
+                except Exception:
+                    continue
+                if offs.ndim != 2 or offs.shape[0] == 0 or offs.shape[1] < 2:
+                    continue
+                pts_d = col.get_offset_transform().transform(offs[:, :2])
+                inside = (
+                    (pts_d[:, 0] >= bl[0] - 0.5)
+                    & (pts_d[:, 0] <= bl[2] + 0.5)
+                    & (pts_d[:, 1] >= bl[1] - 0.5)
+                    & (pts_d[:, 1] <= bl[3] + 0.5)
+                )
+                if np.any(inside):
+                    _add(
+                        "LEGEND_DATA_CURVE_OCCLUSION",
+                        nl,
+                        f"collection[{c_idx}]",
+                        f"Legend {nl} occludes {int(np.sum(inside))} plotted scatter point(s) in collection[{c_idx}]",
+                        severity="CRITICAL",
+                    )
+                    break
+
+    # v3.3.0: Live VECTOR_CELL_TEXT_OVERFLOW & SPINE_MARKER_BISECTION
+    dpi_f = float(getattr(fig, "dpi", 100.0) or 100.0)
+    px_to_pt = 72.0 / max(dpi_f, 1.0)
+    for ax_idx, ax in enumerate(fig.get_axes()):
+        if not ax.get_visible() or getattr(ax, "_colorbar", None) is not None or ax.get_label() == "<colorbar>":
+            continue
+        ax_bb_v = _bbox_tuple(ax.get_window_extent(renderer))
+        if not _bbox_valid(ax_bb_v):
+            continue
+        # 1. VECTOR_CELL_TEXT_OVERFLOW on AxesImage / QuadMesh heatmaps
+        imgs_ax = [im for im in getattr(ax, "images", []) if im.get_visible()]
+        is_heatmap_ax = bool(imgs_ax)
+        if imgs_ax:
+            im0 = imgs_ax[0]
+            try:
+                ext = im0.get_extent()  # (left, right, bottom, top)
+                arr_im = im0.get_array()
+                nrows_im, ncols_im = (arr_im.shape[0], arr_im.shape[1]) if arr_im is not None and arr_im.ndim >= 2 else (0, 0)
+            except Exception:
+                ext, nrows_im, ncols_im = None, 0, 0
+            # Fallback to integer tick span if RGB raster
+            xlo, xhi = ax.get_xlim()
+            ylo, yhi = ax.get_ylim()
+            if (ncols_im > 40 or ncols_im == 0) and len(ax.get_xticks()) >= 2:
+                if abs(abs(xhi - xlo) - len(ax.get_xticks())) < 0.8:
+                    ncols_im = len(ax.get_xticks())
+            if (nrows_im > 40 or nrows_im == 0) and len(ax.get_yticks()) >= 2:
+                if abs(abs(yhi - ylo) - len(ax.get_yticks())) < 0.8:
+                    nrows_im = len(ax.get_yticks())
+            if ext is not None and ncols_im >= 2 and nrows_im >= 2:
+                cell_w_data = abs(float(ext[1]) - float(ext[0])) / float(ncols_im)
+                cell_h_data = abs(float(ext[3]) - float(ext[2])) / float(nrows_im)
+                p_c0 = ax.transData.transform((float(ext[0]), float(ext[2])))
+                p_c1 = ax.transData.transform((float(ext[0]) + cell_w_data, float(ext[2]) + cell_h_data))
+                cell_w_pt = abs(float(p_c1[0] - p_c0[0])) * px_to_pt
+                cell_h_pt = abs(float(p_c1[1] - p_c0[1])) * px_to_pt
+                for t_idx, txt in enumerate(getattr(ax, "texts", []) or []):
+                    if not txt.get_visible() or not txt.get_text().strip() or txt.get_transform() is not ax.transData:
+                        continue
+                    tbb = _bbox_tuple(txt.get_window_extent(renderer))
+                    if not _bbox_valid(tbb):
+                        continue
+                    tw_pt = (tbb[2] - tbb[0]) * px_to_pt
+                    th_pt = (tbb[3] - tbb[1]) * px_to_pt
+                    ov_pt = max(tw_pt - cell_w_pt, th_pt - cell_h_pt)
+                    if ov_pt > 0.5:
+                        _add(
+                            "VECTOR_CELL_TEXT_OVERFLOW",
+                            f"ax[{ax_idx}].text[{t_idx}]:{txt.get_text().strip()[:20]!r}",
+                            f"ax[{ax_idx}].cell",
+                            (
+                                f"Heatmap cell label {txt.get_text().strip()!r} ({tw_pt:.2f}x{th_pt:.2f} pt) "
+                                f"overflows cell ({cell_w_pt:.2f}x{cell_h_pt:.2f} pt) by {ov_pt:.2f} pt (> 0.5 pt)"
+                            ),
+                            severity="CRITICAL",
+                        )
+
+        # 2. SPINE_MARKER_BISECTION on Cartesian non-heatmap axes
+        if is_heatmap_ax or getattr(ax, "name", "") == "polar":
+            continue
+        vis_spines = {
+            side: bool(sp.get_visible())
+            for side, sp in getattr(ax, "spines", {}).items()
+            if side in {"left", "right", "bottom", "top"}
+        }
+        if not any(vis_spines.values()):
+            continue
+        bisect_reported = False
+        # Scatter collections
+        for c_idx, col in enumerate(getattr(ax, "collections", []) or []):
+            if not col.get_visible() or not hasattr(col, "get_offsets") or not hasattr(col, "get_sizes"):
+                continue
+            try:
+                offs = np.asarray(col.get_offsets(), dtype=float)
+                sizes = np.asarray(col.get_sizes(), dtype=float)
+            except Exception:
+                continue
+            if offs.ndim != 2 or offs.shape[0] == 0 or offs.shape[1] < 2 or len(sizes) == 0:
+                continue
+            pts_d = col.get_offset_transform().transform(offs[:, :2])
+            for p_i in range(len(pts_d)):
+                px_v, py_v = float(pts_d[p_i, 0]), float(pts_d[p_i, 1])
+                if not (math.isfinite(px_v) and math.isfinite(py_v)):
+                    continue
+                if px_v < ax_bb_v[0] - 2.0 or px_v > ax_bb_v[2] + 2.0 or py_v < ax_bb_v[1] - 2.0 or py_v > ax_bb_v[3] + 2.0:
+                    continue
+                s_val = float(sizes[p_i % len(sizes)])
+                if s_val <= 1.0:
+                    continue
+                r_px = math.sqrt(s_val / math.pi) * (dpi_f / 72.0)
+                if r_px < 1.5:
+                    continue
+                spine_dists = [
+                    ("left", abs(px_v - ax_bb_v[0])),
+                    ("right", abs(ax_bb_v[2] - px_v)),
+                    ("bottom", abs(py_v - ax_bb_v[1])),
+                    ("top", abs(ax_bb_v[3] - py_v)),
+                ]
+                for side, dist_px in spine_dists:
+                    if vis_spines.get(side) and dist_px < 0.85 * r_px:
+                        _add(
+                            "SPINE_MARKER_BISECTION",
+                            f"ax[{ax_idx}].scatter[{c_idx}][{p_i}]",
+                            f"ax[{ax_idx}].spine.{side}",
+                            (
+                                f"Scatter marker in ax[{ax_idx}] sits {dist_px:.2f} px from visible {side} spine "
+                                f"(< 0.85 * radius {r_px:.2f} px), bisecting/clipping the marker"
+                            ),
+                            severity="CRITICAL",
+                        )
+                        bisect_reported = True
+                        break
+                if bisect_reported:
+                    break
+            if bisect_reported:
+                break
+        # Marked Line2D curves/lollipops
+        if not bisect_reported:
+            for l_idx, line in enumerate(getattr(ax, "lines", []) or []):
+                if not line.get_visible() or line.get_transform() is not ax.transData:
+                    continue
+                mk = str(line.get_marker() or "")
+                if mk in ("", "None", "none", " ", "_", "|"):
+                    continue
+                r_px = 0.5 * float(line.get_markersize() or 0.0) * (dpi_f / 72.0)
+                if r_px < 1.5:
+                    continue
+                disp = _line_display_points(line, ax)
+                if disp is None:
+                    continue
+                for p_i in range(len(disp)):
+                    px_v, py_v = float(disp[p_i, 0]), float(disp[p_i, 1])
+                    if px_v < ax_bb_v[0] - 2.0 or px_v > ax_bb_v[2] + 2.0 or py_v < ax_bb_v[1] - 2.0 or py_v > ax_bb_v[3] + 2.0:
+                        continue
+                    for side, dist_px in (
+                        ("left", abs(px_v - ax_bb_v[0])),
+                        ("right", abs(ax_bb_v[2] - px_v)),
+                        ("bottom", abs(py_v - ax_bb_v[1])),
+                        ("top", abs(ax_bb_v[3] - py_v)),
+                    ):
+                        if vis_spines.get(side) and dist_px < 0.85 * r_px:
+                            _add(
+                                "SPINE_MARKER_BISECTION",
+                                f"ax[{ax_idx}].line[{l_idx}][{p_i}]",
+                                f"ax[{ax_idx}].spine.{side}",
+                                (
+                                    f"Line marker in ax[{ax_idx}] sits {dist_px:.2f} px from visible {side} spine "
+                                    f"(< 0.85 * radius {r_px:.2f} px), bisecting/clipping the marker"
+                                ),
+                                severity="CRITICAL",
+                            )
+                            bisect_reported = True
+                            break
+                    if bisect_reported:
+                        break
+                if bisect_reported:
+                    break
+
     # Colorbar vs free texts and main titles/labels
     for nc, bc, cbar_ax in colorbars:
         for nt, bt, _, _ in free_texts:
@@ -3692,17 +3963,66 @@ def _load_luminance_0_255(image_path: str | Path) -> np.ndarray:
     return 0.2126 * rgb[..., 0] + 0.7152 * rgb[..., 1] + 0.0722 * rgb[..., 2]
 
 
+_MICROSCOPY_NAME_HINT_RE = re.compile(
+    r"(?i)(?:^|[^a-z])(?:he|h_e|ihc|histol|microscop|brightfield|stain|ffpe|biopsy|pathology|tissue_roi|visium_he|h&e)(?:$|[^a-z])"
+)
+_CHART_MATRIX_NAME_RE = re.compile(
+    r"(?i)(?:heatmap|scorecard|matrix|epv|forest|volcano|kaplan|km_|roc|auc|bar|violin|raincloud|"
+    r"dotplot|umap|tsne|scatter|boxplot|power|prisma|roadmap|rationale|stress|decoupling|corr|hub|"
+    r"main_fig|ed_fig|plate|panel|flex\d+|tf\d+|expr_surv|boundary|spikein|quadrant|waterfall|swimmer)"
+)
+
+
+def _is_brightfield_microscopy_panel(p: Path, lum: np.ndarray) -> tuple[bool, str]:
+    """Classify whether an image is a real brightfield microscopy panel vs a statistical chart/heatmap (v3.3.0)."""
+    q25, q75 = np.percentile(lum, [25.0, 75.0])
+    iqr = float(q75 - q25)
+    if iqr < 12.0:
+        return False, "luminance_iqr_lt_12"
+
+    name_str = p.name
+    has_micro_name = bool(_MICROSCOPY_NAME_HINT_RE.search(name_str))
+
+    # 1. Sibling Danqing .canvas.json / .cert.json vector chart guard (unless explicitly brightfield histology)
+    if not has_micro_name:
+        for cand_m in (Path(f"{p}.canvas.json"), p.with_suffix(".canvas.json"), Path(f"{p}.cert.json"), p.with_suffix(".cert.json")):
+            if cand_m.is_file():
+                try:
+                    m_txt = cand_m.read_text(encoding="utf-8", errors="replace")[:4000]
+                except OSError:
+                    m_txt = ""
+                if not _MICROSCOPY_NAME_HINT_RE.search(m_txt):
+                    return False, "danqing_vector_chart_canvas"
+
+    # 2. Statistical chart / heatmap / scorecard / EPV matrix filename guard
+    if _CHART_MATRIX_NAME_RE.search(name_str) and not has_micro_name:
+        return False, "non_microscopy_chart_filename"
+
+    # 3. Foreground micro-texture guard: heatmaps/scorecards/vector charts are piecewise-constant flat tiles
+    #    or mostly white canvas margins, whereas real brightfield histology has continuous cellular micro-texture.
+    white_frac = float(np.mean(lum >= 248.0))
+    if white_frac >= 0.40 and not has_micro_name:
+        return False, "non_microscopy_white_canvas_chart"
+    fg_mask = lum < 242.0
+    if lum.shape[0] >= 8 and lum.shape[1] >= 8 and float(np.mean(fg_mask)) >= 0.05:
+        dx = np.abs(np.diff(lum, axis=1))
+        dy = np.abs(np.diff(lum, axis=0))
+        grad = np.zeros_like(lum)
+        grad[:, :-1] += dx
+        grad[:-1, :] += dy
+        fg_flat_ratio = float(np.mean(grad[fg_mask] < 1.5))
+        if fg_flat_ratio >= 0.55:
+            return False, "non_microscopy_piecewise_flat_chart"
+
+    return True, "brightfield_microscopy_candidate"
+
+
 def audit_microscopy_luminance(
     image_paths: Sequence[str | Path],
     min_l: float = 95.0,
     max_delta_l: float = 22.0,
 ) -> dict[str, Any]:
-    """Audit brightfield microscopy foreground luminance continuity across panels.
-
-    Photographic Texture Guard:
-      Images with luminance `IQR < 12.0` (e.g. flat solid vector color fills like `#8F72B5`
-      or solid legend patches) are skipped so they never trigger false microscopy alarms.
-    """
+    """Audit brightfield microscopy foreground luminance continuity across true microscopy panels (v3.3.0)."""
     evaluated: list[dict[str, Any]] = []
     findings: list[dict[str, Any]] = []
     prev_photo: dict[str, Any] | None = None
@@ -3723,14 +4043,15 @@ def audit_microscopy_luminance(
         lum = _load_luminance_0_255(p)
         q25, q75 = np.percentile(lum, [25.0, 75.0])
         iqr = float(q75 - q25)
-        if iqr < 12.0:
+        is_micro, skip_reason = _is_brightfield_microscopy_panel(p, lum)
+        if not is_micro:
             evaluated.append(
                 {
                     "file": p.name,
                     "iqr": round(iqr, 3),
                     "foreground_l": None,
                     "skipped_non_photographic": True,
-                    "reason": "luminance_iqr_lt_12",
+                    "reason": skip_reason,
                 }
             )
             continue
@@ -4039,6 +4360,7 @@ def verify_figure_provenance_bundle(
 
     if child_canvas_manifests:
         from .cross_modal_forensics import audit_cross_panel_canvas_manifests
+        from .evidence_shield import audit_vacuous_bind_claims
 
         cm_rep = audit_cross_panel_canvas_manifests(child_canvas_manifests)
         for cp_hit in cm_rep.get("findings") or []:
@@ -4051,6 +4373,73 @@ def verify_figure_provenance_bundle(
                     "detail": cp_hit["detail"],
                 }
             )
+        # v3.3.0: Check vacuous bind_claim & static SPINE_MARKER_BISECTION across canvas manifests
+        for cm_obj in child_canvas_manifests:
+            findings.extend(audit_vacuous_bind_claims(cm_obj, source_name=str(cm_obj.get("output_file") or fdir.name)))
+            cm_file = str(cm_obj.get("output_file") or fdir.name)
+            fw_pt = float(cm_obj.get("fig_width_in") or 0.0) * 72.0
+            fh_pt = float(cm_obj.get("fig_height_in") or 0.0) * 72.0
+            if fw_pt > 0 and fh_pt > 0:
+                for ag in cm_obj.get("axes_geometries") or []:
+                    if not isinstance(ag, dict):
+                        continue
+                    # Skip bar-only axes and heatmap integer-index grids
+                    if ag.get("bar_series") and not ag.get("scatter_series"):
+                        continue
+                    xlim = ag.get("xlim") or []
+                    ylim = ag.get("ylim") or []
+                    bbox = ag.get("bbox") or []
+                    if len(xlim) != 2 or len(ylim) != 2 or len(bbox) != 4:
+                        continue
+                    xlo, xhi = float(xlim[0]), float(xlim[1])
+                    ylo, yhi = float(ylim[0]), float(ylim[1])
+                    xspan, yspan = abs(xhi - xlo), abs(yhi - ylo)
+                    if xspan <= 1e-12 or yspan <= 1e-12:
+                        continue
+                    if abs(xlo - (-0.5)) < 1e-3 and abs(ylo - (-0.5)) < 1e-3:
+                        continue
+                    ax_w_pt = fw_pt * float(bbox[2])
+                    ax_h_pt = fh_pt * float(bbox[3])
+                    pts_to_check: list[tuple[float, float]] = []
+                    for ss in ag.get("scatter_series") or []:
+                        for pt in (ss.get("points") or [])[:500]:
+                            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                                pts_to_check.append((float(pt[0]), float(pt[1])))
+                    for ls in ag.get("line_series") or []:
+                        mk = str(ls.get("marker") or "")
+                        if mk in ("", "None", "none", " ", "_", "|"):
+                            continue
+                        for pt in (ls.get("points") or [])[:500]:
+                            if isinstance(pt, (list, tuple)) and len(pt) >= 2:
+                                pts_to_check.append((float(pt[0]), float(pt[1])))
+                    ax_bisect = False
+                    for px_d, py_d in pts_to_check:
+                        if not (math.isfinite(px_d) and math.isfinite(py_d)):
+                            continue
+                        if not (min(xlo, xhi) - 1e-6 <= px_d <= max(xlo, xhi) + 1e-6 and min(ylo, yhi) - 1e-6 <= py_d <= max(ylo, yhi) + 1e-6):
+                            continue
+                        dx_left_pt = abs(px_d - min(xlo, xhi)) / xspan * ax_w_pt
+                        dy_bot_pt = abs(py_d - min(ylo, yhi)) / yspan * ax_h_pt
+                        if dx_left_pt < 1.8 or dy_bot_pt < 2.2:
+                            side_nm = "left" if dx_left_pt < 1.8 else "bottom"
+                            d_val = dx_left_pt if side_nm == "left" else dy_bot_pt
+                            findings.append(
+                                {
+                                    "rule_code": "SPINE_MARKER_BISECTION",
+                                    "severity": "CRITICAL",
+                                    "line": 1,
+                                    "file": cm_file,
+                                    "ax_index": ag.get("ax_index", 0),
+                                    "detail": (
+                                        f"Marker at ({px_d:.3g}, {py_d:.3g}) in '{cm_file}' sits {d_val:.2f} pt from "
+                                        f"the {side_nm} axis spine (< 2.2 pt margin), bisecting/clipping the marker."
+                                    ),
+                                }
+                            )
+                            ax_bisect = True
+                            break
+                    if ax_bisect:
+                        break
     elif len(all_bundle_cutpoints) >= 2:
         from .evidence_shield import audit_cutpoint_consistency
 
@@ -4064,6 +4453,14 @@ def verify_figure_provenance_bundle(
                     "detail": cp_hit["detail"],
                 }
             )
+
+    # v3.3.0: Vector PDF/SVG cell text overflow & CJK fallback font audit across figures_dir
+    from .cross_modal_forensics import audit_pdf_fallback_fonts, audit_vector_cell_text_overflow
+
+    for vec_p in sorted(p for p in fdir.rglob("*") if p.is_file() and p.suffix.lower() in {".pdf", ".svg"}):
+        if vec_p.suffix.lower() == ".pdf":
+            findings.extend(audit_pdf_fallback_fonts(vec_p))
+        findings.extend(audit_vector_cell_text_overflow(vec_p))
 
     passed = len(findings) == 0
     return {

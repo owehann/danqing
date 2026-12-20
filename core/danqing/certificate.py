@@ -489,7 +489,7 @@ def extract_defect_findings_from_report(
                         "detail": f"M5 {c.get('rule', 'CM')}:{c.get('kind')} in {pr.get('figure_name')}",
                     }
                 )
-    elif command == "audit-visual":
+    elif command in ("audit-visual", "verify-slides-sync"):
         for f in report.get("findings") or []:
             sev = str(f.get("severity") or "HIGH").upper()
             if sev not in ALLOWED_SEVERITIES:

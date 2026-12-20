@@ -2599,6 +2599,70 @@ def extract_figure_canvas_manifest(
             }
         )
 
+        # v3.3.0: Serialize structured legend metadata (bbox_px, labels, handle_colors) for cross-modal parity
+        ax_legends_meta: list[dict[str, Any]] = []
+        if leg is not None and (not hasattr(leg, "get_visible") or leg.get_visible()):
+            try:
+                lbb_d = leg.get_window_extent(renderer)
+                leg_bbox_px = [round(float(lbb_d.x0), 2), round(float(lbb_d.y0), 2), round(float(lbb_d.x1), 2), round(float(lbb_d.y1), 2)]
+            except Exception:
+                leg_bbox_px = []
+            leg_labels_m = [str(lt.get_text() or "").strip() for lt in leg.get_texts()]
+            leg_handle_rgbs: list[tuple[float, float, float]] = []
+            raw_handles = getattr(leg, "legend_handles", None)
+            if raw_handles is None:
+                raw_handles = getattr(leg, "legendHandles", [])
+            for lh in raw_handles or []:
+                c_cand = None
+                try:
+                    if hasattr(lh, "get_facecolor"):
+                        fc = lh.get_facecolor()
+                        if hasattr(fc, "__len__") and len(fc) > 0:
+                            c_cand = fc[0] if hasattr(fc[0], "__len__") else fc
+                    elif hasattr(lh, "get_markerfacecolor") and str(lh.get_marker() or "") not in ("", "None", "none", " "):
+                        c_cand = lh.get_markerfacecolor()
+                    elif hasattr(lh, "get_color"):
+                        c_cand = lh.get_color()
+                except Exception:
+                    c_cand = None
+                if c_cand is not None:
+                    try:
+                        from matplotlib.colors import to_rgb
+                        rgb_t = to_rgb(c_cand)
+                        leg_handle_rgbs.append((round(float(rgb_t[0]), 4), round(float(rgb_t[1]), 4), round(float(rgb_t[2]), 4)))
+                    except Exception:
+                        pass
+            ax_legends_meta.append(
+                {
+                    "bbox_px": leg_bbox_px,
+                    "labels": leg_labels_m,
+                    "handle_colors": [list(c) for c in leg_handle_rgbs],
+                }
+            )
+            # v3.3.0: Live LEGEND_COLOR_PARITY_MISMATCH on categorical plots with legends
+            if not has_2d_heatmap and not has_colormapped_scatter and leg_handle_rgbs:
+                plotted_rgbs = _distinct_chromatic_rgbs(
+                    list(ax_scatter_facecolors) + list(ax_bar_facecolors) + list(boxplot_facecolors)
+                )
+                leg_chrom = _distinct_chromatic_rgbs(leg_handle_rgbs)
+                if len(plotted_rgbs) >= 2 and len(leg_chrom) >= 1:
+                    unmatched_plotted = [
+                        pr for pr in plotted_rgbs
+                        if all(math.sqrt(sum((pr[k] - lr[k]) ** 2 for k in range(3))) > 0.14 for lr in leg_chrom)
+                    ]
+                    if unmatched_plotted:
+                        stat_graphics_hits.append(
+                            {
+                                "rule_code": "LEGEND_COLOR_PARITY_MISMATCH",
+                                "severity": "HIGH",
+                                "ax_index": ax_index,
+                                "detail": (
+                                    f"Axes[{ax_index}] plots {len(plotted_rgbs)} distinct chromatic categories, "
+                                    f"but {len(unmatched_plotted)} plotted color(s) have no matching legend handle."
+                                ),
+                            }
+                        )
+
         axes_geometries.append(
             {
                 "ax_index": ax_index,
@@ -2614,6 +2678,7 @@ def extract_figure_canvas_manifest(
                 "scatter_series": scatter_series,
                 "line_series": line_series,
                 "bar_series": bar_series,
+                "legends": ax_legends_meta,
                 "data_bounds": data_bounds,
                 "clipped_points_count": ax_clipped_count,
                 "claim_handles": ax_claims,
@@ -3045,6 +3110,13 @@ def extract_figure_canvas_manifest(
     if nomenclature_report is not None:
         manifest["nomenclature_report"] = nomenclature_report
     manifest["manifest_sha256"] = _canonical_manifest_sha256(manifest)
+    # v3.3.0: Live VACUOUS_BIND_CLAIM_ON_UNPLOTTED_ENTITY enforcement on manifest
+    from .evidence_shield import audit_vacuous_bind_claims
+
+    vac_hits = audit_vacuous_bind_claims(manifest, source_name="live_figure")
+    if vac_hits:
+        manifest["semantic_polarity_hits"] = list(manifest.get("semantic_polarity_hits") or []) + vac_hits
+        manifest["manifest_sha256"] = _canonical_manifest_sha256(manifest)
     return manifest
 
 

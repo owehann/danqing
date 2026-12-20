@@ -109,7 +109,7 @@ def test_cli_preserves_exact_10_top_level_subcommands() -> None:
     subparsers_actions = [a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict)]
     assert len(subparsers_actions) == 1
     sub_names = list(subparsers_actions[0].choices.keys())
-    assert len(sub_names) == 12
+    assert len(sub_names) == 13
     assert sub_names == [
         "verify-cert",
         "inspect",
@@ -123,4 +123,5 @@ def test_cli_preserves_exact_10_top_level_subcommands() -> None:
         "audit-vlm",
         "recipes",
         "plot",
+        "verify-slides-sync",
     ]
