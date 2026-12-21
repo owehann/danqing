@@ -129,19 +129,42 @@ def _collect_font_table(
                 subtype = str(f_obj.get("/Subtype", "")).lstrip("/")
                 basefont = _strip_subset_prefix(str(f_obj.get("/BaseFont", "")))
                 fd = f_obj.get("/FontDescriptor")
-                font_name = _strip_subset_prefix(str(fd.get("/FontName", ""))) if fd else ""
-                full_name = basefont or font_name or key
-                flags = int(fd.get("/Flags", 0)) if (fd and "/Flags" in fd) else 0
-                weight = float(fd.get("/FontWeight", 400)) if (fd and "/FontWeight" in fd) else 400.0
-                is_italic = bool((flags & 64) or _ITALIC_FONT_RE.search(full_name))
-                is_bold = bool((weight >= 600.0) or _BOLD_FONT_RE.search(full_name))
-                is_editorial_sans = bool(_EDITORIAL_SANS_RE.search(full_name))
-                is_dejavu = bool(_DEJAVU_RE.search(full_name))
-                is_symbol = bool(_SYMBOL_FONT_RE.search(full_name))
+                desc_basefont = ""
+                desc_fd = None
+                is_cid_2byte = False
+                if subtype.lower() == "type0":
+                    enc = str(f_obj.get("/Encoding", "")).lower()
+                    if "identity" in enc or "utf" in enc or "ucs" in enc:
+                        is_cid_2byte = True
+                    desc_arr = f_obj.get("/DescendantFonts")
+                    if desc_arr and len(desc_arr) > 0:
+                        try:
+                            desc = desc_arr[0]
+                            desc_basefont = _strip_subset_prefix(str(desc.get("/BaseFont", "")))
+                            desc_fd = desc.get("/FontDescriptor")
+                        except Exception:
+                            pass
+                eff_fd = fd or desc_fd
+                font_name = _strip_subset_prefix(str(eff_fd.get("/FontName", ""))) if eff_fd else ""
+                full_name = basefont or desc_basefont or font_name or key
+                combined_name = " ".join(s for s in (basefont, desc_basefont, font_name) if s) or full_name
+                flags = int(eff_fd.get("/Flags", 0)) if (eff_fd and "/Flags" in eff_fd) else 0
+                has_explicit_weight = bool(eff_fd and "/FontWeight" in eff_fd)
+                weight = float(eff_fd.get("/FontWeight", 400)) if has_explicit_weight else 400.0
+                stem_v = float(eff_fd.get("/StemV", 0)) if (eff_fd and "/StemV" in eff_fd) else 0.0
+                force_bold_flag = bool(flags & (1 << 18))
+                is_italic = bool((flags & 64) or _ITALIC_FONT_RE.search(combined_name))
+                name_is_bold = bool(_BOLD_FONT_RE.search(combined_name))
+                stem_is_bold = (stem_v >= 120.0) and (not has_explicit_weight or weight >= 600.0)
+                is_bold = bool((weight >= 600.0) or force_bold_flag or name_is_bold or stem_is_bold)
+                is_editorial_sans = bool(_EDITORIAL_SANS_RE.search(combined_name))
+                is_dejavu = bool(_DEJAVU_RE.search(combined_name))
+                is_symbol = bool(_SYMBOL_FONT_RE.search(combined_name))
                 out_fonts[key] = {
                     "name": full_name,
                     "subtype": subtype,
                     "is_type3": subtype.lower() == "type3",
+                    "is_cid_2byte": is_cid_2byte,
                     "is_bold": is_bold,
                     "is_italic": is_italic,
                     "is_editorial_sans": is_editorial_sans,
@@ -231,7 +254,7 @@ def _analyze_single_pdf_page(
         nonlocal bold_chars, italic_chars, editorial_sans_chars, dejavu_chars, total_text_chars
         nonlocal achromatic_ink_area, total_ink_area, vector_ops
 
-        if depth > 4:
+        if depth > 8:
             return
         local_fonts = dict(font_catalog)
         _collect_font_table(resources, local_fonts)
@@ -248,8 +271,9 @@ def _analyze_single_pdf_page(
         stroke_rgb = (0.0, 0.0, 0.0)
         cur_font_key = ""
         cur_font_size = 0.0
+        text_render_mode = 0
         tm_scale = 1.0
-        stack: list[tuple[tuple[float, float, float, float, float, float], float, tuple[float, float, float], tuple[float, float, float], str, float]] = []
+        stack: list[tuple[tuple[float, float, float, float, float, float], float, tuple[float, float, float], tuple[float, float, float], str, float, int]] = []
         path_pts: list[tuple[float, float]] = []
         rect_areas: list[float] = []
 
@@ -276,10 +300,10 @@ def _analyze_single_pdf_page(
         for operands, operator in instructions:
             op = str(operator)
             if op == "q":
-                stack.append((ctm, lw, fill_rgb, stroke_rgb, cur_font_key, cur_font_size))
+                stack.append((ctm, lw, fill_rgb, stroke_rgb, cur_font_key, cur_font_size, text_render_mode))
             elif op == "Q":
                 if stack:
-                    ctm, lw, fill_rgb, stroke_rgb, cur_font_key, cur_font_size = stack.pop()
+                    ctm, lw, fill_rgb, stroke_rgb, cur_font_key, cur_font_size, text_render_mode = stack.pop()
             elif op == "cm" and len(operands) == 6:
                 try:
                     m2 = tuple(float(x) for x in operands)
@@ -383,6 +407,11 @@ def _analyze_single_pdf_page(
                     cur_font_size = abs(float(operands[1]))
                 except Exception:
                     cur_font_size = 0.0
+            elif op == "Tr" and len(operands) >= 1:
+                try:
+                    text_render_mode = int(operands[0])
+                except Exception:
+                    text_render_mode = 0
             elif op in ("Tj", "TJ", "'", '"'):
                 n_ch = 0
                 if op == "TJ" and operands and isinstance(operands[0], pikepdf.Array):
@@ -391,13 +420,15 @@ def _analyze_single_pdf_page(
                             n_ch += len(bytes(item))
                 elif operands and isinstance(operands[0], pikepdf.String):
                     n_ch = len(bytes(operands[0]))
+                fmeta = local_fonts.get(cur_font_key, {})
+                if fmeta.get("is_cid_2byte", False) and n_ch >= 2:
+                    n_ch = max(1, n_ch // 2)
                 n_ch = max(1, min(n_ch, 400))
                 eff_pt = cur_font_size * tm_scale * _ctm_scale(ctm)
-                fmeta = local_fonts.get(cur_font_key, {})
-                if 2.0 <= eff_pt <= 36.0 and not fmeta.get("is_symbol", False):
+                if 1.5 <= eff_pt <= 72.0 and not fmeta.get("is_symbol", False):
                     font_sizes.append(float(eff_pt))
                     total_text_chars += n_ch
-                    if fmeta.get("is_bold", False):
+                    if fmeta.get("is_bold", False) or text_render_mode == 2:
                         bold_chars += n_ch
                     if fmeta.get("is_italic", False):
                         italic_chars += n_ch
@@ -450,6 +481,8 @@ def _analyze_single_pdf_page(
         "media_height_mm": round(page_h * PT_TO_MM, 2),
         "vector_ops": vector_ops,
         "text_chars_stream": total_text_chars,
+        "total_text_chars": total_text_chars,
+        "bold_chars": bold_chars,
         "font_families": unique_fonts,
         "type3_font_count": len(type3_fonts),
         "editorial_sans_fraction": round(editorial_sans_chars / max(1, total_text_chars), 4),
@@ -512,6 +545,9 @@ def extract_pdf_vector_physics(
         "media_width_mm": primary["media_width_mm"],
         "media_height_mm": primary["media_height_mm"],
         "vector_ops": int(sum(s["vector_ops"] for s in page_stats)),
+        "text_chars_stream": int(sum(int(s.get("text_chars_stream") or 0) for s in page_stats)),
+        "total_text_chars": int(sum(int(s.get("total_text_chars") or s.get("text_chars_stream") or 0) for s in page_stats)),
+        "bold_chars": int(sum(int(s.get("bold_chars") or 0) for s in page_stats)),
         "font_families": sorted({f for s in page_stats for f in s["font_families"]}),
         "type3_font_count": int(sum(s["type3_font_count"] for s in page_stats)),
         "editorial_sans_fraction": _med_key(lambda s: s["editorial_sans_fraction"]) or 0.0,

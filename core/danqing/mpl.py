@@ -365,16 +365,49 @@ def _polarity_sign(term: str) -> int:
 
 
 def _artist_is_bold(artist: Any) -> bool:
+    def _weight_val_is_bold(w: Any) -> bool | None:
+        if w is None or isinstance(w, bool):
+            return None
+        if isinstance(w, (int, float)):
+            return float(w) >= 600.0
+        ws = str(w).strip().lower()
+        if not ws:
+            return None
+        try:
+            return float(ws) >= 600.0
+        except ValueError:
+            if ws in _BOLD_FONTWEIGHT_NAMES:
+                return True
+            if ws in {"normal", "regular", "book", "light", "ultralight", "medium"}:
+                return False
+            return None
+
     weight = artist.get_fontweight() if hasattr(artist, "get_fontweight") else None
-    if weight is None or isinstance(weight, bool):
-        return False
-    if isinstance(weight, (int, float)):
-        return float(weight) >= 600.0
-    ws = str(weight).strip().lower()
-    try:
-        return float(ws) >= 600.0
-    except ValueError:
-        return ws in _BOLD_FONTWEIGHT_NAMES
+    wb = _weight_val_is_bold(weight)
+    if wb is True:
+        return True
+    if hasattr(artist, "get_fontproperties"):
+        try:
+            fp = artist.get_fontproperties()
+            if fp is not None:
+                fp_w = _weight_val_is_bold(fp.get_weight()) if hasattr(fp, "get_weight") else None
+                if fp_w is True:
+                    return True
+                fp_name = str(fp.get_name() or "") if hasattr(fp, "get_name") else ""
+                fp_file = str(fp.get_file() or "") if hasattr(fp, "get_file") else ""
+                fp_fam = " ".join(str(x) for x in (fp.get_family() or [])) if hasattr(fp, "get_family") else ""
+                if re.search(r"(?i)(?:bold|semibold|demibold|demi|heavy|black|[-_]bd\b)", f"{fp_name} {fp_file} {fp_fam}"):
+                    return True
+        except Exception:
+            pass
+    if hasattr(artist, "get_text"):
+        try:
+            txt_s = str(artist.get_text() or "")
+            if any(tok in txt_s for tok in ("\\mathbf{", "\\textbf{", "\\boldsymbol{", "\\bf{")):
+                return True
+        except Exception:
+            pass
+    return False
 
 
 def _to_rgba_tuple(color: Any) -> tuple[float, float, float, float] | None:
@@ -733,6 +766,24 @@ def extract_figure_canvas_manifest(
                     elif role_k == "ylabel":
                         ax_ylabel_txt = s
         ax_title_txt = " ".join(title_parts)
+        from .visual_forensics_v321 import detect_mixed_metric_axis_label
+
+        if not getattr(ax, "_danqing_mixed_metric_ok", False):
+            for axis_lbl_name, axis_lbl_txt in (("x-axis", ax_xlabel_txt), ("y-axis", ax_ylabel_txt)):
+                mixed_pair = detect_mixed_metric_axis_label(axis_lbl_txt)
+                if mixed_pair is not None:
+                    stat_graphics_hits.append(
+                        {
+                            "rule_code": "MIXED_METRIC_ON_SAME_AXIS",
+                            "severity": "CRITICAL",
+                            "ax_index": ax_index,
+                            "metrics": list(mixed_pair),
+                            "detail": (
+                                f"Axes[{ax_index}] {axis_lbl_name} label {axis_lbl_txt!r} mixes distinct "
+                                f"effect-size/statistical metrics {list(mixed_pair)} on the same axis."
+                            ),
+                        }
+                    )
         for t in getattr(ax, "texts", []):
             if (not hasattr(t, "get_visible") or t.get_visible()):
                 s = str(t.get_text() if hasattr(t, "get_text") else "").strip()
@@ -2978,6 +3029,23 @@ def extract_figure_canvas_manifest(
                                     "detail": f"Axes[{ax_i}] colorbar ({orient}) has inverted axis without explicit disclosure.",
                                 }
                             )
+                        if cb_lbl:
+                            from .visual_forensics_v321 import detect_mixed_metric_axis_label
+
+                            cb_mixed = detect_mixed_metric_axis_label(cb_lbl)
+                            if cb_mixed is not None:
+                                stat_graphics_hits.append(
+                                    {
+                                        "rule_code": "MIXED_METRIC_ON_SAME_AXIS",
+                                        "severity": "CRITICAL",
+                                        "ax_index": ax_i,
+                                        "metrics": list(cb_mixed),
+                                        "detail": (
+                                            f"Axes[{ax_i}] colorbar label {cb_lbl!r} mixes distinct "
+                                            f"statistical metrics {list(cb_mixed)} on one scale."
+                                        ),
+                                    }
+                                )
                         if ax_norm_axes and cb_lbl:
                             norm_dir = sorted(ax_norm_axes)[0]
                             if norm_dir in {"col", "column", "axis0", "0"} and re.search(r"(?i)\brow[\s_-]*z[- ]?score\b", cb_lbl):
@@ -3266,6 +3334,22 @@ def savefig_verified(
     out_p.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(out_p, **savefig_kwargs)
     if out_p.exists():
+        if manifest.get("bold_ratio_observed") in (None, 0.0):
+            from .visual_hygiene import measure_vector_bold_ratio
+
+            vec_cands: list[Path] = []
+            if out_p.suffix.lower() in {".pdf", ".svg"}:
+                vec_cands.append(out_p)
+            else:
+                vec_cands.extend([out_p.with_suffix(".pdf"), out_p.with_suffix(".svg")])
+            for vc in vec_cands:
+                if vc.is_file():
+                    vb = measure_vector_bold_ratio(vc)
+                    v_ratio = vb.get("bold_ratio")
+                    if v_ratio is not None and (manifest.get("bold_ratio_observed") is None or float(v_ratio) > 0.0):
+                        manifest["bold_ratio_observed"] = round(float(v_ratio), 4)
+                        manifest["bold_ratio_source"] = str(vb.get("source") or vc.suffix.lstrip("."))
+                        break
         manifest["output_file"] = out_p.name
         manifest["output_sha256"] = hashlib.sha256(out_p.read_bytes()).hexdigest()
         manifest["manifest_sha256"] = _canonical_manifest_sha256(manifest)

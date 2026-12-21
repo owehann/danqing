@@ -15,8 +15,10 @@ dependencies; optional `cv2.ORB` candidate boost when installed):
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import io
 import math
+import os
 import re
 from pathlib import Path
 from typing import Any, Sequence
@@ -967,6 +969,8 @@ def verify_slides_sync(
     ink_thresh: float = 200.0,
     tol_thresh: float = 235.0,
     max_ink_diff_px: int = 0,
+    serial: bool = False,
+    max_workers: int | None = None,
 ) -> dict[str, Any]:
     """Compare exported slide render PNGs against local 300-DPI plates using shift-invariant ink diff."""
     import json
@@ -1017,22 +1021,19 @@ def verify_slides_sync(
     if not pairs:
         slide_pngs = sorted(sdir.glob("*.png"))
         plate_pngs = sorted(pdir.glob("*.png"))
-        # Match by identical filename stem first
         plate_by_stem = {p.stem.lower(): p for p in plate_pngs}
         for idx_s, sp in enumerate(slide_pngs, start=1):
             if sp.stem.lower() in plate_by_stem:
                 pairs.append((idx_s, sp, plate_by_stem[sp.stem.lower()]))
         if not pairs and slide_pngs and plate_pngs:
-            # Skip slide_01 cover when len(slides) == len(plates) + 1
             eff_slides = slide_pngs[1:] if len(slide_pngs) == len(plate_pngs) + 1 else slide_pngs
             for idx_s, (sp, pp) in enumerate(zip(eff_slides, plate_pngs), start=1):
                 m_sn = re.search(r"(\d+)", sp.stem)
                 sn_int = int(m_sn.group(1)) if m_sn else idx_s
                 pairs.append((sn_int, sp, pp))
 
-    comparisons: list[dict[str, Any]] = []
-    findings: list[dict[str, Any]] = []
-    for sn_int, sp, pp in pairs:
+    def _compare_pair(item: tuple[int, Path, Path]) -> tuple[dict[str, Any], dict[str, Any] | None]:
+        sn_int, sp, pp = item
         with Image.open(sp) as im_s:
             s_rgb = np.asarray(im_s.convert("RGB"))
         with Image.open(pp) as im_p:
@@ -1051,26 +1052,39 @@ def verify_slides_sync(
             **res,
             "synced": res["total_ink_diff_px"] <= int(max_ink_diff_px),
         }
-        comparisons.append(rec)
+        finding: dict[str, Any] | None = None
         if not rec["synced"]:
-            findings.append(
-                {
-                    "rule_code": "STALE_LIVE_SLIDE_IMAGE",
-                    "severity": "CRITICAL",
-                    "line": 1,
-                    "file": sp.name,
-                    "slide_num": sn_int,
-                    "plate_file": pp.name,
-                    "only_slide_px": res["only_slide_px"],
-                    "only_plate_px": res["only_plate_px"],
-                    "total_ink_diff_px": res["total_ink_diff_px"],
-                    "detail": (
-                        f"Slide {sn_int:02d} ({sp.name}) diverges from local plate '{pp.name}' by "
-                        f"{res['total_ink_diff_px']} shift-invariant ink px "
-                        f"(only_slide={res['only_slide_px']}, only_plate={res['only_plate_px']}, limit={max_ink_diff_px})."
-                    ),
-                }
-            )
+            finding = {
+                "rule_code": "STALE_LIVE_SLIDE_IMAGE",
+                "severity": "CRITICAL",
+                "line": 1,
+                "file": sp.name,
+                "slide_num": sn_int,
+                "plate_file": pp.name,
+                "only_slide_px": res["only_slide_px"],
+                "only_plate_px": res["only_plate_px"],
+                "total_ink_diff_px": res["total_ink_diff_px"],
+                "detail": (
+                    f"Slide {sn_int:02d} ({sp.name}) diverges from local plate '{pp.name}' by "
+                    f"{res['total_ink_diff_px']} shift-invariant ink px "
+                    f"(only_slide={res['only_slide_px']}, only_plate={res['only_plate_px']}, limit={max_ink_diff_px})."
+                ),
+            }
+        return rec, finding
+
+    comparisons: list[dict[str, Any]] = []
+    findings: list[dict[str, Any]] = []
+    if not serial and len(pairs) >= 2:
+        nw = min(len(pairs), max_workers if (max_workers and max_workers > 0) else min(8, os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=max(1, nw)) as ex:
+            pair_out = list(ex.map(_compare_pair, pairs))
+    else:
+        pair_out = [_compare_pair(it) for it in pairs]
+
+    for rec, finding in pair_out:
+        comparisons.append(rec)
+        if finding is not None:
+            findings.append(finding)
 
     if not pairs:
         findings.append(

@@ -143,6 +143,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_vis.add_argument("--evidence-bundle", default="", dest="evidence_bundle", help="Optional read-only gewu evidence_bundle.json or domain_knowledge_context.json to verify grounding integrity")
     p_vis.add_argument("-o", "--output", default="", dest="output_path", help="Optional JSON report destination path")
     p_vis.add_argument("--emit-defect-tickets", default="", dest="emit_defect_tickets", help="Write Contract E suite.defect_ticket.v1.1 JSON")
+    p_vis.add_argument("--serial", action="store_true", help="Disable parallel plate/script auditing (debug mode)")
+    p_vis.add_argument("--workers", type=int, default=0, help="Max parallel workers (0=auto)")
     p_vis.add_argument("--fail-on-anomaly", action="store_true", help="Exit non-zero when verdict is VISUAL-REJECTED")
 
     p_vlm = sub.add_parser("audit-vlm", help="Audit rendered PNG/JPG figures via pixel geometry + Dual-Transport VLM")
@@ -209,6 +211,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--max-ink-diff-px", type=int, default=0, dest="max_ink_diff_px", help="Maximum allowed shift-invariant ink diff pixels (default: 0)")
     p_sync.add_argument("-o", "--output", default="", dest="output_path", help="Optional JSON report destination path")
     p_sync.add_argument("--emit-defect-tickets", default="", dest="emit_defect_tickets", help="Write Contract E suite.defect_ticket.v1.1 JSON")
+    p_sync.add_argument("--serial", action="store_true", help="Disable parallel slide sync comparison (debug mode)")
+    p_sync.add_argument("--workers", type=int, default=0, help="Max parallel workers (0=auto)")
     p_sync.add_argument("--fail-on-anomaly", action="store_true", help="Exit non-zero when any slide diverges from its local plate")
     p_sync.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     return parser
@@ -402,6 +406,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             min_l=ns.min_l,
             max_delta_l=ns.max_delta_l,
             max_blank_frac=ns.max_blank_frac,
+            serial=bool(ns.serial),
+            max_workers=(int(ns.workers) if int(ns.workers) > 0 else None),
         )
         if ns.evidence_bundle:
             kb_res = load_domain_knowledge_context(ns.evidence_bundle)
@@ -457,6 +463,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             ink_thresh=float(ns.ink_thresh),
             tol_thresh=float(ns.tol_thresh),
             max_ink_diff_px=int(ns.max_ink_diff_px),
+            serial=bool(ns.serial),
+            max_workers=(int(ns.workers) if int(ns.workers) > 0 else None),
         )
         if ns.output_path:
             out_p = Path(ns.output_path).expanduser().resolve()

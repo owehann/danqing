@@ -26,9 +26,9 @@ from danqing.visual_hygiene import (
 
 
 def test_v3_3_0_version_sync():
-    assert danqing.__version__ == "3.3.0"
+    assert danqing.__version__ == "3.3.1"
     repo_root = Path(__file__).resolve().parents[1]
-    assert json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))["version"] == "3.3.0"
+    assert json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))["version"] == "3.3.1"
 
 
 def test_vector_cell_text_overflow_live_and_pdf(tmp_path: Path):

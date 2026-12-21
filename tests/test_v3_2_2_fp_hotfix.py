@@ -8,7 +8,7 @@ from danqing.visual_hygiene import audit_plotting_script, audit_r_plotting_scrip
 
 
 def test_v3_2_2_version() -> None:
-    assert danqing.__version__ == "3.3.0"
+    assert danqing.__version__ == "3.3.1"
 
 
 def test_v3_2_2_dominant_class_crush_no_cross_unit_pval_vs_count_fp(tmp_path: Path) -> None:

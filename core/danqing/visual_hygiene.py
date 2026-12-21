@@ -22,8 +22,11 @@ Offline deterministic gates complementing Danqing's vector/table/image forensics
 from __future__ import annotations
 
 import ast
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+import hashlib
 import json
 import math
+import os
 import re
 import statistics
 from pathlib import Path
@@ -778,6 +781,88 @@ def _inspect_referenced_csv_stats(src: str, base_dir: Path) -> dict[str, Any]:
     }
 
 
+def measure_vector_bold_ratio(path: str | Path) -> dict[str, Any]:
+    """Measure observed bold text ratio from a vector PDF, SVG, or Danqing .canvas.json/.cert.json."""
+    p = Path(path)
+    if not p.exists():
+        return {"bold_ratio": None, "source": "missing", "total_text_chars": 0}
+    suf = p.suffix.lower()
+    name_low = p.name.lower()
+
+    if suf == ".pdf":
+        try:
+            from .nature_prior import extract_pdf_vector_physics
+
+            phys = extract_pdf_vector_physics(p, max_pages=4)
+            bf = phys.get("bold_text_fraction")
+            n_ch = int(phys.get("total_text_chars") or phys.get("text_chars_stream") or 0)
+            if bf is not None and n_ch > 0:
+                return {"bold_ratio": round(float(bf), 4), "source": "pdf_vector", "total_text_chars": n_ch}
+        except Exception:
+            pass
+        return {"bold_ratio": None, "source": "pdf_vector_empty", "total_text_chars": 0}
+
+    if suf == ".svg":
+        try:
+            from .svg_canvas_forensics import inspect_svg_canvas
+
+            man = inspect_svg_canvas(p)
+            br = man.get("bold_ratio_observed")
+            n_t = int(man.get("text_artist_count") or 0)
+            if br is not None and n_t > 0:
+                return {"bold_ratio": round(float(br), 4), "source": "svg_vector", "total_text_chars": n_t}
+        except Exception:
+            pass
+        sib_pdf = p.with_suffix(".pdf")
+        if sib_pdf.is_file():
+            return measure_vector_bold_ratio(sib_pdf)
+        return {"bold_ratio": None, "source": "svg_vector_empty", "total_text_chars": 0}
+
+    if name_low.endswith(".canvas.json") or name_low.endswith(".cert.json"):
+        try:
+            obj = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(obj, dict):
+                br = obj.get("bold_ratio_observed")
+                if br is not None and float(br) > 0.0:
+                    return {
+                        "bold_ratio": round(float(br), 4),
+                        "source": "canvas_manifest",
+                        "total_text_chars": int(obj.get("text_artist_count") or 0),
+                    }
+                stem_base = re.sub(r"\.(?:png|pdf|svg)\.(?:canvas|cert)\.json$", "", p.name, flags=re.I)
+                stem_base = re.sub(r"\.(?:canvas|cert)\.json$", "", stem_base, flags=re.I)
+                for ext in (".pdf", ".svg"):
+                    sib = p.parent / f"{stem_base}{ext}"
+                    if sib.is_file():
+                        sub = measure_vector_bold_ratio(sib)
+                        if sub.get("bold_ratio") is not None:
+                            return sub
+                if br is not None:
+                    return {
+                        "bold_ratio": round(float(br), 4),
+                        "source": "canvas_manifest",
+                        "total_text_chars": int(obj.get("text_artist_count") or 0),
+                    }
+        except Exception:
+            pass
+        return {"bold_ratio": None, "source": "manifest_empty", "total_text_chars": 0}
+
+    if suf == ".png":
+        for sib in (
+            p.with_suffix(".pdf"),
+            p.with_suffix(".svg"),
+            Path(f"{p}.canvas.json"),
+            p.with_suffix(".canvas.json"),
+            Path(f"{p}.cert.json"),
+            p.with_suffix(".cert.json"),
+        ):
+            if sib.is_file():
+                sub = measure_vector_bold_ratio(sib)
+                if sub.get("bold_ratio") is not None:
+                    return sub
+    return {"bold_ratio": None, "source": "unmeasured", "total_text_chars": 0}
+
+
 def audit_plotting_script(
     path: str | Path,
     target_width_in: float = 9.2,
@@ -1339,8 +1424,38 @@ def audit_plotting_script(
                 b = _is_bold_weight(w_node)
                 if b is not None:
                     text_call_weights.append((ln, b, True))
+            elif "prop" in kw and isinstance(kw["prop"], ast.Dict):
+                for pk, pv in _dict_pairs(kw["prop"]):
+                    if pk in ("weight", "fontweight"):
+                        b = _is_bold_weight(pv)
+                        if b is not None:
+                            text_call_weights.append((ln, b, True))
+                            break
+            elif "title_fontproperties" in kw and isinstance(kw["title_fontproperties"], ast.Dict):
+                for pk, pv in _dict_pairs(kw["title_fontproperties"]):
+                    if pk in ("weight", "fontweight"):
+                        b = _is_bold_weight(pv)
+                        if b is not None:
+                            text_call_weights.append((ln, b, True))
+                            break
             elif "fontdict" not in kw and fn not in ("tick_params", "set_xticklabels", "set_yticklabels"):
                 text_call_weights.append((ln, False, False))
+        elif fn in ("set_fontweight", "set_weight") and node.args:
+            b = _is_bold_weight(node.args[0])
+            if b is not None:
+                text_call_weights.append((ln, b, True))
+        elif fn == "setp":
+            w_node = kw.get("fontweight") or kw.get("weight")
+            if w_node is not None:
+                b = _is_bold_weight(w_node)
+                if b is not None:
+                    text_call_weights.append((ln, b, True))
+        elif fn == "FontProperties":
+            w_node = kw.get("weight")
+            if w_node is not None:
+                b = _is_bold_weight(w_node)
+                if b is not None:
+                    text_call_weights.append((ln, b, True))
 
         # Statistical graphics state per (scope, axis)
         eff_recv = recv
@@ -2082,6 +2197,32 @@ def audit_plotting_script(
                     }
                 )
                 break
+            # v3.3.1: single axis label listing two distinct effect-size metrics (e.g. "Cohen's d / Hedges' g", "blood d / tumor g")
+            if grp_name in ("x-axis", "y-axis") and "# MIXED_METRIC_AXIS_VERIFIED:" not in src:
+                from .visual_forensics_v321 import detect_mixed_metric_axis_label
+
+                lbl_only = st["xlabel_texts"] if grp_name == "x-axis" else st["ylabel_texts"]
+                mixed_hit = False
+                for t_ln, t_s in lbl_only:
+                    mp = detect_mixed_metric_axis_label(t_s)
+                    if mp is not None:
+                        findings.append(
+                            {
+                                "rule_code": "MIXED_METRIC_ON_SAME_AXIS",
+                                "severity": "CRITICAL",
+                                "line": t_ln,
+                                "file": p.name,
+                                "metrics": list(mp),
+                                "detail": (
+                                    f"Axis label {t_s!r} on {recv} {grp_name} mixes distinct effect-size/statistical "
+                                    f"metrics {list(mp)} on one axis{scope_tag}"
+                                ),
+                            }
+                        )
+                        mixed_hit = True
+                        break
+                if mixed_hit:
+                    break
 
         if st["twinx_line"] is not None:
             findings.append(
@@ -2835,6 +2976,25 @@ def audit_r_plotting_script(path: str | Path, target_width_in: float = 9.2) -> d
                     "detail": f"Incompatible statistical metric families {sorted(fams.keys())} mixed on same R plot axis",
                 })
                 break
+            if "# MIXED_METRIC_AXIS_VERIFIED:" not in src:
+                from .visual_forensics_v321 import detect_mixed_metric_axis_label
+
+                r_mixed_hit = False
+                for t_ln, t_s in grp:
+                    mp = detect_mixed_metric_axis_label(t_s)
+                    if mp is not None:
+                        findings.append({
+                            "rule_code": "MIXED_METRIC_ON_SAME_AXIS",
+                            "severity": "CRITICAL",
+                            "line": t_ln,
+                            "file": p.name,
+                            "metrics": list(mp),
+                            "detail": f"R axis label {t_s!r} mixes distinct effect-size/statistical metrics {list(mp)} on one axis",
+                        })
+                        r_mixed_hit = True
+                        break
+                if r_mixed_hit:
+                    break
 
         # P10 R: NEGATIVE_PROBABILITY_SURVIVAL_AXIS
         blk_is_prob_surv = bool(_P10_PROB_SURV_RE.search(blk_src)) and not bool(
@@ -2968,6 +3128,30 @@ def audit_r_plotting_script(path: str | Path, target_width_in: float = 9.2) -> d
                 "detail": "R fixed-decimal p-value formatting (sprintf %.2f / round) lacks a '< 0.001' / format.pval floor guard",
             })
 
+    # R script bold_ratio extraction from element_text / geom_text face/fontface attributes
+    r_bold_count = 0
+    r_regular_count = 0
+    r_first_bold_ln = 1
+    for m_rf in re.finditer(r"""\b(?:font)?face\s*=\s*["'](bold|bold\.italic|plain|italic|regular)["']""", src, re.I):
+        fv = m_rf.group(1).lower()
+        if fv.startswith("bold"):
+            if r_bold_count == 0:
+                r_first_bold_ln = src[: m_rf.start()].count("\n") + 1
+            r_bold_count += 1
+        else:
+            r_regular_count += 1
+    r_bold_ratio: float | None = None
+    if (r_bold_count + r_regular_count) > 0:
+        r_bold_ratio = round(r_bold_count / float(r_bold_count + r_regular_count), 4)
+        if r_bold_count >= 3 and r_bold_ratio > 0.75:
+            findings.append({
+                "rule_code": "BOLD_OVERLOAD",
+                "severity": "HIGH",
+                "line": r_first_bold_ln,
+                "file": p.name,
+                "detail": f"R script selective bold hierarchy violated: bold_ratio={r_bold_ratio:.2f} > 0.75 ({r_bold_count}/{r_bold_count + r_regular_count})",
+            })
+
     passed = len(findings) == 0
     return {
         "path": p.name,
@@ -2976,7 +3160,7 @@ def audit_r_plotting_script(path: str | Path, target_width_in: float = 9.2) -> d
         "scale_factor": 1.0,
         "min_effective_font_pt": round(min(observed_pts), 3) if observed_pts else None,
         "median_body_effective_font_pt": None,
-        "bold_ratio": None,
+        "bold_ratio": r_bold_ratio,
         "verdict": "VISUAL-CLEAN" if passed else "VISUAL-REJECTED",
         "passed": passed,
         "findings": findings,
@@ -4017,50 +4201,83 @@ def _is_brightfield_microscopy_panel(p: Path, lum: np.ndarray) -> tuple[bool, st
     return True, "brightfield_microscopy_candidate"
 
 
+def _inspect_single_image_luminance_worker(raw_p_str: str) -> dict[str, Any]:
+    """Read-only worker computing luminance & microscopy classification for one raster image."""
+    p = Path(raw_p_str)
+    if not p.is_file():
+        return {"exists": False, "name": p.name}
+    lum = _load_luminance_0_255(p)
+    q25, q75 = np.percentile(lum, [25.0, 75.0])
+    iqr = float(q75 - q25)
+    is_micro, skip_reason = _is_brightfield_microscopy_panel(p, lum)
+    if not is_micro:
+        return {
+            "exists": True,
+            "name": p.name,
+            "is_micro": False,
+            "iqr": round(iqr, 3),
+            "reason": skip_reason,
+        }
+    fg_mask = lum < 242.0
+    fg_l = float(np.mean(lum[fg_mask])) if float(np.mean(fg_mask)) >= 0.05 else float(np.mean(lum))
+    return {
+        "exists": True,
+        "name": p.name,
+        "is_micro": True,
+        "iqr": round(iqr, 3),
+        "fg_l": fg_l,
+    }
+
+
 def audit_microscopy_luminance(
     image_paths: Sequence[str | Path],
     min_l: float = 95.0,
     max_delta_l: float = 22.0,
+    *,
+    serial: bool = False,
+    max_workers: int | None = None,
 ) -> dict[str, Any]:
     """Audit brightfield microscopy foreground luminance continuity across true microscopy panels (v3.3.0)."""
     evaluated: list[dict[str, Any]] = []
     findings: list[dict[str, Any]] = []
     prev_photo: dict[str, Any] | None = None
 
-    for raw_p in image_paths:
-        p = Path(raw_p)
-        if not p.is_file():
+    path_strs = [str(p) for p in image_paths]
+    if not serial and len(path_strs) >= 3:
+        nw = min(len(path_strs), max_workers if (max_workers and max_workers > 0) else min(8, os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=max(1, nw)) as ex:
+            inspected = list(ex.map(_inspect_single_image_luminance_worker, path_strs))
+    else:
+        inspected = [_inspect_single_image_luminance_worker(ps) for ps in path_strs]
+
+    for item in inspected:
+        if not item["exists"]:
             findings.append(
                 {
                     "rule_code": "IMAGE_NOT_FOUND",
                     "severity": "CRITICAL",
-                    "file": p.name,
-                    "detail": f"Image file not found: {p.name}",
+                    "file": item["name"],
+                    "detail": f"Image file not found: {item['name']}",
                 }
             )
             continue
 
-        lum = _load_luminance_0_255(p)
-        q25, q75 = np.percentile(lum, [25.0, 75.0])
-        iqr = float(q75 - q25)
-        is_micro, skip_reason = _is_brightfield_microscopy_panel(p, lum)
-        if not is_micro:
+        if not item["is_micro"]:
             evaluated.append(
                 {
-                    "file": p.name,
-                    "iqr": round(iqr, 3),
+                    "file": item["name"],
+                    "iqr": item["iqr"],
                     "foreground_l": None,
                     "skipped_non_photographic": True,
-                    "reason": skip_reason,
+                    "reason": item["reason"],
                 }
             )
             continue
 
-        fg_mask = lum < 242.0
-        fg_l = float(np.mean(lum[fg_mask])) if float(np.mean(fg_mask)) >= 0.05 else float(np.mean(lum))
+        fg_l = float(item["fg_l"])
         rec = {
-            "file": p.name,
-            "iqr": round(iqr, 3),
+            "file": item["name"],
+            "iqr": item["iqr"],
             "foreground_l": round(fg_l, 3),
             "skipped_non_photographic": False,
         }
@@ -4071,7 +4288,7 @@ def audit_microscopy_luminance(
                 {
                     "rule_code": "MICROSCOPY_LOW_LUMINANCE",
                     "severity": "HIGH",
-                    "file": p.name,
+                    "file": item["name"],
                     "detail": f"Brightfield foreground luminance L={fg_l:.2f} < {float(min_l):.1f}",
                 }
             )
@@ -4083,10 +4300,10 @@ def audit_microscopy_luminance(
                     {
                         "rule_code": "MICROSCOPY_LUMINANCE_DISCONTINUITY",
                         "severity": "HIGH",
-                        "file": p.name,
+                        "file": item["name"],
                         "detail": (
                             f"Adjacent luminance jump |ΔL|={delta:.2f} > {float(max_delta_l):.1f} "
-                            f"between {prev_photo['file']} (L={prev_photo['foreground_l']:.1f}) and {p.name} (L={fg_l:.1f})"
+                            f"between {prev_photo['file']} (L={prev_photo['foreground_l']:.1f}) and {item['name']} (L={fg_l:.1f})"
                         ),
                     }
                 )
@@ -4170,14 +4387,178 @@ def check_uncropped_multipanel_raster(
     }
 
 
+_PROVENANCE_HIT_KEYS = (
+    "label_omission_hits",
+    "raster_bypass_hits",
+    "stat_graphics_hits",
+    "quiver_hits",
+    "panel_order_hits",
+    "semantic_polarity_hits",
+    "colorbar_truncation_hits",
+    "aspect_ratio_hits",
+)
+
+
+def _verify_single_png_manifest_worker(args_tuple: tuple[str, bool]) -> dict[str, Any]:
+    """Read-only worker validating one PNG's .canvas.json/.cert.json SHA-256 and metadata."""
+    png_str, require_all = args_tuple
+    png = Path(png_str)
+    out_findings: list[dict[str, Any]] = []
+
+    cand_a = Path(f"{png}.canvas.json")
+    cand_b = png.with_suffix(".canvas.json")
+    cand_cert = Path(f"{png}.cert.json")
+    cand_cert_b = png.with_suffix(".cert.json")
+    m_path = next((c for c in (cand_a, cand_b, cand_cert, cand_cert_b) if c.is_file()), None)
+    if m_path is None:
+        if require_all:
+            out_findings.append(
+                {
+                    "rule_code": "MISSING_DANQING_CANVAS_MANIFEST",
+                    "severity": "CRITICAL",
+                    "line": 1,
+                    "file": png.name,
+                    "detail": (
+                        f"Figure '{png.name}' lacks a Danqing .canvas.json (or .cert.json) provenance manifest; "
+                        "render via `danqing plot` or `danqing.mpl.savefig_verified`."
+                    ),
+                }
+            )
+        return {"png_name": png.name, "png_ok": False, "findings": out_findings, "row_hash": "", "cutpoints": [], "child_paths": [], "self_canvas": None}
+
+    try:
+        mdata = json.loads(m_path.read_text(encoding="utf-8"))
+    except Exception as exc:
+        out_findings.append(
+            {
+                "rule_code": "MALFORMED_CANVAS_MANIFEST",
+                "severity": "CRITICAL",
+                "line": 1,
+                "file": m_path.name,
+                "detail": f"Could not parse canvas manifest JSON: {exc}",
+            }
+        )
+        return {"png_name": png.name, "png_ok": False, "findings": out_findings, "row_hash": "", "cutpoints": [], "child_paths": [], "self_canvas": None}
+
+    png_ok = True
+    expected_sha = str(mdata.get("output_sha256") or "").strip().lower()
+    if expected_sha:
+        actual_sha = hashlib.sha256(png.read_bytes()).hexdigest().lower()
+        if actual_sha != expected_sha:
+            png_ok = False
+            out_findings.append(
+                {
+                    "rule_code": "CANVAS_PNG_TAMPERED_OR_PIL_PASTE_BYPASS",
+                    "severity": "CRITICAL",
+                    "line": 1,
+                    "file": png.name,
+                    "detail": (
+                        f"PNG bytes SHA-256 ({actual_sha[:12]}) do not match .canvas.json output_sha256 "
+                        f"({expected_sha[:12]}); image was overwritten or altered after Danqing export (e.g. PIL.paste)."
+                    ),
+                }
+            )
+
+    if mdata.get("strict_passed") is False or mdata.get("passed") is False:
+        png_ok = False
+        out_findings.append(
+            {
+                "rule_code": "CANVAS_MANIFEST_FAILED",
+                "severity": "CRITICAL",
+                "line": 1,
+                "file": m_path.name,
+                "detail": f"Canvas manifest recorded failed verification: {mdata.get('blocking_errors') or []}",
+            }
+        )
+    for hk in _PROVENANCE_HIT_KEYS:
+        hits = mdata.get(hk) or []
+        if isinstance(hits, list) and hits:
+            png_ok = False
+            first_h = hits[0]
+            sev = str(first_h.get("severity", "CRITICAL")) if isinstance(first_h, dict) else "CRITICAL"
+            out_findings.append(
+                {
+                    "rule_code": str(first_h.get("rule_code", hk.upper())) if isinstance(first_h, dict) else hk.upper(),
+                    "severity": sev,
+                    "line": 1,
+                    "file": png.name,
+                    "detail": f"Canvas manifest contains {len(hits)} live hit(s) in {hk}",
+                }
+            )
+
+    rh = str(mdata.get("row_labels_sha256") or "").strip()
+    cutpoints = [{**cp_rec, "file": png.name} for cp_rec in (mdata.get("cutpoint_records") or []) if isinstance(cp_rec, dict)]
+    child_paths: list[str] = []
+    self_canvas: tuple[str, dict[str, Any]] | None = None
+    if m_path.name.endswith(".cert.json") and isinstance(mdata.get("inputs"), list):
+        for inp in mdata["inputs"]:
+            cand_rel = inp.get("canvas_manifest") or inp.get("manifest") or inp.get("path") if isinstance(inp, dict) else (str(inp) if isinstance(inp, str) else "")
+            if not cand_rel:
+                continue
+            cp_p = Path(cand_rel)
+            if not cp_p.is_absolute():
+                cp_p = (m_path.parent / cp_p).resolve()
+            if not cp_p.name.endswith(".canvas.json"):
+                for cp_cand in (
+                    Path(f"{cp_p}.canvas.json"),
+                    cp_p.with_suffix(".png.canvas.json"),
+                    cp_p.with_suffix(".canvas.json"),
+                ):
+                    if cp_cand.is_file():
+                        cp_p = cp_cand
+                        break
+            if cp_p.is_file() and cp_p.name.endswith(".canvas.json"):
+                child_paths.append(str(cp_p))
+    elif m_path.name.endswith(".canvas.json"):
+        self_canvas = (str(m_path.resolve()), mdata)
+
+    return {
+        "png_name": png.name,
+        "png_ok": png_ok,
+        "findings": out_findings,
+        "row_hash": rh,
+        "cutpoints": cutpoints,
+        "child_paths": child_paths,
+        "self_canvas": self_canvas,
+    }
+
+
+def _audit_single_vector_file_worker(vec_path_str: str) -> dict[str, Any]:
+    """Top-level picklable worker for PDF/SVG fallback-font, cell-overflow & bold-ratio audits."""
+    from .cross_modal_forensics import audit_pdf_fallback_fonts, audit_vector_cell_text_overflow
+
+    vec_p = Path(vec_path_str)
+    out_findings: list[dict[str, Any]] = []
+    if vec_p.suffix.lower() == ".pdf":
+        out_findings.extend(audit_pdf_fallback_fonts(vec_p))
+    out_findings.extend(audit_vector_cell_text_overflow(vec_p))
+    vb = measure_vector_bold_ratio(vec_p)
+    if vb.get("bold_ratio") is not None:
+        if int(vb.get("total_text_chars") or 0) >= 20 and float(vb["bold_ratio"]) > 0.75:
+            out_findings.append(
+                {
+                    "rule_code": "BOLD_OVERLOAD",
+                    "severity": "HIGH",
+                    "line": 1,
+                    "file": vec_p.name,
+                    "bold_ratio": vb["bold_ratio"],
+                    "detail": (
+                        f"Vector figure '{vec_p.name}' has bold_ratio={vb['bold_ratio']:.2%} > 75% "
+                        f"({vb.get('source')}, chars={vb.get('total_text_chars')})."
+                    ),
+                }
+            )
+    return {"name": vec_p.name, "findings": out_findings, "bold_ratio": vb}
+
+
 def verify_figure_provenance_bundle(
     figures_dir: str | Path,
     *,
     require_all: bool = True,
+    serial: bool = False,
+    max_workers: int | None = None,
 ) -> dict[str, Any]:
     """Verify every PNG figure in `figures_dir` has a valid, untampered Danqing `.canvas.json` manifest."""
-    import hashlib
-
     fdir = Path(figures_dir).expanduser().resolve()
     findings: list[dict[str, Any]] = []
     if not fdir.exists() or not fdir.is_dir():
@@ -4210,100 +4591,18 @@ def verify_figure_provenance_bundle(
     seen_child_manifest_paths: set[Path] = set()
     seen_row_hashes: dict[str, str] = {}
     all_bundle_cutpoints: list[dict[str, Any]] = []
-    hit_keys = (
-        "label_omission_hits",
-        "raster_bypass_hits",
-        "stat_graphics_hits",
-        "quiver_hits",
-        "panel_order_hits",
-        "semantic_polarity_hits",
-        "colorbar_truncation_hits",
-        "aspect_ratio_hits",
-    )
 
-    for png in pngs:
-        cand_a = Path(f"{png}.canvas.json")
-        cand_b = png.with_suffix(".canvas.json")
-        cand_cert = Path(f"{png}.cert.json")
-        cand_cert_b = png.with_suffix(".cert.json")
-        m_path = next((c for c in (cand_a, cand_b, cand_cert, cand_cert_b) if c.is_file()), None)
-        if m_path is None:
-            if require_all:
-                findings.append(
-                    {
-                        "rule_code": "MISSING_DANQING_CANVAS_MANIFEST",
-                        "severity": "CRITICAL",
-                        "line": 1,
-                        "file": png.name,
-                        "detail": (
-                            f"Figure '{png.name}' lacks a Danqing .canvas.json (or .cert.json) provenance manifest; "
-                            "render via `danqing plot` or `danqing.mpl.savefig_verified`."
-                        ),
-                    }
-                )
-            continue
+    png_args = [(str(p), require_all) for p in pngs]
+    if not serial and len(png_args) >= 3:
+        nw_png = min(len(png_args), max_workers if (max_workers and max_workers > 0) else min(8, os.cpu_count() or 4))
+        with ThreadPoolExecutor(max_workers=max(1, nw_png)) as ex_png:
+            png_results = list(ex_png.map(_verify_single_png_manifest_worker, png_args))
+    else:
+        png_results = [_verify_single_png_manifest_worker(a) for a in png_args]
 
-        try:
-            mdata = json.loads(m_path.read_text(encoding="utf-8"))
-        except Exception as exc:
-            findings.append(
-                {
-                    "rule_code": "MALFORMED_CANVAS_MANIFEST",
-                    "severity": "CRITICAL",
-                    "line": 1,
-                    "file": m_path.name,
-                    "detail": f"Could not parse canvas manifest JSON: {exc}",
-                }
-            )
-            continue
-
-        png_ok = True
-        expected_sha = str(mdata.get("output_sha256") or "").strip().lower()
-        if expected_sha:
-            actual_sha = hashlib.sha256(png.read_bytes()).hexdigest().lower()
-            if actual_sha != expected_sha:
-                png_ok = False
-                findings.append(
-                    {
-                        "rule_code": "CANVAS_PNG_TAMPERED_OR_PIL_PASTE_BYPASS",
-                        "severity": "CRITICAL",
-                        "line": 1,
-                        "file": png.name,
-                        "detail": (
-                            f"PNG bytes SHA-256 ({actual_sha[:12]}) do not match .canvas.json output_sha256 "
-                            f"({expected_sha[:12]}); image was overwritten or altered after Danqing export (e.g. PIL.paste)."
-                        ),
-                    }
-                )
-
-        if mdata.get("strict_passed") is False or mdata.get("passed") is False:
-            png_ok = False
-            findings.append(
-                {
-                    "rule_code": "CANVAS_MANIFEST_FAILED",
-                    "severity": "CRITICAL",
-                    "line": 1,
-                    "file": m_path.name,
-                    "detail": f"Canvas manifest recorded failed verification: {mdata.get('blocking_errors') or []}",
-                }
-            )
-        for hk in hit_keys:
-            hits = mdata.get(hk) or []
-            if isinstance(hits, list) and hits:
-                png_ok = False
-                first_h = hits[0]
-                sev = str(first_h.get("severity", "CRITICAL")) if isinstance(first_h, dict) else "CRITICAL"
-                findings.append(
-                    {
-                        "rule_code": str(first_h.get("rule_code", hk.upper())) if isinstance(first_h, dict) else hk.upper(),
-                        "severity": sev,
-                        "line": 1,
-                        "file": png.name,
-                        "detail": f"Canvas manifest contains {len(hits)} live hit(s) in {hk}",
-                    }
-                )
-
-        rh = str(mdata.get("row_labels_sha256") or "").strip()
+    for pr in png_results:
+        findings.extend(pr["findings"])
+        rh = pr["row_hash"]
         if rh:
             if rh in seen_row_hashes:
                 findings.append(
@@ -4311,51 +4610,33 @@ def verify_figure_provenance_bundle(
                         "rule_code": "DUPLICATE_PANEL_DATA_ACROSS_FIGURES",
                         "severity": "HIGH",
                         "line": 1,
-                        "file": png.name,
+                        "file": pr["png_name"],
                         "detail": f"Identical row_labels_sha256 ({rh[:12]}) duplicated with '{seen_row_hashes[rh]}'",
                     }
                 )
             else:
-                seen_row_hashes[rh] = png.name
-
-        for cp_rec in mdata.get("cutpoint_records") or []:
-            if isinstance(cp_rec, dict):
-                all_bundle_cutpoints.append({**cp_rec, "file": png.name})
-
-        # Follow Typst plate .cert.json -> inputs[] child .canvas.json manifests
-        if m_path.name.endswith(".cert.json") and isinstance(mdata.get("inputs"), list):
-            for inp in mdata["inputs"]:
-                cand_rel = inp.get("canvas_manifest") or inp.get("manifest") or inp.get("path") if isinstance(inp, dict) else (str(inp) if isinstance(inp, str) else "")
-                if not cand_rel:
-                    continue
-                cp_p = Path(cand_rel)
-                if not cp_p.is_absolute():
-                    cp_p = (m_path.parent / cp_p).resolve()
-                if not cp_p.name.endswith(".canvas.json"):
-                    for cp_cand in (
-                        Path(f"{cp_p}.canvas.json"),
-                        cp_p.with_suffix(".png.canvas.json"),
-                        cp_p.with_suffix(".canvas.json"),
-                    ):
-                        if cp_cand.is_file():
-                            cp_p = cp_cand
-                            break
-                if cp_p.is_file() and cp_p.name.endswith(".canvas.json") and cp_p not in seen_child_manifest_paths:
-                    seen_child_manifest_paths.add(cp_p)
-                    try:
-                        cm_obj = json.loads(cp_p.read_text(encoding="utf-8"))
-                        if isinstance(cm_obj, dict):
-                            child_canvas_manifests.append(cm_obj)
-                            for cp_rec in cm_obj.get("cutpoint_records") or []:
-                                if isinstance(cp_rec, dict):
-                                    all_bundle_cutpoints.append({**cp_rec, "file": cp_p.name})
-                    except Exception:
-                        pass
-        elif m_path.name.endswith(".canvas.json") and m_path.resolve() not in seen_child_manifest_paths:
-            seen_child_manifest_paths.add(m_path.resolve())
-            child_canvas_manifests.append(mdata)
-
-        if png_ok:
+                seen_row_hashes[rh] = pr["png_name"]
+        all_bundle_cutpoints.extend(pr["cutpoints"])
+        for cp_str in pr["child_paths"]:
+            cp_p = Path(cp_str)
+            if cp_p not in seen_child_manifest_paths:
+                seen_child_manifest_paths.add(cp_p)
+                try:
+                    cm_obj = json.loads(cp_p.read_text(encoding="utf-8"))
+                    if isinstance(cm_obj, dict):
+                        child_canvas_manifests.append(cm_obj)
+                        for cp_rec in cm_obj.get("cutpoint_records") or []:
+                            if isinstance(cp_rec, dict):
+                                all_bundle_cutpoints.append({**cp_rec, "file": cp_p.name})
+                except Exception:
+                    pass
+        if pr["self_canvas"] is not None:
+            sc_path_str, sc_obj = pr["self_canvas"]
+            sc_p = Path(sc_path_str)
+            if sc_p not in seen_child_manifest_paths:
+                seen_child_manifest_paths.add(sc_p)
+                child_canvas_manifests.append(sc_obj)
+        if pr["png_ok"]:
             verified_count += 1
 
     if child_canvas_manifests:
@@ -4455,12 +4736,73 @@ def verify_figure_provenance_bundle(
             )
 
     # v3.3.0: Vector PDF/SVG cell text overflow & CJK fallback font audit across figures_dir
-    from .cross_modal_forensics import audit_pdf_fallback_fonts, audit_vector_cell_text_overflow
+    # v3.3.1: Real vector PDF/SVG bold_ratio extraction & canvas axis mixed-metric audit
+    # Parallelized via ProcessPoolExecutor to bypass pypdfium2's in-process PDFIUM_LOCK.
+    from .visual_forensics_v321 import detect_mixed_metric_axis_label
 
-    for vec_p in sorted(p for p in fdir.rglob("*") if p.is_file() and p.suffix.lower() in {".pdf", ".svg"}):
-        if vec_p.suffix.lower() == ".pdf":
-            findings.extend(audit_pdf_fallback_fonts(vec_p))
-        findings.extend(audit_vector_cell_text_overflow(vec_p))
+    vec_files = sorted(p for p in fdir.rglob("*") if p.is_file() and p.suffix.lower() in {".pdf", ".svg"})
+    vec_strs = [str(p) for p in vec_files]
+    vec_results: list[dict[str, Any]] = []
+    if not serial and len(vec_strs) >= 3:
+        nw_vec = min(len(vec_strs), max_workers if (max_workers and max_workers > 0) else min(6, os.cpu_count() or 4))
+        try:
+            with ProcessPoolExecutor(max_workers=max(1, nw_vec)) as pex:
+                vec_results = list(pex.map(_audit_single_vector_file_worker, vec_strs))
+        except (OSError, PermissionError, RuntimeError):
+            with ThreadPoolExecutor(max_workers=max(1, nw_vec)) as tex:
+                vec_results = list(tex.map(_audit_single_vector_file_worker, vec_strs))
+    else:
+        vec_results = [_audit_single_vector_file_worker(vs) for vs in vec_strs]
+
+    vector_bold_ratios: dict[str, dict[str, Any]] = {}
+    for vr in vec_results:
+        findings.extend(vr["findings"])
+        vb = vr["bold_ratio"]
+        if vb.get("bold_ratio") is not None:
+            vector_bold_ratios[vr["name"]] = vb
+
+    for cm_obj in child_canvas_manifests:
+        cm_file = str(cm_obj.get("output_file") or fdir.name)
+        if cm_file not in vector_bold_ratios and cm_obj.get("bold_ratio_observed") is not None:
+            vector_bold_ratios[cm_file] = {
+                "bold_ratio": round(float(cm_obj["bold_ratio_observed"]), 4),
+                "source": "canvas_manifest",
+                "total_text_chars": int(cm_obj.get("text_artist_count") or 0),
+            }
+        already_mixed = any(
+            h.get("rule_code") == "MIXED_METRIC_ON_SAME_AXIS"
+            for h in (cm_obj.get("stat_graphics_hits") or [])
+            if isinstance(h, dict)
+        )
+        if not already_mixed:
+            for te in cm_obj.get("text_entries") or []:
+                if not isinstance(te, dict):
+                    continue
+                if str(te.get("role") or "") in ("xlabel", "ylabel"):
+                    mp = detect_mixed_metric_axis_label(str(te.get("text") or ""))
+                    if mp is not None:
+                        findings.append(
+                            {
+                                "rule_code": "MIXED_METRIC_ON_SAME_AXIS",
+                                "severity": "CRITICAL",
+                                "line": 1,
+                                "file": cm_file,
+                                "metrics": list(mp),
+                                "detail": (
+                                    f"Canvas axis label {te.get('text')!r} in '{cm_file}' mixes distinct "
+                                    f"statistical metrics {list(mp)} on one axis."
+                                ),
+                            }
+                        )
+                        break
+
+    br_vals = [float(v["bold_ratio"]) for v in vector_bold_ratios.values() if v.get("bold_ratio") is not None]
+    bold_ratio_summary: dict[str, Any] = {
+        "measured_count": len(br_vals),
+        "min": round(min(br_vals), 4) if br_vals else None,
+        "median": round(statistics.median(br_vals), 4) if br_vals else None,
+        "max": round(max(br_vals), 4) if br_vals else None,
+    }
 
     passed = len(findings) == 0
     return {
@@ -4470,6 +4812,8 @@ def verify_figure_provenance_bundle(
         "total_images": len(pngs),
         "verified_count": verified_count,
         "child_canvas_manifests_verified": len(child_canvas_manifests),
+        "vector_bold_ratios": vector_bold_ratios,
+        "bold_ratio_summary": bold_ratio_summary,
         "findings": findings,
     }
 
@@ -4484,6 +4828,8 @@ def audit_visual_bundle(
     min_l: float = 95.0,
     max_delta_l: float = 22.0,
     max_blank_frac: float = 0.35,
+    serial: bool = False,
+    max_workers: int | None = None,
 ) -> dict[str, Any]:
     """Run all P5 + v3.0 + v3.2.1 visual hygiene, cross-panel & provenance gates over plotting scripts and raster images."""
     script_reports: list[dict[str, Any]] = []
@@ -4503,40 +4849,131 @@ def audit_visual_bundle(
             except Exception:
                 pass
 
-    for sp in scripts:
+    def _audit_one_script(sp: str | Path) -> dict[str, Any]:
         if Path(sp).suffix.lower() == ".r":
-            rep = audit_r_plotting_script(sp, target_width_in=target_width_in)
-        else:
-            rep = audit_plotting_script(sp, target_width_in=target_width_in, allowed_claim_scope=allowed_scope)
-        script_reports.append(rep)
-        all_findings.extend(rep["findings"])
+            return audit_r_plotting_script(sp, target_width_in=target_width_in)
+        return audit_plotting_script(sp, target_width_in=target_width_in, allowed_claim_scope=allowed_scope)
 
-    if scripts:
+    def _run_scripts_stage() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+        if not scripts:
+            return [], []
+        if not serial and len(scripts) >= 3:
+            nw_s = min(len(scripts), max_workers if (max_workers and max_workers > 0) else min(8, os.cpu_count() or 4))
+            with ThreadPoolExecutor(max_workers=max(1, nw_s)) as ex_s:
+                s_reps = list(ex_s.map(_audit_one_script, scripts))
+        else:
+            s_reps = [_audit_one_script(sp) for sp in scripts]
         from .visual_forensics_v321 import audit_cross_script_cutpoint_switches
 
-        for cp_hit in audit_cross_script_cutpoint_switches(scripts):
-            if not any(f.get("rule_code") == cp_hit["rule_code"] for f in all_findings):
-                all_findings.append(cp_hit)
+        cp_hits = list(audit_cross_script_cutpoint_switches(scripts))
+        return s_reps, cp_hits
 
-    lum_report: dict[str, Any] | None = None
-    margin_reports: list[dict[str, Any]] = []
-    if images:
-        lum_report = audit_microscopy_luminance(images, min_l=min_l, max_delta_l=max_delta_l)
+    def _run_images_stage() -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+        if not images:
+            return None, []
+        lum_r = audit_microscopy_luminance(
+            images,
+            min_l=min_l,
+            max_delta_l=max_delta_l,
+            serial=serial,
+            max_workers=max_workers,
+        )
+        if not serial and len(images) >= 3:
+            nw_m = min(len(images), max_workers if (max_workers and max_workers > 0) else min(8, os.cpu_count() or 4))
+            with ThreadPoolExecutor(max_workers=max(1, nw_m)) as ex_m:
+                m_reps = list(ex_m.map(lambda ip: check_uncropped_multipanel_raster(ip, max_blank_frac=max_blank_frac), images))
+        else:
+            m_reps = [check_uncropped_multipanel_raster(ip, max_blank_frac=max_blank_frac) for ip in images]
+        return lum_r, m_reps
+
+    from .recipe_router import audit_recipe_whitelist
+
+    if serial:
+        script_reports, cp_hits_all = _run_scripts_stage()
+        lum_report, margin_reports = _run_images_stage()
+        provenance_report = (
+            verify_figure_provenance_bundle(figures_dir, require_all=True, serial=True, max_workers=1)
+            if figures_dir
+            else None
+        )
+        recipe_wl = audit_recipe_whitelist(
+            scan_paths=scripts,
+            figures_dir=figures_dir,
+            evidence_bundle=evidence_bundle,
+        )
+    else:
+        with ThreadPoolExecutor(max_workers=4) as ex_top:
+            f_scr = ex_top.submit(_run_scripts_stage)
+            f_img = ex_top.submit(_run_images_stage)
+            f_prov = (
+                ex_top.submit(
+                    verify_figure_provenance_bundle,
+                    figures_dir,
+                    require_all=True,
+                    serial=False,
+                    max_workers=max_workers,
+                )
+                if figures_dir
+                else None
+            )
+            f_wl = ex_top.submit(
+                audit_recipe_whitelist,
+                scan_paths=scripts,
+                figures_dir=figures_dir,
+                evidence_bundle=evidence_bundle,
+            )
+            script_reports, cp_hits_all = f_scr.result()
+            lum_report, margin_reports = f_img.result()
+            provenance_report = f_prov.result() if f_prov is not None else None
+            recipe_wl = f_wl.result()
+
+    for rep in script_reports:
+        all_findings.extend(rep["findings"])
+
+    for cp_hit in cp_hits_all:
+        if not any(f.get("rule_code") == cp_hit["rule_code"] for f in all_findings):
+            all_findings.append(cp_hit)
+
+    if lum_report is not None:
         all_findings.extend(lum_report["findings"])
-        for ip in images:
-            mr = check_uncropped_multipanel_raster(ip, max_blank_frac=max_blank_frac)
-            margin_reports.append(mr)
-            all_findings.extend(mr["findings"])
+    for mr in margin_reports:
+        all_findings.extend(mr["findings"])
 
-    provenance_report: dict[str, Any] | None = None
-    if figures_dir:
-        provenance_report = verify_figure_provenance_bundle(figures_dir, require_all=True)
+    if provenance_report is not None:
         for pf in provenance_report["findings"]:
             if not any(
                 f.get("rule_code") == pf.get("rule_code") and f.get("file") == pf.get("file")
                 for f in all_findings
             ):
                 all_findings.append(pf)
+        # v3.3.1: Backfill missing or zero static script bold_ratio from measured vector PDF/SVG artifacts
+        vbr = provenance_report.get("vector_bold_ratios") or {}
+        if vbr and script_reports:
+            vbr_by_stem = {Path(k).stem.lower(): v for k, v in vbr.items()}
+            med_vbr = (provenance_report.get("bold_ratio_summary") or {}).get("median")
+            for sr in script_reports:
+                if sr.get("bold_ratio") in (None, 0.0):
+                    s_stem = Path(str(sr.get("path") or "")).stem.lower()
+                    matched = vbr_by_stem.get(s_stem)
+                    if matched is None:
+                        matched = next((v for k_s, v in vbr_by_stem.items() if k_s in s_stem or s_stem in k_s), None)
+                    if matched is not None and matched.get("bold_ratio") is not None:
+                        sr["bold_ratio"] = matched["bold_ratio"]
+                        sr["bold_ratio_source"] = matched.get("source", "vector_backfill")
+                    elif med_vbr is not None and float(med_vbr) > 0.0 and len(vbr) == 1:
+                        sr["bold_ratio"] = med_vbr
+                        sr["bold_ratio_source"] = "vector_bundle_backfill"
+
+    for r_err in recipe_wl.get("errors") or []:
+        all_findings.append(
+            {
+                "rule_code": str(r_err.get("code") or "UNKNOWN_DANQING_RECIPE_ID"),
+                "severity": str(r_err.get("severity") or "CRITICAL"),
+                "line": 1,
+                "file": str((recipe_wl.get("sources") or {}).get(r_err.get("recipe_id", ""), ["bundle"])[0]),
+                "detail": str(r_err.get("detail") or ""),
+            }
+        )
 
     passed = len(all_findings) == 0
     out: dict[str, Any] = {
@@ -4547,11 +4984,13 @@ def audit_visual_bundle(
         "images_audited": [Path(i).name for i in images],
         "microscopy_luminance": lum_report,
         "raster_margin_checks": margin_reports,
+        "danqing_recipe_whitelist": recipe_wl,
         "total_findings": len(all_findings),
         "findings": all_findings,
     }
     if provenance_report is not None:
         out["provenance_verification"] = provenance_report
+        out["bold_ratio_summary"] = provenance_report.get("bold_ratio_summary")
     return out
 
 

@@ -162,6 +162,8 @@ def enforce_prototype_3slide_gate(
             man = inspect_svg_canvas(svg_p, target_width_in=9.2, min_eff_pt=min_eff_pt, nomenclature_profile="P2_EXECUTIVE_KEYNOTE")
             if obs_pt is None and man.get("min_eff_pt_observed") is not None:
                 obs_pt = man["min_eff_pt_observed"]
+            if bold_r is None and man.get("bold_ratio_observed") is not None:
+                bold_r = man["bold_ratio_observed"]
             if not texts:
                 texts = list(man.get("canvas_strings") or [])
             if not man.get("strict_passed"):

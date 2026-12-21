@@ -167,6 +167,142 @@ def validate_recipe_ids(
     }
 
 
+_RECIPE_TEXT_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"""["'](?:recipe_id|recommended_recipe|primary_recipe|danqing_recipe)["']\s*[:=]\s*["']([a-zA-Z0-9_-]+)["']"""),
+    re.compile(r"""danqing\s+plot[^\n]*?--recipe(?:=|\s+)["']?([a-zA-Z0-9_-]+)["']?"""),
+    re.compile(r"""--recipe(?:=|\s+)["']?([a-zA-Z0-9_-]+)["']?"""),
+    re.compile(r"""\brun_recipe\s*\(\s*["']([a-zA-Z0-9_-]+)["']"""),
+    re.compile(r"""recipes/[a-z_]+/([a-z][a-z0-9_]+)\.(?:py|R)\b"""),
+    re.compile(r"""\brecipe\s*=\s*["']([a-z][a-z0-9_]+)["']"""),
+)
+_RECIPE_JSON_KEYS = frozenset({"recipe_id", "recommended_recipe", "primary_recipe", "danqing_recipe"})
+_RECIPE_SCAN_EXTS = frozenset({".py", ".r", ".md", ".txt", ".json"})
+
+
+def _extract_recipe_ids_from_json_obj(obj: Any, out: list[str]) -> None:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if kl in _RECIPE_JSON_KEYS and isinstance(v, str) and v.strip():
+                out.append(v.strip())
+            elif kl == "visual_intent_hints" and isinstance(v, list):
+                for item in v:
+                    if isinstance(item, dict):
+                        for rk in ("recipe_id", "recommended_recipe", "recipe"):
+                            rv = item.get(rk)
+                            if isinstance(rv, str) and rv.strip():
+                                out.append(rv.strip())
+                    elif isinstance(item, str) and _RECIPE_ID_RE.match(item.strip()):
+                        out.append(item.strip())
+            else:
+                _extract_recipe_ids_from_json_obj(v, out)
+    elif isinstance(obj, list):
+        for item in obj:
+            _extract_recipe_ids_from_json_obj(item, out)
+
+
+def discover_recipe_ids_in_paths(
+    scan_paths: Sequence[str | Path] = (),
+    *,
+    figures_dir: str | Path | None = None,
+    evidence_bundle: str | Path | None = None,
+) -> dict[str, Any]:
+    """Discover all Danqing recipe_ids referenced across scripts, manifests, figures_dir, and evidence_bundle."""
+    files_to_scan: list[Path] = []
+    seen_files: set[Path] = set()
+
+    def _add_path(raw_p: str | Path | None) -> None:
+        if not raw_p:
+            return
+        p = Path(raw_p)
+        if not p.exists():
+            return
+        if p.is_file():
+            rp = p.resolve()
+            if rp not in seen_files:
+                seen_files.add(rp)
+                files_to_scan.append(rp)
+        elif p.is_dir():
+            for child in sorted(p.rglob("*")):
+                if not child.is_file():
+                    continue
+                if any(part.startswith(".") or part in {"__pycache__", ".venv", "99_archive_superseded"} for part in child.parts):
+                    continue
+                if child.suffix.lower() in _RECIPE_SCAN_EXTS:
+                    rp = child.resolve()
+                    if rp not in seen_files:
+                        seen_files.add(rp)
+                        files_to_scan.append(rp)
+
+    for sp in scan_paths:
+        _add_path(sp)
+    _add_path(figures_dir)
+    _add_path(evidence_bundle)
+
+    found_ids: list[str] = []
+    sources: dict[str, list[str]] = {}
+    custom_verified_plates = 0
+
+    for fp in files_to_scan:
+        low_name = fp.name.lower()
+        file_ids: list[str] = []
+        if low_name.endswith(".json"):
+            try:
+                obj = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
+                _extract_recipe_ids_from_json_obj(obj, file_ids)
+            except Exception:
+                pass
+            if not file_ids and (low_name.endswith(".canvas.json") or low_name.endswith(".cert.json")):
+                custom_verified_plates += 1
+        else:
+            try:
+                txt = fp.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                txt = ""
+            for pat in _RECIPE_TEXT_PATTERNS:
+                for m in pat.finditer(txt):
+                    rid = m.group(1).strip()
+                    if rid:
+                        file_ids.append(rid)
+        for rid in file_ids:
+            if rid == "auto":
+                continue
+            found_ids.append(rid)
+            sources.setdefault(rid, [])
+            if fp.name not in sources[rid]:
+                sources[rid].append(fp.name)
+
+    unique_ids = sorted(set(found_ids))
+    return {
+        "found_ids": unique_ids,
+        "occurrence_count": len(found_ids),
+        "sources": sources,
+        "scanned_files_count": len(files_to_scan),
+        "custom_verified_plates_count": custom_verified_plates,
+    }
+
+
+def audit_recipe_whitelist(
+    scan_paths: Sequence[str | Path] = (),
+    *,
+    figures_dir: str | Path | None = None,
+    evidence_bundle: str | Path | None = None,
+    recipes_dir: Path | None = None,
+) -> dict[str, Any]:
+    """Discover recipe IDs across scripts/manifests/figures_dir/evidence_bundle and enforce whitelist."""
+    disc = discover_recipe_ids_in_paths(
+        scan_paths,
+        figures_dir=figures_dir,
+        evidence_bundle=evidence_bundle,
+    )
+    res = validate_recipe_ids(disc["found_ids"], recipes_dir=recipes_dir)
+    res["found_ids"] = disc["found_ids"]
+    res["sources"] = disc["sources"]
+    res["scanned_files_count"] = disc["scanned_files_count"]
+    res["custom_verified_plates_count"] = disc["custom_verified_plates_count"]
+    return res
+
+
 def load_recipe_index(recipes_dir: Path | None = None) -> dict[str, Any]:
     """Load `recipes/index.json` as a parsed dictionary."""
     rdir = Path(recipes_dir) if recipes_dir else get_recipes_dir()

@@ -33,6 +33,77 @@ _CAUSAL_OVERCLAIM_RE = re.compile(
     r"\bproves\s+causality\b|\bdrives\s+survival\b|\bresolves\s+(?:the\s+)?(?:paradox|mechanism|survival)\b)"
 )
 
+# v3.3.1: Dual distinct statistical metric detection on a single axis/colorbar label
+_AXIS_METRIC_EXPLICIT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("COHENS_D", re.compile(r"(?i)\bcohen['’]?s?\s*d\b")),
+    ("HEDGES_G", re.compile(r"(?i)\bhedges['’]?s?\s*g\b")),
+    ("SPEARMAN_RHO", re.compile(r"(?i)\bspearman(?:['’]s)?(?:\s*(?:rho|ρ|r))?\b|\brho\b|ρ")),
+    ("PEARSON_R", re.compile(r"(?i)\bpearson(?:['’]s)?(?:\s*r)?\b")),
+    ("HAZARD_RATIO", re.compile(r"(?i:\bhazard\s+ratio\b)|\b(?:a?HR)\b")),
+    ("ODDS_RATIO", re.compile(r"(?i:\bodds\s+ratio\b)|\b(?:a?OR|mOR)\b")),
+    ("LOG2FC", re.compile(r"(?i)\blog2?\s*_?\s*fc\b|\blog2?\s+fold[\s-]+change\b")),
+    ("AUROC_CINDEX", re.compile(r"(?i)\bauroc\b|\bc[- ]index\b")),
+    ("NES", re.compile(r"\bNES\b|(?i:\bnormalized\s+enrichment\s+score\b)")),
+    ("BETA_SLOPE", re.compile(r"(?i)\b(?:cox|glm|lm|regression|standardized)\s+(?:beta|β)\b")),
+)
+_AXIS_DG_SHORTHAND_CONTEXT_RE = re.compile(
+    r"(?:blood|serum|plasma|pbmc|peripheral|tumor|tumour|tissue|baseline|post|pre|bulk|spatial|discovery|validation|cohort\s*[a-z0-9]?)"
+    r"\s+d\s*(?:/|vs\.?|&|\+|,|\||and)\s*"
+    r"(?:blood|serum|plasma|pbmc|peripheral|tumor|tumour|tissue|baseline|post|pre|bulk|spatial|discovery|validation|cohort\s*[a-z0-9]?)?"
+    r"\s*g(?=$|[\s)\],;:])",
+    re.VERBOSE,
+)
+_AXIS_GD_SHORTHAND_CONTEXT_RE = re.compile(
+    r"(?:blood|serum|plasma|pbmc|peripheral|tumor|tumour|tissue|baseline|post|pre|bulk|spatial|discovery|validation|cohort\s*[a-z0-9]?)"
+    r"\s+g\s*(?:/|vs\.?|&|\+|,|\||and)\s*"
+    r"(?:blood|serum|plasma|pbmc|peripheral|tumor|tumour|tissue|baseline|post|pre|bulk|spatial|discovery|validation|cohort\s*[a-z0-9]?)?"
+    r"\s*d(?=$|[\s)\],;:])",
+    re.VERBOSE,
+)
+_AXIS_BARE_DG_SLASH_RE = re.compile(
+    r"(?:^|[\s(\[/])(?:d\s*/\s*g|g\s*/\s*d)(?=$|[\s)\],;:])"
+)
+_AXIS_EFFECT_CTX_RE = re.compile(
+    r"(?i)(?:effect|size|smd|standardi[sz]ed|cohen|hedges|blood|tumor|tumour|cohort|meta|forest|ci\b)"
+)
+
+
+def detect_mixed_metric_axis_label(label_text: str) -> tuple[str, str] | None:
+    """Detect two distinct statistical effect-size/association metric families on a single axis label.
+
+    Returns a sorted ``(family_a, family_b)`` pair when mixed metrics are detected (e.g.
+    ``"Cohen's d / Hedges' g"``, ``"blood d / tumor g"``, ``"Hedges' g / Spearman ρ"``,
+    ``"OR / HR"``), or ``None`` for homogeneous / non-metric biological labels.
+    """
+    txt = str(label_text or "").strip()
+    if not txt:
+        return None
+    found: list[str] = []
+    for fam, pat in _AXIS_METRIC_EXPLICIT_PATTERNS:
+        if pat.search(txt) and fam not in found:
+            found.append(fam)
+    if len(found) >= 2:
+        pair = sorted(found[:2])
+        return (pair[0], pair[1])
+
+    # Case-sensitive shorthand detection for lowercase `d` vs `g` (avoids Vitamin D, IgD/IgG, Stage D, Grade G)
+    if _AXIS_DG_SHORTHAND_CONTEXT_RE.search(txt) or _AXIS_GD_SHORTHAND_CONTEXT_RE.search(txt):
+        return ("COHENS_D", "HEDGES_G")
+    if _AXIS_BARE_DG_SLASH_RE.search(txt) and _AXIS_EFFECT_CTX_RE.search(txt):
+        return ("COHENS_D", "HEDGES_G")
+    # Mixed shorthand: explicit Cohen's d + bare contextual g, or explicit Hedges' g + bare contextual d
+    if "HEDGES_G" in found and re.search(
+        r"(?:blood|serum|plasma|pbmc|peripheral|tumor|tumour|tissue|baseline|post|pre)\s+d(?=$|[\s)\],;:/])",
+        txt,
+    ):
+        return ("COHENS_D", "HEDGES_G")
+    if "COHENS_D" in found and re.search(
+        r"(?:blood|serum|plasma|pbmc|peripheral|tumor|tumour|tissue|baseline|post|pre)\s+g(?=$|[\s)\],;:/])",
+        txt,
+    ):
+        return ("COHENS_D", "HEDGES_G")
+    return None
+
 
 def _to_float(val: Any) -> float | None:
     if val is None:

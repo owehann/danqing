@@ -124,6 +124,41 @@ def _parse_style_dict(style_str: str | None) -> dict[str, str]:
     return out
 
 
+_BOLD_SVG_FAMILY_RE = re.compile(r"(?i)(?:bold|semibold|demibold|demi|heavy|black|[-_]bd\b)")
+
+
+def _parse_font_weight_bold(raw_weight: str | None) -> bool | None:
+    if not raw_weight:
+        return None
+    ws = str(raw_weight).strip().lower()
+    if ws in {"bold", "bolder", "semibold", "demibold", "demi", "heavy", "black", "extrabold", "ultrabold"}:
+        return True
+    if ws in {"normal", "regular", "lighter", "light", "book", "medium"}:
+        return False
+    try:
+        return float(ws) >= 600.0
+    except ValueError:
+        return None
+
+
+def _extract_is_bold(elem: ET.Element, inherited_bold: bool, css_default_bold: bool) -> bool:
+    st = _parse_style_dict(elem.attrib.get("style"))
+    raw_fw = elem.attrib.get("font-weight") or st.get("font-weight")
+    parsed_fw = _parse_font_weight_bold(raw_fw)
+    if parsed_fw is not None:
+        return parsed_fw
+    if "font" in st:
+        f_shorthand = st["font"].lower()
+        if re.search(r"\b(?:bold|bolder|600|700|800|900)\b", f_shorthand):
+            return True
+        if re.search(r"\b(?:normal|400|300|500)\b", f_shorthand):
+            return False
+    raw_fam = elem.attrib.get("font-family") or st.get("font-family") or ""
+    if raw_fam and _BOLD_SVG_FAMILY_RE.search(raw_fam):
+        return True
+    return inherited_bold if inherited_bold is not None else css_default_bold
+
+
 def _extract_font_size_pt(elem: ET.Element, inherited_pt: float, css_text_pt: float, user_to_pt: float) -> float:
     st = _parse_style_dict(elem.attrib.get("style"))
     raw_fs = elem.attrib.get("font-size") or st.get("font-size")
@@ -424,8 +459,9 @@ def inspect_svg_canvas(
     fig_h_in = h_pt / 72.0 if h_pt > 0 else (vh * user_to_pt / 72.0)
     scale_factor = float(target_width_in) / max(0.25, fig_w_in)
 
-    # Extract default CSS text font-size (e.g. `.svglite text { font-size: 7.50pt; }`)
+    # Extract default CSS text font-size & font-weight (e.g. `.svglite text { font-size: 7.50pt; }`)
     css_default_pt = 9.0
+    css_default_bold = False
     for elem in root.iter():
         if _strip_ns(elem.tag) == "style" and elem.text:
             for sel, body in _CSS_RULE_RE.findall(elem.text):
@@ -433,6 +469,12 @@ def inspect_svg_canvas(
                     m_fs = re.search(r"font-size\s*:\s*([^;]+)", body, re.I)
                     if m_fs:
                         css_default_pt = _to_pt(m_fs.group(1), css_default_pt)
+                    m_fw = re.search(r"font-weight\s*:\s*([^;]+)", body, re.I)
+                    if m_fw:
+                        fw_b = _parse_font_weight_bold(m_fw.group(1))
+                        if fw_b is not None:
+                            css_default_bold = fw_b
+                    if m_fs or m_fw:
                         break
 
     text_records: list[dict[str, Any]] = []
@@ -454,7 +496,13 @@ def inspect_svg_canvas(
                 if bb_u is not None:
                     defs_shapes[did] = bb_u
 
-    def _walk(node: ET.Element, cur_mat: tuple[float, ...], inh_fs_pt: float, context_id: str = "") -> None:
+    def _walk(
+        node: ET.Element,
+        cur_mat: tuple[float, ...],
+        inh_fs_pt: float,
+        context_id: str = "",
+        inh_bold: bool = False,
+    ) -> None:
         if not isinstance(node.tag, str):
             return
         tag = _strip_ns(node.tag).lower()
@@ -467,6 +515,7 @@ def inspect_svg_canvas(
             return
 
         node_fs = _extract_font_size_pt(node, inh_fs_pt, css_default_pt, user_to_pt)
+        node_bold = _extract_is_bold(node, inh_bold, css_default_bold)
 
         # Matplotlib svg.fonttype='path' outlined text group (<g id="text_N"><!-- Label --><g transform="translate(tx,ty) ... scale(sx, -sy)">...)
         if tag == "g" and re.match(r"^text_\d+$", node.attrib.get("id", "")):
@@ -474,6 +523,7 @@ def inspect_svg_canvas(
             if not has_text_child:
                 comment_txt = ""
                 g_child_mat: tuple[float, ...] | None = None
+                use_hrefs: list[str] = []
                 for ch in node:
                     if not isinstance(ch.tag, str):
                         c_s = re.sub(r"\s+", " ", (ch.text or "")).strip()
@@ -481,6 +531,16 @@ def inspect_svg_canvas(
                             comment_txt = c_s
                     elif _strip_ns(ch.tag).lower() == "g" and g_child_mat is None:
                         g_child_mat = _parse_transform(ch.attrib.get("transform"))
+                for sub_el in node.iter():
+                    if isinstance(sub_el.tag, str) and _strip_ns(sub_el.tag).lower() == "use":
+                        uh = (
+                            sub_el.attrib.get("{http://www.w3.org/1999/xlink}href")
+                            or sub_el.attrib.get("href")
+                            or ""
+                        )
+                        if uh:
+                            use_hrefs.append(uh)
+                outlined_bold = node_bold or any(bool(_BOLD_SVG_FAMILY_RE.search(uh)) for uh in use_hrefs)
                 if comment_txt and g_child_mat is not None:
                     raw_pt = round(math.hypot(g_child_mat[2], g_child_mat[3]) * 100.0 * user_to_pt, 3)
                     if raw_pt > 0.5:
@@ -500,6 +560,7 @@ def inspect_svg_canvas(
                             "raw_pt": raw_pt,
                             "eff_pt": round(raw_pt * scale_factor, 3),
                             "bbox_pt": bbox_pt,
+                            "is_bold": bool(outlined_bold),
                         })
                         return
 
@@ -537,6 +598,7 @@ def inspect_svg_canvas(
                 fs_pt: float,
                 anchor_mode: str,
                 tl_val: str | None,
+                is_bold_flag: bool = False,
             ) -> None:
                 clean_txt = re.sub(r"\s+", " ", span_txt).strip()
                 if not clean_txt:
@@ -563,18 +625,20 @@ def inspect_svg_canvas(
                     "raw_pt": round(fs_pt, 3),
                     "eff_pt": eff_pt,
                     "bbox_pt": bbox_pt,
+                    "is_bold": bool(is_bold_flag),
                 })
 
             tspans = [ch for ch in node if _strip_ns(ch.tag).lower() == "tspan"]
             emitted_any_tspan = False
             if tspans:
                 if (node.text or "").strip():
-                    _emit_text_span(node.text or "", base_x, base_y, node_fs, base_anchor, node.attrib.get("textLength"))
+                    _emit_text_span(node.text or "", base_x, base_y, node_fs, base_anchor, node.attrib.get("textLength"), node_bold)
                     emitted_any_tspan = True
                 cur_x, cur_y = base_x, base_y
                 for ts in tspans:
                     ts_st = _parse_style_dict(ts.attrib.get("style"))
                     ts_fs = _extract_font_size_pt(ts, node_fs, css_default_pt, user_to_pt)
+                    ts_bold = _extract_is_bold(ts, node_bold, css_default_bold)
                     ts_anchor = (ts.attrib.get("text-anchor") or ts_st.get("text-anchor") or base_anchor).lower()
                     x_nums = _NUM_PAIR_RE.findall(ts.attrib.get("x", ""))
                     y_nums = _NUM_PAIR_RE.findall(ts.attrib.get("y", ""))
@@ -590,11 +654,11 @@ def inspect_svg_canvas(
                         cur_y += float(dy_nums[0])
                     ts_txt = "".join(ts.itertext()).strip()
                     if ts_txt:
-                        _emit_text_span(ts_txt, cur_x, cur_y, ts_fs, ts_anchor, ts.attrib.get("textLength"))
+                        _emit_text_span(ts_txt, cur_x, cur_y, ts_fs, ts_anchor, ts.attrib.get("textLength"), ts_bold)
                         emitted_any_tspan = True
             if not emitted_any_tspan:
                 txt = "".join(node.itertext()).strip()
-                _emit_text_span(txt, base_x, base_y, node_fs, base_anchor, node.attrib.get("textLength"))
+                _emit_text_span(txt, base_x, base_y, node_fs, base_anchor, node.attrib.get("textLength"), node_bold)
             return
 
         if tag == "rect":
@@ -660,9 +724,9 @@ def inspect_svg_canvas(
                     geom_obstacles.append((tag, sp_bbox))
 
         for child in node:
-            _walk(child, mat, node_fs, nid)
+            _walk(child, mat, node_fs, nid, node_bold)
 
-    _walk(root, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0), css_default_pt)
+    _walk(root, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0), css_default_pt, "", css_default_bold)
 
     max_w_pt = vw * user_to_pt
     max_h_pt = vh * user_to_pt
@@ -780,6 +844,22 @@ def inspect_svg_canvas(
 
     min_obs = round(min(eff_pts), 3) if eff_pts else None
     med_obs = round(statistics.median(eff_pts), 3) if eff_pts else None
+    bold_obs: float | None = None
+    bold_flagged = [r for r in text_records if "is_bold" in r]
+    if bold_flagged:
+        bold_obs = round(sum(1 for r in bold_flagged if r.get("is_bold")) / len(bold_flagged), 4)
+    if bold_obs is None or (bold_obs == 0.0 and glyph_source in ("companion_pdf_text_bbox", "r_meta_json_fallback")):
+        pdf_comp = p.with_suffix(".pdf")
+        if pdf_comp.is_file():
+            try:
+                from .nature_prior import extract_pdf_vector_physics
+
+                phys = extract_pdf_vector_physics(pdf_comp, max_pages=1)
+                bf = phys.get("bold_text_fraction")
+                if bf is not None and int(phys.get("text_chars_stream") or phys.get("total_text_chars") or 0) > 0:
+                    bold_obs = round(float(bf), 4)
+            except Exception:
+                pass
     cjk_leaks = [
         {"role": "svg_text", "text": s, "char": m.group(0)}
         for s in strings
@@ -818,9 +898,13 @@ def inspect_svg_canvas(
         "scale_factor": round(scale_factor, 4),
         "min_eff_pt_observed": min_obs,
         "median_eff_pt_observed": med_obs,
+        "bold_ratio_observed": bold_obs,
         "text_artist_count": len(text_records),
         "canvas_strings": strings,
-        "text_entries": [{"text": r["text"], "raw_pt": r["raw_pt"], "eff_pt": r["eff_pt"]} for r in text_records],
+        "text_entries": [
+            {"text": r["text"], "raw_pt": r["raw_pt"], "eff_pt": r["eff_pt"], "is_bold": bool(r.get("is_bold", False))}
+            for r in text_records
+        ],
         "cjk_leaks": cjk_leaks,
         "internal_jargon_hits": internal_jargon_hits,
         "collision_report": {
