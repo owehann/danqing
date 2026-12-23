@@ -574,6 +574,7 @@ TOOLS: list[dict[str, Any]] = [
                 "images": {"type": "array", "items": {"type": "string"}, "default": []},
                 "figures_dir": {"type": "string", "default": ""},
                 "target_width_in": {"type": "number", "default": 9.2},
+                "deliverable_profile": {"type": "string", "default": ""},
             },
         },
     },
@@ -1495,14 +1496,26 @@ def execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
         )
 
     if name == "danqing_audit_visual":
+        from .deliverable_router import route_deliverable_profile
         from .visual_hygiene import audit_visual_bundle
 
-        return audit_visual_bundle(
+        dp = str(args.get("deliverable_profile") or "").strip()
+        prof_obj = route_deliverable_profile("", explicit_profile=dp) if dp else None
+        tw = float(args["target_width_in"]) if "target_width_in" in args else (float(prof_obj["target_width_in"]) if prof_obj else 9.2)
+        out = audit_visual_bundle(
             scripts=list(args.get("scripts") or []),
             images=list(args.get("images") or []),
             figures_dir=str(args.get("figures_dir") or "") or None,
-            target_width_in=float(args.get("target_width_in", 9.2)),
+            target_width_in=tw,
         )
+        if prof_obj is not None:
+            out["deliverable_profile"] = prof_obj
+            out["workflow_mode"] = (
+                "EXPLORATION_UNSEALED"
+                if prof_obj["profile_id"] == "P5_FAST_EXPLORATION"
+                else "FREEZE"
+            )
+        return out
 
     if name == "danqing_verify_bundle":
         from .visual_hygiene import verify_figure_provenance_bundle

@@ -14,6 +14,7 @@ from .certificate import (
     extract_defect_findings_from_report,
     verify_fidelity_certificate,
 )
+from .deliverable_router import DELIVERABLE_PROFILES, route_deliverable_profile
 from .mcp_server import execute_tool
 from .recipe_router import get_recipes_dir, load_recipe_index, route_recipes, validate_recipe_index
 from .recipe_runner import (
@@ -136,7 +137,13 @@ def _build_parser() -> argparse.ArgumentParser:
     p_vis.add_argument("--scripts", nargs="*", default=[], help="Plotting scripts (.py, .R) to audit")
     p_vis.add_argument("--images", nargs="*", default=[], help="Raster images (.png, .tif, .jpg) to audit")
     p_vis.add_argument("--figures-dir", default="", dest="figures_dir", help="Optional figures directory to enforce 100%% Danqing .canvas.json SHA-256 provenance")
-    p_vis.add_argument("--target-width-in", type=float, default=9.2, help="Target layout width in inches (default: 9.2)")
+    p_vis.add_argument("--target-width-in", type=float, default=None, help="Target layout width in inches (default: 9.2 or profile width)")
+    p_vis.add_argument(
+        "--deliverable-profile",
+        default="",
+        dest="deliverable_profile",
+        help="Optional PLAYBOOK_04 deliverable profile (P1..P5 or P1_REPRO_AUDIT..P5_FAST_EXPLORATION)",
+    )
     p_vis.add_argument("--min-l", type=float, default=95.0, help="Minimum brightfield foreground luminance (default: 95.0)")
     p_vis.add_argument("--max-delta-l", type=float, default=22.0, help="Maximum adjacent luminance jump (default: 22.0)")
     p_vis.add_argument("--max-blank-frac", type=float, default=0.35, help="Maximum lateral blank margin fraction (default: 0.35)")
@@ -155,6 +162,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_vlm.add_argument("--model", default="gemini-4-hydrogen", help="Gemini model ID (default: gemini-4-hydrogen)")
     p_vlm.add_argument("--max-calls", type=int, default=120, dest="max_calls", help="Circuit breaker max VLM calls")
     p_vlm.add_argument("--max-usd", type=float, default=2.0, dest="max_usd", help="Circuit breaker max estimated USD")
+    p_vlm.add_argument("--deliverable-profile", default="", dest="deliverable_profile", help="Optional P1-P5 deliverable profile")
     p_vlm.add_argument("-o", "--output", default="", dest="output_path", help="Optional JSON report path")
     p_vlm.add_argument("--emit-defect-tickets", default="", dest="emit_defect_tickets", help="Write Contract E suite.defect_ticket.v1.1 JSON")
     p_vlm.add_argument("--fail-on-anomaly", action="store_true", help="Exit non-zero when verdict is VISUAL-REJECTED")
@@ -168,6 +176,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rec_cat.add_argument("--category", default="", help="Filter by category (comparison, volcano, heatmap, composite, distribution, clinical, genomics, spatial)")
     p_rec_cat.add_argument("--tier", default="", help="Filter by tier (P0, P1, P1-CNS)")
     p_rec_cat.add_argument("--mode", default="paper", choices=["paper", "ppt"], help="Target mode for recommendation (default: paper)")
+    p_rec_cat.add_argument("--deliverable-profile", default="", dest="deliverable_profile", help="Optional P1-P5 deliverable profile")
     p_rec_cat.add_argument("--top-k", type=int, default=6, dest="top_k", help="Number of recommended recipes to return (default: 6)")
     p_rec_cat.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
 
@@ -190,6 +199,7 @@ def _build_parser() -> argparse.ArgumentParser:
         choices=["nature", "cell", "replicate", "semantic"],
         help="Editorial profile: nature (default), cell, replicate (strict 1:1), or semantic (for Stage-2 recolor)",
     )
+    p_plot.add_argument("--deliverable-profile", default="", dest="deliverable_profile", help="Optional P1-P5 deliverable profile (PLAYBOOK_04)")
     p_plot.add_argument("--recolor", default="", dest="palette_id", help="Optional Stage-2 Danqing palette ID for lossless vector recoloring (e.g. okabe_ito, npg, east_ru_celadon)")
     p_plot.add_argument("--no-auto-adapt", action="store_true", dest="no_auto_adapt", help="Disable automatic wide/messy table adaptation when --recipe auto")
     p_plot.add_argument("--intent", default="", help="Optional biological intent hint when --recipe auto")
@@ -397,18 +407,49 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if ns.command == "audit-visual":
+        prof_obj = (
+            route_deliverable_profile("", explicit_profile=ns.deliverable_profile)
+            if getattr(ns, "deliverable_profile", "")
+            else None
+        )
+        eff_width = (
+            float(ns.target_width_in)
+            if ns.target_width_in is not None
+            else (float(prof_obj["target_width_in"]) if prof_obj else 9.2)
+        )
         res = audit_visual_bundle(
             scripts=ns.scripts,
             images=ns.images,
             figures_dir=ns.figures_dir or None,
             evidence_bundle=ns.evidence_bundle or None,
-            target_width_in=ns.target_width_in,
+            target_width_in=eff_width,
             min_l=ns.min_l,
             max_delta_l=ns.max_delta_l,
             max_blank_frac=ns.max_blank_frac,
             serial=bool(ns.serial),
             max_workers=(int(ns.workers) if int(ns.workers) > 0 else None),
         )
+        if prof_obj is not None:
+            res["deliverable_profile"] = prof_obj
+            res["workflow_mode"] = (
+                "EXPLORATION_UNSEALED"
+                if prof_obj["profile_id"] == "P5_FAST_EXPLORATION"
+                else "FREEZE"
+            )
+            if prof_obj["profile_id"] == "P5_FAST_EXPLORATION":
+                # P5 fast exploration relaxes nomenclature & 7.0pt publication floor (6.0pt / 0.90 bold)
+                relaxed_codes = {"INTERNAL_JARGON_ON_PUBLIC_CANVAS", "INTERNAL_ACTION_ITEM_ON_FIGURE"}
+                filtered = []
+                for f in res.get("findings") or []:
+                    rc = str(f.get("rule_code") or "")
+                    if rc in relaxed_codes and not prof_obj.get("nomenclature_enforced", True):
+                        continue
+                    filtered.append(f)
+                res["findings"] = filtered
+                res["total_findings"] = len(filtered)
+                has_crit = any(str(f.get("severity") or "").upper() == "CRITICAL" for f in filtered)
+                res["passed"] = not has_crit
+                res["verdict"] = "EXPLORATION-VISUAL-OK" if res["passed"] else "VISUAL-REJECTED"
         if ns.evidence_bundle:
             kb_res = load_domain_knowledge_context(ns.evidence_bundle)
             ctx_obj = kb_res.get("context") or {}
