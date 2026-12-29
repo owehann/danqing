@@ -37,7 +37,7 @@ from .visual_hygiene import audit_visual_bundle
 from .visual_kb import load_domain_knowledge_context
 from .vlm_forensics import audit_vlm_bundle
 
-DANQING_VERSION = "4.0.2"
+DANQING_VERSION = "4.0.3"
 DANQING_SUPPORTED_SCHEMAS = (
     "triad.envelope.v1",
     "triad.finding.v1",
@@ -266,6 +266,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--ink-thresh", type=float, default=200.0, dest="ink_thresh", help="Dark ink luminance threshold (default: 200)")
     p_sync.add_argument("--tol-thresh", type=float, default=235.0, dest="tol_thresh", help="Tolerance band luminance threshold (default: 235)")
     p_sync.add_argument("--max-ink-diff-px", type=int, default=0, dest="max_ink_diff_px", help="Maximum allowed shift-invariant ink diff pixels (default: 0)")
+    p_sync.add_argument("--max-chroma-swap-px", type=int, default=25, dest="max_chroma_swap_px", help="Maximum allowed eroded interior chroma-swap pixels (default: 25)")
     p_sync.add_argument("-o", "--output", default="", dest="output_path", help="Optional JSON report destination path")
     p_sync.add_argument("--emit-defect-tickets", default="", dest="emit_defect_tickets", help="Write Contract E suite.defect_ticket.v1.1 JSON")
     p_sync.add_argument("--serial", action="store_true", help="Disable parallel slide sync comparison (debug mode)")
@@ -687,6 +688,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ink_thresh=float(ns.ink_thresh),
             tol_thresh=float(ns.tol_thresh),
             max_ink_diff_px=int(ns.max_ink_diff_px),
+            max_chroma_swap_px=int(ns.max_chroma_swap_px),
             serial=bool(ns.serial),
             max_workers=(int(ns.workers) if int(ns.workers) > 0 else None),
         )

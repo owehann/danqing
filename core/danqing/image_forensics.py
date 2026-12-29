@@ -1001,11 +1001,17 @@ def _shift_invariant_ink_diff(
                 return {
                     "only_slide_px": bg_diff_px,
                     "only_plate_px": bg_diff_px,
+                    "struct_only_slide_px": 0,
+                    "struct_only_plate_px": 0,
+                    "chroma_swap_px": bg_diff_px,
                     "total_ink_diff_px": bg_diff_px * 2,
                 }
         return {
             "only_slide_px": int(len(sy)),
             "only_plate_px": int(len(py)),
+            "struct_only_slide_px": int(len(sy)),
+            "struct_only_plate_px": int(len(py)),
+            "chroma_swap_px": 0,
             "total_ink_diff_px": int(len(sy) + len(py)),
         }
 
@@ -1024,21 +1030,22 @@ def _shift_invariant_ink_diff(
     s_tol = binary_dilation(sg_c < float(tol_thresh), iterations=int(dilate_px))
     p_tol = binary_dilation(pg_c < float(tol_thresh), iterations=int(dilate_px))
 
-    only_s = int((s_ink & ~p_tol).sum())
-    only_p = int((p_ink & ~s_tol).sum())
-    # v4.0.0 chromatic-swap sentinel: catch pure recolor swaps (e.g. blue <-> red) that share identical luminance ink masks
-    shared_interior = binary_erosion(s_ink & p_ink, iterations=1)
+    struct_only_s = int((s_ink & ~p_tol).sum())
+    struct_only_p = int((p_ink & ~s_tol).sum())
+    # v4.0.3 chromatic-swap sentinel: tighten erosion to iterations=3 to strip server-side AA edge pixels
+    # (1600x900 Google Slides thumbnails), and keep chroma_swap_px cleanly separated from structural ink diff.
+    chroma_swap_px = 0
+    shared_interior = binary_erosion(s_ink & p_ink, iterations=3)
     if shared_interior.any():
         max_ch_diff = np.abs(sf - pres).max(axis=-1)
         chroma_swap_px = int((shared_interior & (max_ch_diff > 60.0)).sum())
-        chroma_swap_ratio = float(chroma_swap_px) / max(1.0, float(shared_interior.sum()))
-        if chroma_swap_ratio > 0.02 and chroma_swap_px >= 25:
-            only_s += chroma_swap_px
-            only_p += chroma_swap_px
     return {
-        "only_slide_px": only_s,
-        "only_plate_px": only_p,
-        "total_ink_diff_px": only_s + only_p,
+        "only_slide_px": struct_only_s,
+        "only_plate_px": struct_only_p,
+        "struct_only_slide_px": struct_only_s,
+        "struct_only_plate_px": struct_only_p,
+        "chroma_swap_px": chroma_swap_px,
+        "total_ink_diff_px": struct_only_s + struct_only_p,
     }
 
 
@@ -1455,6 +1462,7 @@ def verify_slides_sync(
     ink_thresh: float = 200.0,
     tol_thresh: float = 235.0,
     max_ink_diff_px: int = 0,
+    max_chroma_swap_px: int = 25,
     serial: bool = False,
     max_workers: int | None = None,
 ) -> dict[str, Any]:
@@ -1581,7 +1589,10 @@ def verify_slides_sync(
             "plate_file": pp.name,
             "used_pptx_roi": used_pptx_roi,
             **res,
-            "synced": res["total_ink_diff_px"] <= int(max_ink_diff_px),
+            "synced": (
+                res["total_ink_diff_px"] <= int(max_ink_diff_px)
+                and res["chroma_swap_px"] <= int(max_chroma_swap_px)
+            ),
         }
         finding: dict[str, Any] | None = None
         if not rec["synced"]:
@@ -1594,11 +1605,17 @@ def verify_slides_sync(
                 "plate_file": pp.name,
                 "only_slide_px": res["only_slide_px"],
                 "only_plate_px": res["only_plate_px"],
+                "struct_only_slide_px": res["struct_only_slide_px"],
+                "struct_only_plate_px": res["struct_only_plate_px"],
+                "chroma_swap_px": res["chroma_swap_px"],
                 "total_ink_diff_px": res["total_ink_diff_px"],
                 "detail": (
-                    f"Slide {sn_int:02d} ({sp.name}) diverges from local plate '{pp.name}' by "
-                    f"{res['total_ink_diff_px']} shift-invariant ink px "
-                    f"(only_slide={res['only_slide_px']}, only_plate={res['only_plate_px']}, limit={max_ink_diff_px})."
+                    f"Slide {sn_int:02d} ({sp.name}) diverges from local plate '{pp.name}' "
+                    f"(struct_only_slide={res['struct_only_slide_px']}, "
+                    f"struct_only_plate={res['struct_only_plate_px']}, "
+                    f"chroma_swap={res['chroma_swap_px']}, "
+                    f"total_ink_diff={res['total_ink_diff_px']}, "
+                    f"limits: ink<={max_ink_diff_px}, chroma_swap<={max_chroma_swap_px})."
                 ),
             }
         return rec, finding
@@ -1635,6 +1652,7 @@ def verify_slides_sync(
         )
 
     max_obs_diff = int(max((c["total_ink_diff_px"] for c in comparisons), default=0))
+    max_obs_chroma = int(max((c["chroma_swap_px"] for c in comparisons), default=0))
     passed = len(findings) == 0
     return {
         "status": "SLIDES-SYNCED" if passed else "SLIDES-OUT-OF-SYNC",
@@ -1642,6 +1660,8 @@ def verify_slides_sync(
         "slides_checked": len(comparisons),
         "max_ink_diff_px": int(max_ink_diff_px),
         "max_observed_ink_diff_px": max_obs_diff,
+        "max_chroma_swap_px": int(max_chroma_swap_px),
+        "max_observed_chroma_swap_px": max_obs_chroma,
         "comparisons": comparisons,
         "total_findings": len(findings),
         "findings": findings,
