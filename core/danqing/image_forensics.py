@@ -1679,11 +1679,18 @@ def verify_slides_sync(
 
     max_obs_diff = int(max((c["total_ink_diff_px"] for c in comparisons), default=0))
     max_obs_chroma = int(max((c["chroma_swap_px"] for c in comparisons), default=0))
+    zero_ink_slides = int(sum(1 for c in comparisons if c["total_ink_diff_px"] == 0))
+    synced_slides = int(sum(1 for c in comparisons if c["synced"]))
     passed = len(findings) == 0
+    sync_status = "SLIDES-SYNCED" if passed else "SLIDES-OUT-OF-SYNC"
     return {
-        "status": "SLIDES-SYNCED" if passed else "SLIDES-OUT-OF-SYNC",
+        "status": sync_status,
+        "slide_sync_status": sync_status,
+        "sync_verified_zero_ink_diff": bool(passed and len(comparisons) > 0 and max_obs_diff == 0),
         "passed": passed,
         "slides_checked": len(comparisons),
+        "slides_synced_count": synced_slides,
+        "zero_ink_diff_slides": zero_ink_slides,
         "max_ink_diff_px": int(max_ink_diff_px),
         "max_observed_ink_diff_px": max_obs_diff,
         "max_chroma_swap_px": int(max_chroma_swap_px),

@@ -1453,6 +1453,8 @@ _MIXED_UNIT_FAMS_V342: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("LOG2FC", re.compile(r"(?i)\blog2?\s*_?\s*fc\b|\blog2?\s+fold[\s-]+change\b")),
     ("FOLD", re.compile(r"(?i)\bfold(?:\s+change|\s+enrichment|\s+jump|\s+ratio)?\b|\b\d+(?:\.\d+)?x\s+fold\b")),
     ("PCT", re.compile(r"(?i)\bpercent(?:age)?\b|\(\s*%\s*\)|(?<!\w)%(?!\w)")),
+    ("R2", re.compile(r"(?i:\bvariance\s+explained\b)|\bR[²2]\b|\bR\^2\b")),
+    ("ICC", re.compile(r"(?i:\bintraclass\s+correlation\b)|\bICC\b")),
 )
 
 
@@ -1569,12 +1571,17 @@ def audit_script_v342_r27_iron_laws(
                     }
                 )
                 continue
-            # Case B: >=2 incompatible unit families (HR / log2FC / Fold / %) on same axis
+            # Case B: >=2 incompatible unit families (HR / log2FC / Fold / % / R² vs ICC) on same axis
             fams_hit = [fam for fam, pat in _MIXED_UNIT_FAMS_V342 if pat.search(joined)]
             # Ignore benign single-concept "log2 fold change" which matches both LOG2FC and FOLD
             if "LOG2FC" in fams_hit and "FOLD" in fams_hit and not re.search(r"(?i)(?<!log2\s)(?<!log\s)\bfold\b", joined):
                 fams_hit = [f for f in fams_hit if f != "FOLD"]
-            if len(fams_hit) >= 2 and (len(fams_hit) >= 3 or "HR" in fams_hit or ("LOG2FC" in fams_hit and "PCT" in fams_hit)):
+            if len(fams_hit) >= 2 and (
+                len(fams_hit) >= 3
+                or "HR" in fams_hit
+                or ("LOG2FC" in fams_hit and "PCT" in fams_hit)
+                or ("R2" in fams_hit and "ICC" in fams_hit)
+            ):
                 seen_mixed_ln.add(ln)
                 findings.append(
                     {
