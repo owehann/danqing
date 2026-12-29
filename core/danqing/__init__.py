@@ -59,6 +59,7 @@ from .bio_primitives import (
 )
 from .certificate import build_fidelity_certificate, verify_fidelity_certificate
 from .figure_spec import compile_figure_spec, validate_figure_spec
+from .image_forensics import verify_pptx_media_sync, verify_slides_sync
 from .manuscript_matcher import build_visual_lexicon, validate_visual_lexicon
 from .math_svg import MathSvgBank, visual_equation_strip
 from .render_probes_v350 import (
@@ -93,7 +94,7 @@ from .style_engine import (
 )
 from .table_gates import run_table_gates
 
-__version__ = "3.6.0"
+__version__ = "3.6.1"
 
 __all__ = [
     "AESTHETIC_DIMENSIONS",
@@ -177,5 +178,7 @@ __all__ = [
     "validate_visual_design_brief",
     "validate_visual_lexicon",
     "verify_fidelity_certificate",
+    "verify_pptx_media_sync",
+    "verify_slides_sync",
     "visual_equation_strip",
 ]

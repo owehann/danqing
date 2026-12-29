@@ -384,13 +384,59 @@ def extract_render_truth_probes(fig: Any, manifest: dict[str, Any]) -> dict[str,
 # ---------------------------------------------------------------------------
 # 3. Live-Slide Pixel Sentinels & 2x2 Contact Sheet Builder (MASLD-HCC R29)
 # ---------------------------------------------------------------------------
+def _is_piecewise_constant_stripe(line_rgb: np.ndarray, *, max_step: float = 4.0, min_const_frac: float = 0.98) -> bool:
+    """Return True if a 1-px border line is a solid or piecewise-constant decorative chrome ribbon
+    (e.g. 1-3 color segments with >=98% flat adjacent pixel steps, zero text/tick strokes)."""
+    if line_rgb.shape[0] < 8:
+        return False
+    diffs = np.max(np.abs(np.diff(line_rgb, axis=0)), axis=1)
+    return float(np.mean(diffs < float(max_step))) >= float(min_const_frac)
+
+
+def _strip_chrome_ribbon_depth(
+    arr: np.ndarray,
+    side: str,
+    *,
+    max_frac: float = 0.025,
+    dark_lum_thresh: float = 150.0,
+) -> int:
+    """Measure thickness (in px, capped at 2.5% of canvas dim) of a continuous piecewise-constant
+    decorative chrome stripe flush against the given edge."""
+    h, w, _ = arr.shape
+    max_d = max(2, int(round((h if side in ("top", "bottom") else w) * float(max_frac))))
+    depth = 0
+    for idx in range(max_d):
+        if side == "top":
+            line = arr[idx, :, :]
+        elif side == "bottom":
+            line = arr[h - 1 - idx, :, :]
+        elif side == "left":
+            line = arr[:, idx, :]
+        else:
+            line = arr[:, w - 1 - idx, :]
+        line_lum = 0.299 * line[:, 0] + 0.587 * line[:, 1] + 0.114 * line[:, 2]
+        # Only strip dark/colored decorative ribbons that are piecewise-constant along the full span
+        if float(np.mean(line_lum < dark_lum_thresh)) >= 0.90 and _is_piecewise_constant_stripe(line):
+            depth += 1
+        else:
+            break
+    return depth
+
+
 def scan_slide_pixel_sentinels(
     image_paths: Sequence[str | Path],
     *,
     edge_clip_dark_px_threshold: int = 18,
     hollow_white_pct_threshold: float = 96.5,
 ) -> dict[str, Any]:
-    """Run deterministic R29-style EDGE_CLIP and HOLLOW_SLIDE pixel sentinels on live slide PNGs."""
+    """Run deterministic R29-style EDGE_CLIP and HOLLOW_SLIDE pixel sentinels on live slide PNGs.
+
+    v3.6.1:
+      - Dark full-bleed cover/divider slides (`mean_lum < 85`): invert polarity and flag bright
+        foreground content (`lum > 180`) clipped against the 2-px perimeter.
+      - Light content slides: strip continuous piecewise-constant decorative chrome ribbons
+        (<= 2.5% canvas dim, >= 98% flat adjacent pixel steps) before measuring 2-px border dark ink.
+    """
     from PIL import Image
 
     findings: list[dict[str, Any]] = []
@@ -402,13 +448,34 @@ def scan_slide_pixel_sentinels(
         arr = np.asarray(Image.open(p).convert("RGB"), dtype=np.float32)
         lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]
         h, w = lum.shape
-        # 2-pixel perimeter border excluding bottom 12px footer band if dark divider
-        top_dark = int(np.sum(lum[:2, :] < 110.0))
-        bot_dark = int(np.sum(lum[-2:, :] < 110.0))
-        left_dark = int(np.sum(lum[:, :2] < 110.0))
-        right_dark = int(np.sum(lum[:, -2:] < 110.0))
-        max_border_dark = max(top_dark, bot_dark, left_dark, right_dark)
+        mean_lum = float(np.mean(lum))
+        is_dark_theme = mean_lum < 85.0
         near_white_pct = float(np.mean(lum >= 245.0) * 100.0)
+
+        stripped_chrome: dict[str, int] = {"top": 0, "bottom": 0, "left": 0, "right": 0}
+        if is_dark_theme:
+            # Inverted polarity for dark full-bleed covers: detect bright text/graphic touching 2-px edge
+            top_hit = int(np.sum(lum[:2, :] > 180.0))
+            bot_hit = int(np.sum(lum[-2:, :] > 180.0))
+            left_hit = int(np.sum(lum[:, :2] > 180.0))
+            right_hit = int(np.sum(lum[:, -2:] > 180.0))
+            max_border_dark = max(top_hit, bot_hit, left_hit, right_hit)
+            polarity_desc = "bright pixels (>180 lum on dark-theme slide)"
+        else:
+            t_d = _strip_chrome_ribbon_depth(arr, "top")
+            b_d = _strip_chrome_ribbon_depth(arr, "bottom")
+            l_d = _strip_chrome_ribbon_depth(arr, "left")
+            r_d = _strip_chrome_ribbon_depth(arr, "right")
+            stripped_chrome = {"top": t_d, "bottom": b_d, "left": l_d, "right": r_d}
+            y0, y1 = min(t_d, max(0, h - 4)), max(h - b_d, min(h, t_d + 4))
+            x0, x1 = min(l_d, max(0, w - 4)), max(w - r_d, min(w, l_d + 4))
+            body_lum = lum[y0:y1, x0:x1]
+            top_hit = int(np.sum(body_lum[:2, :] < 110.0))
+            bot_hit = int(np.sum(body_lum[-2:, :] < 110.0))
+            left_hit = int(np.sum(body_lum[:, :2] < 110.0))
+            right_hit = int(np.sum(body_lum[:, -2:] < 110.0))
+            max_border_dark = max(top_hit, bot_hit, left_hit, right_hit)
+            polarity_desc = "dark pixels (<110 lum)"
 
         slide_flags: list[str] = []
         if max_border_dark >= edge_clip_dark_px_threshold:
@@ -418,10 +485,10 @@ def scan_slide_pixel_sentinels(
                     "rule_code": "LIVE_SLIDE_EDGE_CLIP",
                     "severity": "HIGH",
                     "file": p.name,
-                    "detail": f"Slide '{p.name}' has {max_border_dark} dark pixels (<110 lum) on 2-px border.",
+                    "detail": f"Slide '{p.name}' has {max_border_dark} {polarity_desc} on 2-px border.",
                 }
             )
-        if near_white_pct >= hollow_white_pct_threshold:
+        if (not is_dark_theme) and near_white_pct >= hollow_white_pct_threshold:
             slide_flags.append("HOLLOW_SLIDE")
             findings.append(
                 {
@@ -436,6 +503,9 @@ def scan_slide_pixel_sentinels(
                 "file": p.name,
                 "width": w,
                 "height": h,
+                "mean_lum": round(mean_lum, 2),
+                "is_dark_theme": is_dark_theme,
+                "stripped_chrome_px": stripped_chrome,
                 "max_border_dark_px": max_border_dark,
                 "near_white_pct": round(near_white_pct, 2),
                 "flags": slide_flags,

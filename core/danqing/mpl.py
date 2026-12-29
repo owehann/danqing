@@ -839,6 +839,7 @@ def extract_figure_canvas_manifest(
         all_ys: list[float] = []
         ax_clipped_count = 0
         scatter_series: list[dict[str, Any]] = []
+        scatter_raw_layers: list[list[tuple[float, float]]] = []
         line_series: list[dict[str, Any]] = []
         bar_series: list[dict[str, Any]] = []
         bar_rects_vertical: list[tuple[float, float, float, float]] = []  # (center, width, baseline, height)
@@ -1033,11 +1034,19 @@ def extract_figure_canvas_manifest(
                         "edge_rgba": edge_rgba,
                     }
                 )
+            scatter_raw_layers.append(pts)
+            xs_arr = np.asarray(xs_p, dtype=np.float64)
+            ys_arr = np.asarray(ys_p, dtype=np.float64)
             scatter_series.append(
                 {
                     "n_points": len(pts),
                     "points": [[px, py] for px, py in pts[:5000]],
                     "points_truncated": len(pts) > 5000,
+                    "sum_x": float(np.sum(xs_arr)),
+                    "sum_y": float(np.sum(ys_arr)),
+                    "sum_x2": float(np.sum(xs_arr * xs_arr)),
+                    "sum_y2": float(np.sum(ys_arr * ys_arr)),
+                    "sum_xy": float(np.sum(xs_arr * ys_arr)),
                     "x_min": min(xs_p),
                     "x_max": max(xs_p),
                     "y_min": min(ys_p),
@@ -2742,6 +2751,77 @@ def extract_figure_canvas_manifest(
                             }
                         )
 
+        # v3.6.1: Axis-level untruncated sufficient stats + exact Pearson/Spearman across merged
+        # visible scatter layers (deduplicating exact-subset foreground overplot layers before pts[:5000] slicing).
+        scatter_combined_stats: dict[str, Any] | None = None
+        if scatter_raw_layers:
+            layer_sets = [
+                {(round(px, 9), round(py, 9)) for px, py in layer}
+                for layer in scatter_raw_layers
+            ]
+            merged_raw: list[tuple[float, float]] = []
+            for idx_l, layer in enumerate(scatter_raw_layers):
+                s_cur = layer_sets[idx_l]
+                is_strict_overplot = any(
+                    idx_o != idx_l
+                    and len(s_cur) <= len(layer_sets[idx_o])
+                    and s_cur.issubset(layer_sets[idx_o])
+                    and (len(s_cur) < len(layer_sets[idx_o]) or idx_l > idx_o)
+                    for idx_o in range(len(layer_sets))
+                )
+                if not is_strict_overplot:
+                    merged_raw.extend(layer)
+            if not merged_raw:
+                merged_raw = [pt for layer in scatter_raw_layers for pt in layer]
+            if len(merged_raw) >= 4:
+                mx_arr = np.asarray([pt[0] for pt in merged_raw], dtype=np.float64)
+                my_arr = np.asarray([pt[1] for pt in merged_raw], dtype=np.float64)
+                ux_cnt = int(len(np.unique(np.round(mx_arr, 9))))
+                uy_cnt = int(len(np.unique(np.round(my_arr, 9))))
+                pr_val: float | None = None
+                pp_val: float | None = None
+                sr_val: float | None = None
+                sp_val: float | None = None
+                if ux_cnt >= 2 and uy_cnt >= 2:
+                    try:
+                        from scipy.stats import pearsonr as _sc_pearsonr, spearmanr as _sc_spearmanr
+
+                        pr_res = _sc_pearsonr(mx_arr, my_arr)
+                        sr_res = _sc_spearmanr(mx_arr, my_arr)
+                        if math.isfinite(float(pr_res[0])):
+                            pr_val = round(float(pr_res[0]), 6)
+                        if math.isfinite(float(pr_res[1])):
+                            pp_val = float(pr_res[1])
+                        if math.isfinite(float(sr_res[0])):
+                            sr_val = round(float(sr_res[0]), 6)
+                        if math.isfinite(float(sr_res[1])):
+                            sp_val = float(sr_res[1])
+                    except Exception:
+                        n_f = float(len(mx_arr))
+                        sx = float(np.sum(mx_arr))
+                        sy = float(np.sum(my_arr))
+                        den_x = n_f * float(np.sum(mx_arr * mx_arr)) - sx * sx
+                        den_y = n_f * float(np.sum(my_arr * my_arr)) - sy * sy
+                        if den_x > 0.0 and den_y > 0.0:
+                            pr_val = round(
+                                max(-1.0, min(1.0, (n_f * float(np.sum(mx_arr * my_arr)) - sx * sy) / math.sqrt(den_x * den_y))),
+                                6,
+                            )
+                scatter_combined_stats = {
+                    "n": int(len(mx_arr)),
+                    "unique_x": ux_cnt,
+                    "unique_y": uy_cnt,
+                    "sum_x": float(np.sum(mx_arr)),
+                    "sum_y": float(np.sum(my_arr)),
+                    "sum_x2": float(np.sum(mx_arr * mx_arr)),
+                    "sum_y2": float(np.sum(my_arr * my_arr)),
+                    "sum_xy": float(np.sum(mx_arr * my_arr)),
+                    "pearson_r": pr_val,
+                    "pearson_p": pp_val,
+                    "spearman_rho": sr_val,
+                    "spearman_p": sp_val,
+                }
+
         axes_geometries.append(
             {
                 "ax_index": ax_index,
@@ -2755,6 +2835,7 @@ def extract_figure_canvas_manifest(
                 "xscale": xscale,
                 "yscale": yscale,
                 "scatter_series": scatter_series,
+                "scatter_combined_stats": scatter_combined_stats,
                 "line_series": line_series,
                 "bar_series": bar_series,
                 "legends": ax_legends_meta,
@@ -3217,6 +3298,11 @@ def extract_figure_canvas_manifest(
     probes = extract_render_truth_probes(fig, manifest)
     manifest["render_truth_probes"] = probes
     manifest["render_probe_hits"] = list(probes.get("hits") or [])
+    from .anti_toy_gates import audit_anti_toy_slop
+
+    anti_toy_rep = audit_anti_toy_slop(fig)
+    manifest["anti_toy_slop"] = anti_toy_rep
+    manifest["anti_toy_hits"] = list(anti_toy_rep.get("findings") or [])
     manifest["manifest_sha256"] = _canonical_manifest_sha256(manifest)
     return manifest
 
@@ -3289,6 +3375,11 @@ def savefig_verified(
         manifest["auto_repair_report"] = repair_report
 
     blocking_errors: list[str] = []
+    if mode_key == "print_dense_cell" and float(target_width_in) > 7.25 + 1e-6:
+        blocking_errors.append(
+            f"PRINT_DENSE_MODE_ON_WIDE_SLIDE_FORBIDDEN: typography_mode='print_dense_cell' is strictly "
+            f"restricted to journal print figures (target_width_in <= 7.25 in), got {float(target_width_in):.2f} in."
+        )
     if manifest["cjk_leaks"]:
         blocking_errors.append(f"CJK characters on canvas: {manifest['cjk_leaks'][0]['char']!r}")
     if manifest["internal_jargon_hits"]:
@@ -3343,6 +3434,7 @@ def savefig_verified(
             "colorbar_truncation_hits",
             "aspect_ratio_hits",
             "render_probe_hits",
+            "anti_toy_hits",
         ):
             for p10_hit in manifest.get(hit_key) or []:
                 blocking_errors.append(
@@ -3374,6 +3466,10 @@ def savefig_verified(
                 blocking_errors.append(f"Nomenclature defect ({high_nom[0]['rule_code']}): {high_nom[0]['detail']}")
 
     manifest["typography_mode"] = mode_key
+    manifest["effective_font_floors_pt"] = {
+        "min": float(min_eff_pt),
+        "median": float(min_median_eff_pt),
+    }
     manifest["strict_passed"] = len(blocking_errors) == 0
     manifest["blocking_errors"] = blocking_errors
     manifest["manifest_sha256"] = _canonical_manifest_sha256(manifest)

@@ -1459,14 +1459,32 @@ def audit_plotting_script(
                 if b is not None:
                     text_call_weights.append((ln, b, True))
 
-        # Statistical graphics state per (scope, axis)
+        # Statistical graphics state per (scope, axis) — v3.6.1 lazy allocation: only allocate
+        # an entry in `axes_state` when `fn` is a recognized plotting/axes method, preventing
+        # ordinary Python calls (set(), str.title(), pptx helpers) from polluting `axes_state`.
         eff_recv = recv
         if "ax" in kw:
             try:
                 eff_recv = ast.unparse(kw["ax"])
             except Exception:
                 eff_recv = recv
-        st = _get_ax(scope, eff_recv)
+        _AXES_TRACKED_FNS = frozenset({
+            "bar", "barh", "scatter", "errorbar", "boxplot", "bxp", "violinplot", "stripplot",
+            "swarmplot", "pointplot", "plot", "hlines", "vlines", "twinx", "twiny",
+            "axvline", "vline", "set_yscale", "yscale", "set_xscale", "xscale",
+            "set_ylim", "ylim", "set_xlim", "xlim", "set_title", "title",
+            "plot_survival_function", "plot_cumulative_density", "KaplanMeierFitter",
+            "set", "set_ylabel", "ylabel", "set_xlabel", "xlabel",
+            "set_xticklabels", "xticklabels", "set_yticklabels", "yticklabels",
+            "set_major_formatter", "set_yticks", "yticks", "set_xticks", "xticks",
+            "text", "annotate", "bar_label", "legend",
+        })
+        is_axes_call = (fn in _AXES_TRACKED_FNS) and (
+            fn != "set" or any(k in kw for k in ("title", "ylim", "xlim", "ylabel", "xlabel", "xticklabels", "yticklabels", "xticks", "yticks"))
+        ) and (
+            fn != "title" or bool(node.args)
+        )
+        st = _get_ax(scope, eff_recv) if is_axes_call else None
         end_ln_call = getattr(node, "end_lineno", ln)
 
         if fn in ("bar", "barh", "scatter", "errorbar", "boxplot") and not _has_comment_tag(
@@ -1499,6 +1517,11 @@ def audit_plotting_script(
             n_c_arg = _eval_num(node.args[1]) if len(node.args) >= 2 else _eval_num(kw.get("ncols"))
             if (n_r_arg is not None and n_r_arg > 1) or (n_c_arg is not None and n_c_arg > 1):
                 has_split_or_inset = True
+        if st is None:
+            if fn in _TEXT_PLOTTING_CALLS:
+                for s_ln, s_val in _collect_strings(node):
+                    plot_strings.append((s_ln, s_val))
+            continue
         if fn == "bar":
             st["bar_line"] = ln
             if ("yerr" in kw) or ("xerr" in kw):

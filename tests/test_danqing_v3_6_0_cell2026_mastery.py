@@ -102,10 +102,24 @@ def test_svg_forensics_dual_typography_modes(tmp_path: Path) -> None:
     assert r_std["strict_passed"] is False
     assert any("below floor" in e for e in r_std["blocking_errors"])
 
-    # print_dense_cell accepts 6.0 pt micro-callout with 8.0 pt median
-    r_cell = inspect_svg_canvas(svg_p, target_width_in=9.2, typography_mode="print_dense_cell")
+    # print_dense_cell accepts 6.0 pt micro-callout with 8.0 pt median on 174mm (6.85 in) Cell print width
+    svg_cell_p = tmp_path / "dense_cell_174mm.svg"
+    svg_cell_p.write_text(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="493.2pt" height="300pt" viewBox="0 0 493.2 300">\n'
+        '  <rect x="0" y="0" width="493.2" height="300" fill="#FFFFFF"/>\n'
+        '  <text x="60" y="50" font-size="6.0pt" fill="#111111">Micro note</text>\n'
+        '  <text x="60" y="110" font-size="8.0pt" fill="#111111">Primary label</text>\n'
+        '  <text x="60" y="170" font-size="9.0pt" font-weight="bold" fill="#111111">Panel title</text>\n'
+        '</svg>\n',
+        encoding="utf-8",
+    )
+    r_cell = inspect_svg_canvas(svg_cell_p, target_width_in=6.85, typography_mode="print_dense_cell")
     assert r_cell["strict_passed"] is True, r_cell["blocking_errors"]
     assert r_cell["typography_mode"] == "print_dense_cell"
+    # Wide 9.2 in slide attempting print_dense_cell is blocked
+    r_wide_bad = inspect_svg_canvas(svg_p, target_width_in=9.2, typography_mode="print_dense_cell")
+    assert r_wide_bad["strict_passed"] is False
+    assert any("PRINT_DENSE_MODE_ON_WIDE_SLIDE_FORBIDDEN" in e for e in r_wide_bad["blocking_errors"])
 
     # slide_ppt strictly rejects both min < 7.0 and excessive bold ratio
     r_ppt = inspect_svg_canvas(svg_p, target_width_in=9.2, typography_mode="slide_ppt")

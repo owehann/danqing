@@ -225,6 +225,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--slides-dir", required=True, dest="slides_dir", help="Directory containing exported live slide render PNGs")
     p_sync.add_argument("--plates-dir", required=True, dest="plates_dir", help="Directory containing local 300-DPI plate PNGs")
     p_sync.add_argument("--blueprint", default="", dest="blueprint_json", help="Optional deck blueprint JSON mapping slide_num -> plate_file")
+    p_sync.add_argument("--pptx", default="", dest="pptx_path", help="Optional .pptx path to extract exact embedded plate ROIs before 0-px sync")
     p_sync.add_argument("--dilate-px", type=int, default=3, dest="dilate_px", help="Shift-invariant morphological dilation radius in px (default: 3)")
     p_sync.add_argument("--ink-thresh", type=float, default=200.0, dest="ink_thresh", help="Dark ink luminance threshold (default: 200)")
     p_sync.add_argument("--tol-thresh", type=float, default=235.0, dest="tol_thresh", help="Tolerance band luminance threshold (default: 235)")
@@ -537,6 +538,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ns.slides_dir,
             ns.plates_dir,
             blueprint_json=ns.blueprint_json or None,
+            pptx_path=ns.pptx_path or None,
             dilate_px=int(ns.dilate_px),
             ink_thresh=float(ns.ink_thresh),
             tol_thresh=float(ns.tol_thresh),

@@ -919,11 +919,12 @@ def _shift_invariant_ink_diff(
     ink_thresh: float = 200.0,
     tol_thresh: float = 235.0,
     dilate_px: int = 3,
+    skip_footer_strip: bool = False,
 ) -> dict[str, int]:
     """Compute shift-invariant morphological ink diff between a slide render and its local plate."""
     from scipy.ndimage import binary_dilation
 
-    s_body = _strip_slide_footer_band(slide_rgb)
+    s_body = slide_rgb if skip_footer_strip else _strip_slide_footer_band(slide_rgb)
     sg = 0.2126 * s_body[..., 0].astype(np.float64) + 0.7152 * s_body[..., 1].astype(np.float64) + 0.0722 * s_body[..., 2].astype(np.float64)
     pg = 0.2126 * plate_rgb[..., 0].astype(np.float64) + 0.7152 * plate_rgb[..., 1].astype(np.float64) + 0.0722 * plate_rgb[..., 2].astype(np.float64)
 
@@ -960,11 +961,245 @@ def _shift_invariant_ink_diff(
     }
 
 
+def verify_pptx_media_sync(
+    pptx_path: str | Path,
+    plates_dir: str | Path | None = None,
+    *,
+    max_aspect_distortion: float = 0.02,
+) -> dict[str, Any]:
+    """Verify `.pptx` embedded `ppt/media/*` SHA-256 parity against local 300-DPI plates,
+    extracting exact physical embedded widths/heights (`<a:ext cx, cy>`) and normalized slide ROIs."""
+    import hashlib
+    import posixpath
+    import struct
+    import xml.etree.ElementTree as ET
+    import zipfile
+
+    emu_per_in = 914400.0
+    ns = {
+        "p": "http://schemas.openxmlformats.org/presentationml/2006/main",
+        "a": "http://schemas.openxmlformats.org/drawingml/2006/main",
+        "r": "http://schemas.openxmlformats.org/officeDocument/2006/relationships",
+    }
+    r_embed_attr = f"{{{ns['r']}}}embed"
+    pp = Path(pptx_path).expanduser().resolve()
+    findings: list[dict[str, Any]] = []
+    if not pp.is_file():
+        return {
+            "status": "PPTX-NOT-FOUND",
+            "passed": False,
+            "pptx_path": str(pp),
+            "slide_width_in": None,
+            "slide_height_in": None,
+            "media_count": 0,
+            "matched_count": 0,
+            "unmatched_count": 0,
+            "entries": [],
+            "plate_embedded_widths": {},
+            "uniform_embedded_width_in": None,
+            "slide_roi_by_num": {},
+            "findings": [{
+                "rule_code": "PPTX_FILE_NOT_FOUND",
+                "severity": "CRITICAL",
+                "file": pp.name,
+                "detail": f"PPTX file not found: {pp}",
+            }],
+        }
+
+    def _img_px_size(data: bytes) -> tuple[int, int] | None:
+        if len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
+            w, h = struct.unpack(">II", data[16:24])
+            if w > 0 and h > 0:
+                return int(w), int(h)
+        try:
+            import io
+            with Image.open(io.BytesIO(data)) as im:
+                return int(im.width), int(im.height)
+        except Exception:
+            return None
+
+    local_sha_to_plates: dict[str, list[str]] = {}
+    if plates_dir is not None and Path(plates_dir).is_dir():
+        pdir = Path(plates_dir).expanduser().resolve()
+        for png in sorted(pdir.rglob("*.png")):
+            low = png.name.lower()
+            if not png.is_file() or low.startswith("contact_sheet") or "_thumb" in low:
+                continue
+            try:
+                sh = hashlib.sha256(png.read_bytes()).hexdigest()
+                local_sha_to_plates.setdefault(sh, []).append(png.name)
+            except OSError:
+                pass
+
+    slide_w_in = 10.0
+    slide_h_in = 5.625
+    entries: list[dict[str, Any]] = []
+    plate_embedded_widths: dict[str, list[float]] = {}
+    slide_roi_by_num: dict[int, list[dict[str, Any]]] = {}
+    matched_count = 0
+    unmatched_count = 0
+
+    try:
+        with zipfile.ZipFile(pp, "r") as zf:
+            names = set(zf.namelist())
+            if "ppt/presentation.xml" in names:
+                proot = ET.fromstring(zf.read("ppt/presentation.xml"))
+                sld_sz = proot.find(".//p:sldSz", ns)
+                if sld_sz is not None:
+                    try:
+                        sw = float(sld_sz.attrib.get("cx") or 0) / emu_per_in
+                        sh_v = float(sld_sz.attrib.get("cy") or 0) / emu_per_in
+                        if sw > 0 and sh_v > 0:
+                            slide_w_in, slide_h_in = sw, sh_v
+                    except ValueError:
+                        pass
+
+            media_bytes: dict[str, bytes] = {}
+            media_sha: dict[str, str] = {}
+            media_dims: dict[str, tuple[int, int]] = {}
+            for nm in sorted(names):
+                if nm.startswith("ppt/media/") and nm.lower().endswith((".png", ".jpg", ".jpeg")):
+                    raw = zf.read(nm)
+                    media_bytes[nm] = raw
+                    media_sha[nm] = hashlib.sha256(raw).hexdigest()
+                    dims = _img_px_size(raw)
+                    if dims:
+                        media_dims[nm] = dims
+
+            slide_xmls = sorted(
+                (int(m.group(1)), nm)
+                for nm in names
+                for m in [re.fullmatch(r"ppt/slides/slide(\d+)\.xml", nm)]
+                if m
+            )
+            for sn, sxml in slide_xmls:
+                rels_p = sxml.replace("ppt/slides/", "ppt/slides/_rels/") + ".rels"
+                rid_to_media: dict[str, str] = {}
+                if rels_p in names:
+                    rroot = ET.fromstring(zf.read(rels_p))
+                    for rel in rroot:
+                        rid = rel.attrib.get("Id") or ""
+                        tgt = rel.attrib.get("Target") or ""
+                        if rid and tgt:
+                            norm = posixpath.normpath(posixpath.join("ppt/slides", tgt))
+                            rid_to_media[rid] = norm
+                sroot = ET.fromstring(zf.read(sxml))
+                for pic in sroot.findall(".//p:pic", ns):
+                    blip = pic.find(".//a:blip", ns)
+                    off = pic.find(".//p:spPr/a:xfrm/a:off", ns)
+                    ext = pic.find(".//p:spPr/a:xfrm/a:ext", ns)
+                    if blip is None or ext is None:
+                        continue
+                    rid = blip.attrib.get(r_embed_attr) or ""
+                    mpath = rid_to_media.get(rid)
+                    if not mpath or mpath not in media_sha:
+                        continue
+                    try:
+                        x_in = (float(off.attrib.get("x") or 0) / emu_per_in) if off is not None else 0.0
+                        y_in = (float(off.attrib.get("y") or 0) / emu_per_in) if off is not None else 0.0
+                        w_in = float(ext.attrib.get("cx") or 0) / emu_per_in
+                        h_in = float(ext.attrib.get("cy") or 0) / emu_per_in
+                    except ValueError:
+                        continue
+                    if w_in <= 0 or h_in <= 0:
+                        continue
+                    sh = media_sha[mpath]
+                    matched_plates = list(local_sha_to_plates.get(sh) or [])
+                    if plates_dir is not None:
+                        if matched_plates:
+                            matched_count += 1
+                            for pl_name in matched_plates:
+                                plate_embedded_widths.setdefault(pl_name, []).append(round(w_in, 4))
+                        else:
+                            unmatched_count += 1
+                            findings.append({
+                                "rule_code": "STALE_PPTX_EMBEDDED_MEDIA",
+                                "severity": "CRITICAL",
+                                "slide_num": sn,
+                                "file": f"{pp.name}:slide_{sn:02d}",
+                                "media": Path(mpath).name,
+                                "sha256": sh,
+                                "detail": (
+                                    f"Slide {sn:02d} embedded media '{Path(mpath).name}' (sha256={sh[:12]}) "
+                                    f"does not match any local plate PNG in '{plates_dir}'."
+                                ),
+                            })
+                    norm_roi = [
+                        round(max(0.0, min(1.0, x_in / slide_w_in)), 6),
+                        round(max(0.0, min(1.0, y_in / slide_h_in)), 6),
+                        round(max(0.0, min(1.0, (x_in + w_in) / slide_w_in)), 6),
+                        round(max(0.0, min(1.0, (y_in + h_in) / slide_h_in)), 6),
+                    ]
+                    ar_dist = 0.0
+                    if mpath in media_dims:
+                        pw, ph = media_dims[mpath]
+                        nat_ar = pw / ph
+                        emb_ar = w_in / h_in
+                        ar_dist = abs(emb_ar - nat_ar) / max(nat_ar, 1e-9)
+                        if ar_dist > float(max_aspect_distortion):
+                            findings.append({
+                                "rule_code": "PPTX_IMAGE_ASPECT_DISTORTION",
+                                "severity": "HIGH",
+                                "slide_num": sn,
+                                "file": f"{pp.name}:slide_{sn:02d}",
+                                "media": Path(mpath).name,
+                                "distortion_pct": round(ar_dist * 100.0, 2),
+                                "detail": (
+                                    f"Slide {sn:02d} media '{Path(mpath).name}' aspect ratio {emb_ar:.3f} "
+                                    f"diverges from native {nat_ar:.3f} by {ar_dist * 100.0:.1f}% (> {max_aspect_distortion * 100:.1f}%)."
+                                ),
+                            })
+                    rec = {
+                        "slide_num": sn,
+                        "media": mpath,
+                        "sha256": sh,
+                        "matched_plates": matched_plates,
+                        "x_in": round(x_in, 4),
+                        "y_in": round(y_in, 4),
+                        "width_in": round(w_in, 4),
+                        "height_in": round(h_in, 4),
+                        "norm_roi": norm_roi,
+                        "aspect_distortion_pct": round(ar_dist * 100.0, 3),
+                    }
+                    entries.append(rec)
+                    slide_roi_by_num.setdefault(sn, []).append(rec)
+    except (OSError, zipfile.BadZipFile, ET.ParseError) as exc:
+        findings.append({
+            "rule_code": "PPTX_PARSE_ERROR",
+            "severity": "CRITICAL",
+            "file": pp.name,
+            "detail": f"Failed to parse PPTX '{pp}': {exc}",
+        })
+
+    all_w = [e["width_in"] for e in entries]
+    uniform_w: float | None = None
+    if all_w and (max(all_w) - min(all_w) <= 0.05):
+        uniform_w = round(float(np.median(all_w)), 4)
+
+    passed = len(findings) == 0
+    return {
+        "status": "PPTX-MEDIA-SYNCED" if passed else "PPTX-MEDIA-OUT-OF-SYNC",
+        "passed": passed,
+        "pptx_path": str(pp),
+        "slide_width_in": round(slide_w_in, 4),
+        "slide_height_in": round(slide_h_in, 4),
+        "media_count": len(entries),
+        "matched_count": matched_count,
+        "unmatched_count": unmatched_count,
+        "entries": entries,
+        "plate_embedded_widths": plate_embedded_widths,
+        "uniform_embedded_width_in": uniform_w,
+        "slide_roi_by_num": {str(k): v for k, v in slide_roi_by_num.items()},
+        "findings": findings,
+    }
+
+
 def verify_slides_sync(
     slides_dir: str | Path,
     plates_dir: str | Path,
     *,
     blueprint_json: str | Path | None = None,
+    pptx_path: str | Path | None = None,
     dilate_px: int = 3,
     ink_thresh: float = 200.0,
     tol_thresh: float = 235.0,
@@ -972,7 +1207,12 @@ def verify_slides_sync(
     serial: bool = False,
     max_workers: int | None = None,
 ) -> dict[str, Any]:
-    """Compare exported slide render PNGs against local 300-DPI plates using shift-invariant ink diff."""
+    """Compare exported slide render PNGs against local 300-DPI plates using shift-invariant ink diff.
+
+    When `pptx_path` is provided, embedded plate ROIs (`norm_roi = [x0, y0, x1, y1]`) are extracted
+    from OOXML so native PPT header/takeaway chrome around an embedded figure is cropped cleanly
+    before the 0-px shift-invariant diff is computed.
+    """
     import json
 
     sdir = Path(slides_dir).resolve()
@@ -991,6 +1231,18 @@ def verify_slides_sync(
             "slides_checked": 0,
             "findings": [{"rule_code": "PLATES_DIR_NOT_FOUND", "severity": "CRITICAL", "file": str(pdir), "detail": f"Plates directory not found: {pdir}"}],
         }
+
+    pptx_roi_map: dict[int, tuple[list[float], str | None]] = {}
+    pptx_sync_meta: dict[str, Any] | None = None
+    if pptx_path is not None and Path(pptx_path).expanduser().is_file():
+        pptx_sync_meta = verify_pptx_media_sync(pptx_path, pdir)
+        for sn_s, recs in (pptx_sync_meta.get("slide_roi_by_num") or {}).items():
+            if not recs:
+                continue
+            # Pick the largest embedded figure on the slide as its primary plate ROI
+            primary = max(recs, key=lambda r: float(r.get("width_in", 0.0)) * float(r.get("height_in", 0.0)))
+            m_plates = primary.get("matched_plates") or []
+            pptx_roi_map[int(sn_s)] = (list(primary["norm_roi"]), m_plates[0] if m_plates else None)
 
     pairs: list[tuple[int, Path, Path]] = []
     if blueprint_json:
@@ -1018,6 +1270,17 @@ def verify_slides_sync(
                     if sp.is_file() and pp.is_file():
                         pairs.append((sn_int, sp, pp))
 
+    if not pairs and pptx_roi_map:
+        for sn_int, (_roi, plate_name) in sorted(pptx_roi_map.items()):
+            if not plate_name:
+                continue
+            sp = sdir / f"slide_{sn_int:02d}.png"
+            if not sp.is_file():
+                sp = sdir / f"slide_{sn_int}.png"
+            pp_cands = list(pdir.rglob(plate_name))
+            if sp.is_file() and pp_cands:
+                pairs.append((sn_int, sp, pp_cands[0]))
+
     if not pairs:
         slide_pngs = sorted(sdir.glob("*.png"))
         plate_pngs = sorted(pdir.glob("*.png"))
@@ -1038,17 +1301,31 @@ def verify_slides_sync(
             s_rgb = np.asarray(im_s.convert("RGB"))
         with Image.open(pp) as im_p:
             p_rgb = np.asarray(im_p.convert("RGB"))
+        used_pptx_roi = False
+        if sn_int in pptx_roi_map:
+            nx0, ny0, nx1, ny1 = pptx_roi_map[sn_int][0]
+            roi_area = (nx1 - nx0) * (ny1 - ny0)
+            if 0.05 < roi_area < 0.96:
+                sh, sw = s_rgb.shape[:2]
+                y0_p = max(0, min(sh - 2, int(round(ny0 * sh))))
+                y1_p = max(y0_p + 2, min(sh, int(round(ny1 * sh))))
+                x0_p = max(0, min(sw - 2, int(round(nx0 * sw))))
+                x1_p = max(x0_p + 2, min(sw, int(round(nx1 * sw))))
+                s_rgb = s_rgb[y0_p:y1_p, x0_p:x1_p]
+                used_pptx_roi = True
         res = _shift_invariant_ink_diff(
             s_rgb,
             p_rgb,
             ink_thresh=ink_thresh,
             tol_thresh=tol_thresh,
             dilate_px=dilate_px,
+            skip_footer_strip=used_pptx_roi,
         )
         rec = {
             "slide_num": sn_int,
             "slide_file": sp.name,
             "plate_file": pp.name,
+            "used_pptx_roi": used_pptx_roi,
             **res,
             "synced": res["total_ink_diff_px"] <= int(max_ink_diff_px),
         }

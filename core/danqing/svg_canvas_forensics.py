@@ -1057,13 +1057,24 @@ def inspect_svg_canvas(
         file_name=p.name,
     )
 
+    from .anti_toy_gates import audit_svg_hollow_containers
+
+    hollow_report = audit_svg_hollow_containers(p)
+
     blocking: list[str] = []
+    if t_mode == "print_dense_cell" and float(target_width_in) > 7.25 + 1e-6:
+        blocking.append(
+            f"PRINT_DENSE_MODE_ON_WIDE_SLIDE_FORBIDDEN: typography_mode='print_dense_cell' is restricted to "
+            f"journal print figures (target_width_in <= 7.25 in), got {float(target_width_in):.2f} in."
+        )
     if cjk_leaks:
         blocking.append(f"CJK characters on SVG canvas: {cjk_leaks[0]['char']!r}")
     if internal_jargon_hits:
         blocking.append(f"Internal audit token leaked: {internal_jargon_hits[0]['token']!r}")
     if collisions:
         blocking.append(f"SVG collision ({collisions[0]['rule']}): {collisions[0]['detail']}")
+    for h_f in hollow_report.get("findings") or []:
+        blocking.append(f"{h_f['rule_code']}: {h_f['detail']}")
     if min_obs is not None and min_obs < eff_min_floor - 1e-6:
         blocking.append(f"SVG projected font below floor: min_eff_pt={min_obs:.2f} < {eff_min_floor:.2f} pt")
     if t_mode == "print_dense_cell" and med_obs is not None and med_obs < 6.0 - 1e-6:
@@ -1082,6 +1093,10 @@ def inspect_svg_canvas(
         "source_backend": "svg_dom",
         "glyph_extraction_source": glyph_source,
         "typography_mode": t_mode,
+        "effective_font_floors_pt": {
+            "min": float(eff_min_floor),
+            "median": 6.0 if t_mode == "print_dense_cell" else 7.6,
+        },
         "svg_file": p.name,
         "fig_width_in": round(fig_w_in, 4),
         "fig_height_in": round(fig_h_in, 4),
@@ -1102,6 +1117,7 @@ def inspect_svg_canvas(
             "collision_count": len(collisions),
             "collisions": collisions,
         },
+        "hollow_container_report": hollow_report,
         "nomenclature_report": nomenclature_report,
         "strict_passed": len(blocking) == 0,
         "blocking_errors": blocking,
