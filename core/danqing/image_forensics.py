@@ -982,7 +982,7 @@ def _shift_invariant_ink_diff(
     skip_footer_strip: bool = False,
 ) -> dict[str, int]:
     """Compute shift-invariant morphological ink diff between a slide render and its local plate."""
-    from scipy.ndimage import binary_dilation
+    from scipy.ndimage import binary_dilation, binary_erosion
 
     s_body = slide_rgb if skip_footer_strip else _strip_slide_footer_band(slide_rgb)
     sg = 0.2126 * s_body[..., 0].astype(np.float64) + 0.7152 * s_body[..., 1].astype(np.float64) + 0.0722 * s_body[..., 2].astype(np.float64)
@@ -991,6 +991,18 @@ def _shift_invariant_ink_diff(
     sy, sx = np.where(_foreground_content_mask(s_body, sg))
     py, px = np.where(_foreground_content_mask(plate_rgb, pg))
     if len(sy) == 0 or len(py) == 0:
+        if len(sy) == 0 and len(py) == 0:
+            p_res_bg = np.asarray(
+                Image.fromarray(plate_rgb).resize((s_body.shape[1], s_body.shape[0]), Image.Resampling.LANCZOS),
+                dtype=np.float64,
+            )
+            bg_diff_px = int((np.abs(s_body.astype(np.float64) - p_res_bg).max(axis=-1) > 60.0).sum())
+            if bg_diff_px >= 25:
+                return {
+                    "only_slide_px": bg_diff_px,
+                    "only_plate_px": bg_diff_px,
+                    "total_ink_diff_px": bg_diff_px * 2,
+                }
         return {
             "only_slide_px": int(len(sy)),
             "only_plate_px": int(len(py)),
@@ -1014,6 +1026,15 @@ def _shift_invariant_ink_diff(
 
     only_s = int((s_ink & ~p_tol).sum())
     only_p = int((p_ink & ~s_tol).sum())
+    # v4.0.0 chromatic-swap sentinel: catch pure recolor swaps (e.g. blue <-> red) that share identical luminance ink masks
+    shared_interior = binary_erosion(s_ink & p_ink, iterations=1)
+    if shared_interior.any():
+        max_ch_diff = np.abs(sf - pres).max(axis=-1)
+        chroma_swap_px = int((shared_interior & (max_ch_diff > 60.0)).sum())
+        chroma_swap_ratio = float(chroma_swap_px) / max(1.0, float(shared_interior.sum()))
+        if chroma_swap_ratio > 0.02 and chroma_swap_px >= 25:
+            only_s += chroma_swap_px
+            only_p += chroma_swap_px
     return {
         "only_slide_px": only_s,
         "only_plate_px": only_p,
@@ -1164,7 +1185,7 @@ def verify_pptx_media_sync(
 
     def _pixel_fallback_match(raw_bytes: bytes) -> tuple[str | None, int]:
         """Match Google Slides resampled/recompressed media back to local 300-DPI plate via 0-px shift-invariant diff."""
-        from scipy.ndimage import binary_dilation
+        from scipy.ndimage import binary_dilation, binary_erosion
 
         if not local_plate_paths:
             return None, -1
