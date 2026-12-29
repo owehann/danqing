@@ -484,10 +484,12 @@ def resolve_plugin_bin(plugin: str, explicit_bin: Optional[str] = None) -> Optio
         raise ContractViolationError(f"Unknown Triad plugin: {plugin!r}")
     cands: List[Path] = []
     if explicit_bin:
-        cands.append(Path(explicit_bin).expanduser())
+        cand_exp = Path(explicit_bin).expanduser()
+        return cand_exp.resolve() if (cand_exp.is_file() and os.access(cand_exp, os.X_OK)) else None
     env_val = os.environ.get(f"TRIAD_{pl.upper()}_BIN", "").strip()
     if env_val:
-        cands.append(Path(env_val).expanduser())
+        cand_env = Path(env_val).expanduser()
+        return cand_env.resolve() if (cand_env.is_file() and os.access(cand_env, os.X_OK)) else None
     cands.append(Path.home() / ".local" / "bin" / pl)
     # Registry-installed venv wrapper fallback
     if pl == "danqing":
