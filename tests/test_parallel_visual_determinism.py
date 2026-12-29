@@ -110,8 +110,16 @@ def test_audit_visual_bundle_parallel_equals_serial_verbatim(tmp_path: Path) -> 
         "--serial",
         "-o", str(out_s),
     ])
-    assert rc_p == rc_s == 0
+    assert rc_p == rc_s == 1
     assert json.loads(out_p.read_text(encoding="utf-8")) == json.loads(out_s.read_text(encoding="utf-8"))
+    rc_opt = danqing_main([
+        "audit-visual",
+        "--scripts", *[str(p) for p in script_paths],
+        "--images", *[str(p) for p in png_paths],
+        "--figures-dir", str(figs_dir),
+        "--no-fail-on-anomaly",
+    ])
+    assert rc_opt == 0
 
 
 def test_verify_slides_sync_parallel_equals_serial_verbatim(tmp_path: Path) -> None:

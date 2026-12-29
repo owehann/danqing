@@ -69,17 +69,17 @@ def _make_minimal_pptx(pptx_path: Path, media_bytes: bytes, *, media_name: str =
 
 
 def test_version_and_contract_version_cli(capsys: pytest.CaptureFixture[str]) -> None:
-    assert __version__ == "4.0.1"
+    assert __version__ == "4.0.2"
     with pytest.raises(SystemExit) as exc:
         cli_main(["--version"])
     assert exc.value.code == 0
-    assert "4.0.1" in capsys.readouterr().out
+    assert "4.0.2" in capsys.readouterr().out
 
     rc = cli_main(["--contract-version"])
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["plugin"] == "danqing"
-    assert payload["version"] == "4.0.1"
+    assert payload["version"] == "4.0.2"
     assert payload["contract_major"] == 4
     assert TRIAD_ENVELOPE_SCHEMA in payload["supported_schemas"]
 

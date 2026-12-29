@@ -1678,7 +1678,44 @@ def _audit_v370_marker_and_taxonomy_blindspots(
     """v3.7.0 BS-09 & BS-12: SOLID_MARKER_ON_NON_FDR_Q, LEGEND_MARKER_SHAPE_PARITY, GROUP_HEADER_ENTITY_TAXONOMY_MISMATCH."""
     out: list[dict[str, Any]] = []
 
-    # 1. SOLID_MARKER_ON_NON_FDR_Q: solid marker drawn for q >= 0.05 without raw P / nominal legend disclosure
+    # 1. SOLID_MARKER_ON_NON_FDR_Q: solid marker drawn for q >= 0.05 / q < 0.20 without raw P / nominal legend disclosure
+    # v4.0.2: Accurately detect hollow markers across mfc/markerfacecolor/facecolors/facecolor/fc/fillstyle and white+colored-edge markers.
+    def _str_kw_val(kw_d: dict[str, ast.AST], *names: str) -> str | None:
+        for nm in names:
+            nd_v = kw_d.get(nm)
+            if isinstance(nd_v, ast.Constant) and isinstance(nd_v.value, str):
+                return nd_v.value.strip().lower()
+        return None
+
+    def _is_hollow_marker(kw_d: dict[str, ast.AST]) -> bool:
+        fillstyle_v = _str_kw_val(kw_d, "fillstyle")
+        if fillstyle_v == "none":
+            return True
+        fill_v = _str_kw_val(kw_d, "markerfacecolor", "mfc", "facecolors", "facecolor", "fc", "color")
+        if fill_v in {"none", "transparent"}:
+            return True
+        if fill_v in {"white", "#ffffff", "#fff", "w"}:
+            # Treat white-filled marker as hollow when an edge color kwarg is explicitly provided (and not white/none)
+            edge_node = kw_d.get("markeredgecolor") or kw_d.get("mec") or kw_d.get("edgecolors") or kw_d.get("edgecolor") or kw_d.get("ec")
+            if edge_node is not None:
+                edge_lit = _str_kw_val(kw_d, "markeredgecolor", "mec", "edgecolors", "edgecolor", "ec")
+                if edge_lit is None or edge_lit not in {"none", "white", "#ffffff", "#fff", "w", "transparent"}:
+                    return True
+        # Also accept numeric white RGBA/RGB tuple e.g. (1, 1, 1) with explicit non-white edge color
+        for nm in ("markerfacecolor", "mfc", "facecolors", "facecolor", "fc"):
+            nd_v = kw_d.get(nm)
+            if isinstance(nd_v, ast.Tuple) and len(nd_v.elts) in (3, 4):
+                nums = [
+                    float(e.value)
+                    for e in nd_v.elts[:3]
+                    if isinstance(e, ast.Constant) and isinstance(e.value, (int, float))
+                ]
+                if len(nums) == 3 and all(abs(x - 1.0) <= 1e-6 for x in nums):
+                    edge_node = kw_d.get("markeredgecolor") or kw_d.get("mec") or kw_d.get("edgecolors") or kw_d.get("edgecolor") or kw_d.get("ec")
+                    if edge_node is not None:
+                        return True
+        return False
+
     has_raw_p_disclosure = bool(re.search(r"(?i)(?:raw\s*p\s*<\s*0\.05|nominal\s*p\s*<\s*0\.05|unadjusted\s*p)", src))
     for nd in ast.walk(tree):
         if isinstance(nd, ast.Call):
@@ -1686,24 +1723,25 @@ def _audit_v370_marker_and_taxonomy_blindspots(
             if fn in {"scatter", "plot", "Line2D"}:
                 kw_map = {kw.arg: kw.value for kw in nd.keywords if kw.arg}
                 lbl_s = kw_map["label"].value if ("label" in kw_map and isinstance(kw_map["label"], ast.Constant) and isinstance(kw_map["label"].value, str)) else ""
-                fc_s = kw_map["facecolor"].value if ("facecolor" in kw_map and isinstance(kw_map["facecolor"], ast.Constant) and isinstance(kw_map["facecolor"].value, str)) else (
-                    kw_map["color"].value if ("color" in kw_map and isinstance(kw_map["color"], ast.Constant) and isinstance(kw_map["color"].value, str)) else ""
-                )
-                if lbl_s and re.search(r"(?i)\bq\s*(?:=|≥|>=)\s*(0?\.\d+)", lbl_s):
-                    m_q = re.search(r"(?i)\bq\s*(?:=|≥|>=)\s*(0?\.\d+)", lbl_s)
-                    if m_q and float(m_q.group(1)) >= 0.05 and fc_s.lower() not in {"none", "white", "#ffffff"} and not has_raw_p_disclosure:
-                        out.append(
-                            {
-                                "rule_code": "SOLID_MARKER_ON_NON_FDR_Q",
-                                "severity": "HIGH",
-                                "line": getattr(nd, "lineno", 1),
-                                "file": fname,
-                                "detail": (
-                                    f"Solid/filled marker labeled '{lbl_s[:60]}' (q >= 0.05) lacks explicit "
-                                    "'raw P < 0.05' / 'nominal' legend rule disclosure."
-                                ),
-                            }
-                        )
+                if lbl_s and not has_raw_p_disclosure:
+                    m_q = re.search(r"(?i)\bq\s*(?P<op>=|≥|>=|<=|<)\s*(?P<val>0?\.\d+)", lbl_s)
+                    if m_q:
+                        op_s = m_q.group("op")
+                        qv = float(m_q.group("val"))
+                        non_fdr = (op_s in {"=", "≥", ">="} and qv >= 0.05) or (op_s in {"<", "<="} and qv > 0.05)
+                        if non_fdr and not _is_hollow_marker(kw_map):
+                            out.append(
+                                {
+                                    "rule_code": "SOLID_MARKER_ON_NON_FDR_Q",
+                                    "severity": "HIGH",
+                                    "line": getattr(nd, "lineno", 1),
+                                    "file": fname,
+                                    "detail": (
+                                        f"Solid/filled marker labeled '{lbl_s[:60]}' (q {op_s} {qv:g}) lacks explicit "
+                                        "'raw P < 0.05' / 'nominal' legend rule disclosure."
+                                    ),
+                                }
+                            )
 
     # 2. LEGEND_MARKER_SHAPE_PARITY: series scatter/plot marker differs from Line2D legend handle for same label
     series_markers: dict[str, tuple[str, int]] = {}

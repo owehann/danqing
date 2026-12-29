@@ -37,7 +37,7 @@ from .visual_hygiene import audit_visual_bundle
 from .visual_kb import load_domain_knowledge_context
 from .vlm_forensics import audit_vlm_bundle
 
-DANQING_VERSION = "4.0.1"
+DANQING_VERSION = "4.0.2"
 DANQING_SUPPORTED_SCHEMAS = (
     "triad.envelope.v1",
     "triad.finding.v1",
@@ -192,7 +192,8 @@ def _build_parser() -> argparse.ArgumentParser:
     p_vis.add_argument("--contract-out", default="", dest="contract_out", help="Write triad.envelope.v1 JSON output")
     p_vis.add_argument("--serial", action="store_true", help="Disable parallel plate/script auditing (debug mode)")
     p_vis.add_argument("--workers", type=int, default=0, help="Max parallel workers (0=auto)")
-    p_vis.add_argument("--fail-on-anomaly", action="store_true", help="Exit non-zero when verdict is VISUAL-REJECTED")
+    p_vis.add_argument("--fail-on-anomaly", action="store_true", help="Exit non-zero when verdict is VISUAL-REJECTED (default in v4.0.2)")
+    p_vis.add_argument("--no-fail-on-anomaly", action="store_true", dest="no_fail_on_anomaly", help="Return exit 0 even when verdict is VISUAL-REJECTED")
 
     p_vlm = sub.add_parser("audit-vlm", help="Audit rendered PNG/JPG figures via pixel geometry + Dual-Transport VLM")
     p_vlm.add_argument("--images", nargs="+", required=True, help="Raster images (.png, .jpg) to audit")
@@ -669,7 +670,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
             write_contract_out(ns.contract_out, env)
         print(json.dumps(res, ensure_ascii=False, indent=2))
-        if ns.fail_on_anomaly and not res.get("passed", False):
+        is_rejected = (str(res.get("verdict") or "") == "VISUAL-REJECTED") or (not bool(res.get("passed", False)))
+        if is_rejected and not bool(getattr(ns, "no_fail_on_anomaly", False)):
             return 1
         return 0
 
@@ -931,7 +933,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             evidence_path=ns.images[0],
         )
         print(json.dumps(res, ensure_ascii=False, indent=2))
-        if ns.fail_on_anomaly and not res.get("passed", False):
+        is_rejected = (str(res.get("verdict") or "") == "VISUAL-REJECTED") or (not bool(res.get("passed", False)))
+        if is_rejected and not bool(getattr(ns, "no_fail_on_anomaly", False)):
             return 1
         return 0
 
