@@ -31,6 +31,7 @@ import numpy as np
 from PIL import Image
 
 from .color_science import optimal_cell_text_hex
+from .figure_spec import compile_figure_spec, validate_figure_spec
 from .mpl import find_internal_jargon_hits
 from .svg_canvas_forensics import inspect_svg_canvas
 from .visual_hygiene import _humanize_identifier, check_publication_nomenclature, load_label_glossary

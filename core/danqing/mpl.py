@@ -46,8 +46,9 @@ _CI_PHRASE_RE = re.compile(
     r"(?i)\b\d{2}(?:\.\d+)?%\s*(?:ci|conf(?:idence)?\s*interval|cr|hdi)\b"
 )
 _SIGNED_METRIC_AXIS_RE = re.compile(
-    r"(?i)(?:\blog2?\b|\bz[- ]?score\b|\bdelta\b|Δ|\bchange\b|\bdiff(?:erence)?\b|"
+    r"(?i)(?:\blog2?(?:fc)?\b|\bz[- ]?score\b|\bdelta\b|Δ|\bchange\b|\bdiff(?:erence)?\b|"
     r"\bcorrelat\w*\b|\bresidual\b|\bsigned\b|\bshift\b|\bnet\b|\bfold\b|"
+    r"\bpc[1-9]\b|\bpca\b|\bumap\b|\bt-?sne\b|"
     r"\bnes\b|\bes\b|\beffect\b|\bcoef(?:ficient)?\b|\bbeta\b|\bt[- ]?stat\w*\b|"
     r"\bexcess\b|\balignment\b)"
 )
@@ -3184,7 +3185,12 @@ def extract_figure_canvas_manifest(
     vac_hits = audit_vacuous_bind_claims(manifest, source_name="live_figure")
     if vac_hits:
         manifest["semantic_polarity_hits"] = list(manifest.get("semantic_polarity_hits") or []) + vac_hits
-        manifest["manifest_sha256"] = _canonical_manifest_sha256(manifest)
+    from .render_probes_v350 import extract_render_truth_probes
+
+    probes = extract_render_truth_probes(fig, manifest)
+    manifest["render_truth_probes"] = probes
+    manifest["render_probe_hits"] = list(probes.get("hits") or [])
+    manifest["manifest_sha256"] = _canonical_manifest_sha256(manifest)
     return manifest
 
 
@@ -3294,6 +3300,7 @@ def savefig_verified(
             "semantic_polarity_hits",
             "colorbar_truncation_hits",
             "aspect_ratio_hits",
+            "render_probe_hits",
         ):
             for p10_hit in manifest.get(hit_key) or []:
                 blocking_errors.append(

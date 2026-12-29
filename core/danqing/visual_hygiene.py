@@ -307,8 +307,9 @@ _P10_PROB_SURV_RE = re.compile(
     r"\bKaplanMeierFitter\b)"
 )
 _P10_SIGNED_METRIC_RE = re.compile(
-    r"(?i)(?:\blog2?\b|\bz[- ]?score\b|\bdelta\b|Δ|\bchange\b|\bdiff(?:erence)?\b|"
-    r"\bcorrelat\w*\b|\bresidual\b|\bsigned\b|\bshift\b|\bnet\b|\bfold\b)"
+    r"(?i)(?:\blog2?(?:fc)?\b|\bz[- ]?score\b|\bdelta\b|Δ|\bchange\b|\bdiff(?:erence)?\b|"
+    r"\bcorrelat\w*\b|\bresidual\b|\bsigned\b|\bshift\b|\bnet\b|\bfold\b|"
+    r"\bpc[1-9]\b|\bpca\b|\bumap\b|\bt-?sne\b)"
 )
 _P10_INTERNAL_JOBID_LEAK_RE = re.compile(
     r"(?i)(?:\b(?:job[_\s-]?id\s*[:=]?\s*\d{4,}|(?:job|pbs|slurm|run)[_\s-]?#?\d{5,})\b|"
@@ -868,6 +869,7 @@ def audit_plotting_script(
     target_width_in: float = 9.2,
     *,
     allowed_claim_scope: str | None = None,
+    allow_bare_savefig: bool = False,
 ) -> dict[str, Any]:
     """Static AST + source inspection for publication visual & projected typography hygiene.
 
@@ -2293,11 +2295,15 @@ def audit_plotting_script(
                         }
                     )
 
-    if forest_evidence_line is None:
+    has_plotting_context = bool(
+        axes_state
+        or re.search(r"\b(?:matplotlib|seaborn|plotly|ggplot|plt\.|ax\.)", src)
+    )
+    if forest_evidence_line is None and has_plotting_context:
         m_for = re.search(r"(?:odds\s+ratio|hazard\s+ratio|forest\s+plot)", src, re.I)
         if m_for:
             forest_evidence_line = src[: m_for.start()].count("\n") + 1
-    if forest_evidence_line is not None and not has_ci_geom and not any(st["bar_line"] or st["barh_line"] for st in axes_state.values()):
+    if has_plotting_context and forest_evidence_line is not None and not has_ci_geom and not any(st["bar_line"] or st["barh_line"] for st in axes_state.values()):
         findings.append(
             {
                 "rule_code": "FOREST_MISSING_CI",
@@ -2571,6 +2577,7 @@ def audit_plotting_script(
         p,
         plot_strings,
         allowed_claim_scope=allowed_claim_scope,
+        allow_bare_savefig=allow_bare_savefig,
     ):
         vkey = (vhit.get("rule_code"), vhit.get("file"), int(vhit.get("line") or 0))
         if vkey not in seen_v321:

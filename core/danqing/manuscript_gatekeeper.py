@@ -616,16 +616,32 @@ def audit_manuscript_bundle(
             "figures": fig_audit_rows,
             "image_forensics": img_audit,
         }
+        m4_grim_total = sum(int(t.get("grim_checked") or 0) for t in tbl_results)
+        m4_stat_total = sum(int(t.get("statcheck_checked") or 0) for t in tbl_results)
+        m4_vacuous = bool(
+            len(tbl_results) >= 5
+            and m4_grim_total == 0
+            and m4_stat_total == 0
+            and int(prose_sc["statcheck_checked"]) == 0
+        )
+        m5_checks_total = sum(int(c.get("checks_executed") or 0) for c in cm_results)
+        m5_vacuous = bool(len(cm_results) > 0 and m5_checks_total == 0)
+
         pass_m4 = {
-            "passed": bool(total_tbl_anoms == 0),
+            "passed": bool(total_tbl_anoms == 0 and not m4_vacuous),
+            "vacuous_zero_checks": m4_vacuous,
             "tables_audited": len(tbl_results),
+            "grim_checked_total": m4_grim_total,
+            "statcheck_checked_total": m4_stat_total,
             "total_anomalies": total_tbl_anoms,
             "prose_statcheck_checked": int(prose_sc["statcheck_checked"]),
             "table_reports": tbl_results[:30],
         }
         pass_m5 = {
-            "passed": bool(cm_contradictions == 0),
+            "passed": bool(cm_contradictions == 0 and not m5_vacuous),
+            "vacuous_zero_checks": m5_vacuous,
             "pairs_audited": len(cm_results),
+            "checks_executed_total": m5_checks_total,
             "contradictions_detected": cm_contradictions,
             "pairs": cm_results,
         }

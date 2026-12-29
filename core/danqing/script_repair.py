@@ -761,7 +761,7 @@ def repair_plot_script_loop(
                 repaired_p.write_text(work_code, encoding="utf-8")
                 _execute_plot_script(repaired_p, lang, cwd=out_stem.parent, output_stem=out_stem)
                 prev_svg = inspect_svg_canvas(svg_path, target_width_in=target_width_in, min_eff_pt=min_eff_pt, nomenclature_profile=nomenclature_profile, glossary=active_glossary) if svg_path.is_file() else {}
-                prev_hon = audit_r_plotting_script(repaired_p, target_width_in=target_width_in) if lang == "r" else audit_plotting_script(repaired_p, target_width_in=target_width_in)
+                prev_hon = audit_r_plotting_script(repaired_p, target_width_in=target_width_in) if lang == "r" else audit_plotting_script(repaired_p, target_width_in=target_width_in, allow_bare_savefig=True)
                 patch_resp = _call_gemini_multimodal_patch(
                     code=work_code,
                     language=lang,
@@ -812,7 +812,7 @@ def repair_plot_script_loop(
         honesty_audit = (
             audit_r_plotting_script(repaired_p, target_width_in=target_width_in)
             if lang == "r"
-            else audit_plotting_script(repaired_p, target_width_in=target_width_in)
+            else audit_plotting_script(repaired_p, target_width_in=target_width_in, allow_bare_savefig=True)
         )
         honesty_blocking = [
             f for f in (honesty_audit.get("findings") or [])
@@ -891,7 +891,7 @@ def repair_plot_script_loop(
                 cand_hon_pre = (
                     audit_r_plotting_script(tmp_check, target_width_in=target_width_in)
                     if lang == "r"
-                    else audit_plotting_script(tmp_check, target_width_in=target_width_in)
+                    else audit_plotting_script(tmp_check, target_width_in=target_width_in, allow_bare_savefig=True)
                 )
             finally:
                 if tmp_check.is_file():

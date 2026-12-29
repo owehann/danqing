@@ -262,6 +262,7 @@ def audit_script_v321_semantics(
     plot_strings: Sequence[tuple[int, str]],
     *,
     allowed_claim_scope: str | None = None,
+    allow_bare_savefig: bool = False,
 ) -> list[dict[str, Any]]:
     """Run all Danqing v3.2.1 TSV-aware and AST visual semantic honesty checks."""
     findings: list[dict[str, Any]] = []
@@ -1088,6 +1089,159 @@ def audit_script_v321_semantics(
                         "detail": (
                             f"Panel '{sc_name}' binds claim '{cid_s}' for external cohort(s) {unplotted} "
                             "that have zero rendered visual elements or labels in this panel."
+                        ),
+                    }
+                )
+
+    # v3.4.2 R26+R27 Iron-Law Checks: BARE_SAVEFIG_WITHOUT_VERIFIED, UNCENTERED_DIVERGING_HEATMAP_NORM, MIXED_UNIT_SINGLE_AXIS
+    findings.extend(audit_script_v342_r27_iron_laws(src, tree, script_path, allow_bare_savefig=allow_bare_savefig))
+
+    return findings
+
+
+_DIVERGING_CMAPS_V342 = {
+    "rdbu", "rdbu_r", "coolwarm", "coolwarm_r", "bwr", "bwr_r",
+    "seismic", "seismic_r", "piyg", "piyg_r", "prgn", "prgn_r",
+    "brbg", "brbg_r", "vlag", "vlag_r", "icefire", "icefire_r",
+}
+_MIXED_P_FDR_RE = re.compile(r"(?i)\b(?:bh[-_\s]?fdr|fdr|q[-_\s]?val(?:ue)?)\b")
+_MIXED_P_RAW_RE = re.compile(r"(?i)\b(?:raw[\s_-]?p|unadj(?:usted)?[\s_-]?p|nominal[\s_-]?p)\b")
+_MIXED_UNIT_FAMS_V342: tuple[tuple[str, re.Pattern[str]], ...] = (
+    ("HR", re.compile(r"(?i:\bhazard\s+ratio\b)|\bHR\b")),
+    ("LOG2FC", re.compile(r"(?i)\blog2?\s*_?\s*fc\b|\blog2?\s+fold[\s-]+change\b")),
+    ("FOLD", re.compile(r"(?i)\bfold(?:\s+change|\s+enrichment|\s+jump|\s+ratio)?\b|\b\d+(?:\.\d+)?x\s+fold\b")),
+    ("PCT", re.compile(r"(?i)\bpercent(?:age)?\b|\(\s*%\s*\)|(?<!\w)%(?!\w)")),
+)
+
+
+def _eval_num_lit(node: ast.AST | None) -> float | None:
+    if node is None:
+        return None
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)) and not isinstance(node.value, bool):
+        return float(node.value)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+        inner = _eval_num_lit(node.operand)
+        if inner is not None:
+            return -inner if isinstance(node.op, ast.USub) else inner
+    return None
+
+
+def _collect_str_lits(node: ast.AST | None) -> list[str]:
+    if node is None:
+        return []
+    out: list[str] = []
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
+            out.append(sub.value)
+    return out
+
+
+def audit_script_v342_r27_iron_laws(
+    src: str,
+    tree: ast.AST,
+    script_path: Path,
+    *,
+    allow_bare_savefig: bool = False,
+) -> list[dict[str, Any]]:
+    """Danqing v3.4.2 mechanical iron-law checks (R26+R27):
+    1) BARE_SAVEFIG_WITHOUT_VERIFIED
+    2) UNCENTERED_DIVERGING_HEATMAP_NORM
+    3) MIXED_UNIT_SINGLE_AXIS
+    """
+    findings: list[dict[str, Any]] = []
+    fname = script_path.name
+
+    # 1. v3.5.0 Per-call AST BARE_SAVEFIG_WITHOUT_VERIFIED + CLIPPING_GATE_DISABLED + escape/literal guards
+    from .render_probes_v350 import audit_script_v350_anti_gaming
+
+    findings.extend(
+        audit_script_v350_anti_gaming(src, tree, script_path, allow_bare_savefig=allow_bare_savefig)
+    )
+
+    # 2. UNCENTERED_DIVERGING_HEATMAP_NORM
+    if "# DIVERGING_NORM_VERIFIED:" not in src:
+        has_centered_norm_import_or_use = bool(
+            re.search(r"\b(?:TwoSlopeNorm|CenteredNorm)\b", src)
+        )
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn_name = node.func.attr if isinstance(node.func, ast.Attribute) else (node.func.id if isinstance(node.func, ast.Name) else "")
+            if fn_name not in {"imshow", "pcolormesh", "heatmap", "matshow"}:
+                continue
+            kw = {k.arg: k.value for k in node.keywords if k.arg}
+            cmap_node = kw.get("cmap")
+            cmap_val = cmap_node.value if (isinstance(cmap_node, ast.Constant) and isinstance(cmap_node.value, str)) else ""
+            if cmap_val.strip().lower() not in _DIVERGING_CMAPS_V342:
+                continue
+            if "norm" in kw or "center" in kw:
+                continue
+            vmin = _eval_num_lit(kw.get("vmin"))
+            vmax = _eval_num_lit(kw.get("vmax"))
+            if vmin is not None and vmax is not None and vmin < 0.0 < vmax:
+                asym = abs(abs(vmin) - abs(vmax)) / max(abs(vmin), abs(vmax))
+                if asym > 0.15:
+                    ln = getattr(node, "lineno", 1)
+                    findings.append(
+                        {
+                            "rule_code": "UNCENTERED_DIVERGING_HEATMAP_NORM",
+                            "severity": "CRITICAL",
+                            "line": ln,
+                            "file": fname,
+                            "detail": (
+                                f"Line {ln} calls {fn_name}(cmap='{cmap_val}', vmin={vmin}, vmax={vmax}) with asymmetric bounds "
+                                f"(asymmetry={asym:.2f}) and no TwoSlopeNorm/CenteredNorm/center=0; zero is shifted off neutral."
+                            ),
+                        }
+                    )
+                    break
+
+    # 3. MIXED_UNIT_SINGLE_AXIS (FDR + raw p on same axis, or >=2 incompatible physical/stat unit families on one axis/tick list)
+    if "# MIXED_UNIT_AXIS_VERIFIED:" not in src:
+        seen_mixed_ln: set[int] = set()
+        for node in ast.walk(tree):
+            if not isinstance(node, ast.Call):
+                continue
+            fn_name = node.func.attr if isinstance(node.func, ast.Attribute) else (node.func.id if isinstance(node.func, ast.Name) else "")
+            if fn_name not in {"set_xlabel", "set_ylabel", "xlabel", "ylabel", "set_xticklabels", "set_yticklabels", "xticks", "yticks"}:
+                continue
+            lits = _collect_str_lits(node)
+            if not lits:
+                continue
+            joined = " | ".join(lits)
+            ln = getattr(node, "lineno", 1)
+            if ln in seen_mixed_ln:
+                continue
+            # Case A: BH-FDR + raw/unadjusted p on same axis
+            if _MIXED_P_FDR_RE.search(joined) and _MIXED_P_RAW_RE.search(joined):
+                seen_mixed_ln.add(ln)
+                findings.append(
+                    {
+                        "rule_code": "MIXED_UNIT_SINGLE_AXIS",
+                        "severity": "CRITICAL",
+                        "line": ln,
+                        "file": fname,
+                        "detail": (
+                            f"Line {ln} {fn_name}() mixes BH-FDR/q-value and raw/unadjusted p-value on the same axis: '{joined[:120]}'."
+                        ),
+                    }
+                )
+                continue
+            # Case B: >=2 incompatible unit families (HR / log2FC / Fold / %) on same axis
+            fams_hit = [fam for fam, pat in _MIXED_UNIT_FAMS_V342 if pat.search(joined)]
+            # Ignore benign single-concept "log2 fold change" which matches both LOG2FC and FOLD
+            if "LOG2FC" in fams_hit and "FOLD" in fams_hit and not re.search(r"(?i)(?<!log2\s)(?<!log\s)\bfold\b", joined):
+                fams_hit = [f for f in fams_hit if f != "FOLD"]
+            if len(fams_hit) >= 2 and (len(fams_hit) >= 3 or "HR" in fams_hit or ("LOG2FC" in fams_hit and "PCT" in fams_hit)):
+                seen_mixed_ln.add(ln)
+                findings.append(
+                    {
+                        "rule_code": "MIXED_UNIT_SINGLE_AXIS",
+                        "severity": "CRITICAL",
+                        "line": ln,
+                        "file": fname,
+                        "detail": (
+                            f"Line {ln} {fn_name}() mixes incompatible statistical/physical units {fams_hit} on a single axis: '{joined[:120]}'."
                         ),
                     }
                 )

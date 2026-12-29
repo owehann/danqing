@@ -92,12 +92,17 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Permit Rank-2 bijective Red+Green -> Magenta+Green remapping on verified 2-channel darkfield micrographs",
     )
 
-    p_lay = sub.add_parser("compile-layout", help="Compile multiple panels into a Layout-Gated multi-panel figure")
-    p_lay.add_argument("panel_paths", nargs="+", help="Ordered panel files (.pdf, .svg, .png, .tif)")
+    p_lay = sub.add_parser("compile-layout", help="Compile multiple panels into a Layout-Gated multi-panel figure or compile a coordinate-free FigureSpec")
+    p_lay.add_argument("panel_paths", nargs="*", help="Ordered panel files (.pdf, .svg, .png, .tif)")
     p_lay.add_argument("-o", "--output", required=True, dest="output_path", help="Destination .pdf, .svg, or .typ file")
     p_lay.add_argument("--journal", default="nature_double", help="Journal preset (default: nature_double)")
     p_lay.add_argument("--layout-mode", default="auto_bento", choices=["auto_bento", "uniform_grid"])
     p_lay.add_argument("--backend", default="pdf", choices=["pdf", "typst"], help="Rendering backend (pdf or optional typst adapter)")
+    p_lay.add_argument("--figure-spec", default="", dest="figure_spec", help="Path to coordinate-free danqing.figure_spec.v1.0 JSON")
+    p_lay.add_argument("--theme", default="nature_ml", help="FigureSpec publication theme (nature_ml, cell_bio, neurips_clean, danqing_mineral)")
+    p_lay.add_argument("--style-dna", default="", dest="style_dna", help="Optional ReferenceStyleDNA JSON or reference image path")
+    p_lay.add_argument("--png-out", default="", dest="png_out", help="Optional 300-DPI raster PNG output path when using --figure-spec")
+    p_lay.add_argument("--mode", default="paper", choices=["paper", "ppt"], help="FigureSpec editorial mode (default: paper)")
     p_lay.add_argument("--no-cert", action="store_true")
 
     p_tbl = sub.add_parser("audit-table", help="Audit a published table (GRIM, k-item Analytic-GRIMMER, SPRITE, Bhatia-Davis, statcheck)")
@@ -178,6 +183,11 @@ def _build_parser() -> argparse.ArgumentParser:
     p_rec_cat.add_argument("--mode", default="paper", choices=["paper", "ppt"], help="Target mode for recommendation (default: paper)")
     p_rec_cat.add_argument("--deliverable-profile", default="", dest="deliverable_profile", help="Optional P1-P5 deliverable profile")
     p_rec_cat.add_argument("--top-k", type=int, default=6, dest="top_k", help="Number of recommended recipes to return (default: 6)")
+    p_rec_cat.add_argument("--reference-gallery", default="", dest="reference_gallery", help="External reference gallery root or manifest JSON (or 'builtin')")
+    p_rec_cat.add_argument("--prefer", action="append", default=[], dest="prefer", metavar="CANDIDATE_ID=ACTION", help="Record preference action (like, reject, select, global_like, global_reject)")
+    p_rec_cat.add_argument("--prefs-file", default="", dest="prefs_file", help="Path to persistent danqing.visual_preferences.v1.0 JSON store")
+    p_rec_cat.add_argument("--extract-style-dna", nargs="+", default=None, dest="extract_style_dna", help="Extract OKLCH ReferenceStyleDNA from 1-3 reference image paths")
+    p_rec_cat.add_argument("--export-bundle", default="", dest="export_bundle", help="Export sanitized danqing.reference_bundle.v1.0 JSON to path")
     p_rec_cat.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
 
     p_plot = sub.add_parser("plot", help="Render a publication-grade figure directly from CSV, TSV, XLSX, or Parquet data")
@@ -300,6 +310,33 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     if ns.command == "compile-layout":
+        if ns.figure_spec:
+            from .figure_spec import compile_figure_spec
+            from .reference_mimic import extract_reference_style_dna
+
+            spec_p = Path(ns.figure_spec).expanduser().resolve()
+            spec_obj = json.loads(spec_p.read_text(encoding="utf-8"))
+            dna_obj = None
+            if ns.style_dna:
+                dna_p = Path(ns.style_dna).expanduser().resolve()
+                if dna_p.suffix.lower() == ".json":
+                    dna_obj = json.loads(dna_p.read_text(encoding="utf-8"))
+                else:
+                    dna_obj = extract_reference_style_dna([dna_p])
+            res = compile_figure_spec(
+                spec_obj,
+                ns.output_path,
+                output_png_path=ns.png_out or None,
+                theme=ns.theme,
+                style_dna=dna_obj,
+                mode=ns.mode,
+            )
+            print(json.dumps(res, ensure_ascii=False, indent=2))
+            return 0 if res.get("strict_passed", False) else 1
+
+        if not ns.panel_paths:
+            parser.error("compile-layout requires either panel_paths or --figure-spec")
+
         res = execute_tool(
             "danqing_compile_layout",
             {
@@ -563,6 +600,80 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if ns.command == "recipes":
         rdir = get_recipes_dir()
+        if any(
+            [
+                bool(getattr(ns, "reference_gallery", "")),
+                bool(getattr(ns, "prefer", None)),
+                bool(getattr(ns, "extract_style_dna", None)),
+                bool(getattr(ns, "export_bundle", "")),
+            ]
+        ):
+            from .reference_mimic import (
+                PreferenceStore,
+                export_reference_bundle,
+                extract_reference_style_dna,
+                load_reference_gallery_index,
+                query_reference_candidates,
+            )
+
+            prefs_path = ns.prefs_file or None
+            store = PreferenceStore(prefs_path).load()
+            recorded_events: list[dict] = []
+            for pref_spec in ns.prefer or []:
+                sep = "=" if "=" in pref_spec else (":" if ":" in pref_spec else "")
+                if not sep:
+                    msg = f"Invalid --prefer entry {pref_spec!r}; expected CANDIDATE_ID=ACTION"
+                    print(json.dumps({"ok": False, "detail": msg}) if ns.json else msg, file=sys.stderr)
+                    return 1
+                cid_raw, act_raw = pref_spec.split(sep, 1)
+                recorded_events.append(store.record_preference(cid_raw.strip(), act_raw.strip()))
+
+            dna_obj = None
+            if ns.extract_style_dna:
+                dna_obj = extract_reference_style_dna(ns.extract_style_dna)
+                store.register_style_dna(dna_obj)
+
+            if prefs_path and (recorded_events or dna_obj is not None):
+                store.save()
+
+            gal_arg = ns.reference_gallery.strip()
+            gal_root = None if gal_arg in ("", "auto", "builtin") else gal_arg
+            gal_idx = load_reference_gallery_index(gal_root, include_builtin_recipes=True)
+            matched = query_reference_candidates(
+                gal_idx,
+                plot_type=ns.category,
+                query=ns.intent,
+                preferences=store,
+                top_k=ns.top_k,
+            )
+            bundle = None
+            if ns.export_bundle:
+                bundle = export_reference_bundle(
+                    matched,
+                    style_dna=dna_obj,
+                    output_path=ns.export_bundle,
+                )
+
+            payload = {
+                "sources": gal_idx["sources"],
+                "candidate_count": len(matched),
+                "candidates": matched,
+                "recorded_preferences": recorded_events,
+                "style_dna": dna_obj.to_dict() if dna_obj is not None else None,
+                "bundle": bundle,
+            }
+            if ns.json:
+                print(json.dumps(payload, ensure_ascii=False, indent=2))
+            else:
+                print(f"Reference Gallery ({len(matched)} candidates; sources={', '.join(gal_idx['sources'])})")
+                for c in matched:
+                    print(f"  - {c['candidate_id']:40s} [{c['plot_type']:12s}] score={c.get('total_score', 0.0)}")
+                if dna_obj is not None:
+                    print(f"  StyleDNA: {dna_obj.style_id} | palette={dna_obj.matched_palette_id} | whitespace={dna_obj.whitespace_ratio:.2%}")
+                if bundle is not None:
+                    print(f"  Bundle exported: {ns.export_bundle} (sha256={bundle['bundle_sha256'][:12]})")
+            return 0
+
         if getattr(ns, "check_ids", None):
             from .recipe_router import validate_recipe_ids
 
