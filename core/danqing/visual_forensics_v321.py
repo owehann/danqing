@@ -191,7 +191,11 @@ def _read_table(fp: Path, max_rows: int = 2000) -> tuple[list[str], list[dict[st
     delim = "\t" if fp.suffix.lower() == ".tsv" else ","
     try:
         with fp.open("r", encoding="utf-8", errors="replace", newline="") as fh:
-            rdr = csv.DictReader(fh, delimiter=delim)
+            # v3.7.0 (T-FP-03 / DANQING-003): Skip leading '#' comment headers and blank lines
+            data_lines = [ln for ln in fh if ln.strip() and not ln.lstrip().startswith("#")]
+            if not data_lines:
+                return [], []
+            rdr = csv.DictReader(data_lines, delimiter=delim)
             fields = [str(f) for f in (rdr.fieldnames or []) if f]
             rows: list[dict[str, str]] = []
             for i, row in enumerate(rdr):
@@ -1157,61 +1161,169 @@ def audit_script_v321_semantics(
                         }
                     )
 
-    # C) ZERO_SAMPLE_CATEGORY_KEY_MISMATCH: script category dict/list key matches 0 rows in referenced CSV while sibling CSV class is unmatched
+    # C) ZERO_SAMPLE_CATEGORY_KEY_MISMATCH (v3.7.0 T-FP-03 / DANQING-003 fix):
+    #    Bind DataFrame LHS variable names from pd.read_*() calls strictly to AST indexing/filtering/mapping
+    #    referencing that variable, and exempt display-label remapping dicts & fallback cleaners (e.g. clean_h()).
+    df_var_tables: dict[str, tuple[Path, list[str], list[dict[str, str]]]] = {}
+    for nd in ast.walk(tree):
+        if isinstance(nd, ast.Assign) and len(nd.targets) == 1 and isinstance(nd.targets[0], ast.Name):
+            lhs_var = nd.targets[0].id
+            rhs_txt = ast.unparse(nd.value) if hasattr(ast, "unparse") else ""
+            if any(tok in rhs_txt for tok in ("read_csv", "read_table", "read_excel", "read_parquet")):
+                for rel_k, t_tuple in loaded_tables.items():
+                    if t_tuple[0].name in rhs_txt or rel_k in rhs_txt:
+                        df_var_tables[lhs_var] = t_tuple
+                        break
+
+    # Collect (collection_name, var_name, col_name) pairs actually used for filtering/mapping/lookup
+    coll_df_bindings: dict[str, set[tuple[str, str]]] = {}
+    for nd in ast.walk(tree):
+        # df[col].isin(COLL) or df[col].map(COLL) or df[col].replace(COLL)
+        if isinstance(nd, ast.Call) and isinstance(nd.func, ast.Attribute) and nd.func.attr in {"isin", "map", "replace"}:
+            if not nd.args or not isinstance(nd.args[0], ast.Name) or nd.args[0].id not in class_collections:
+                continue
+            coll_nm = nd.args[0].id
+            recv = nd.func.value
+            if isinstance(recv, ast.Subscript) and isinstance(recv.value, ast.Name) and isinstance(recv.slice, ast.Constant) and isinstance(recv.slice.value, str):
+                coll_df_bindings.setdefault(coll_nm, set()).add((recv.value.id, recv.slice.value))
+        # df.loc[df[col] == key] or COLL[row[col]]
+        elif isinstance(nd, ast.Subscript) and isinstance(nd.value, ast.Name) and nd.value.id in class_collections:
+            if isinstance(nd.slice, ast.Subscript) and isinstance(nd.slice.slice, ast.Constant) and isinstance(nd.slice.slice.value, str):
+                var_base = nd.slice.value.id if isinstance(nd.slice.value, ast.Name) else ""
+                if var_base:
+                    coll_df_bindings.setdefault(nd.value.id, set()).add((var_base, nd.slice.slice.value))
+
+    # Identify helper/display-label collections to exempt (e.g. hex palettes are ok for lookup,
+    # pure string->string display label renamers and fallback functions like clean_h() are exempt).
+    display_label_colls: set[str] = set()
+    for nd in ast.walk(tree):
+        if isinstance(nd, ast.Assign) and len(nd.targets) == 1 and isinstance(nd.targets[0], ast.Name):
+            vn = nd.targets[0].id
+            if vn in class_collections and vn not in palette_dicts:
+                if re.search(r"(?i)(?:label|display|alias|rename|pretty|short_name|title|clean_)", vn):
+                    display_label_colls.add(vn)
+                elif isinstance(nd.value, ast.Dict):
+                    vals_s = [
+                        v.value for v in nd.value.values if isinstance(v, ast.Constant) and isinstance(v.value, str)
+                    ]
+                    if vals_s and all(not hex_pat_v362.match(vs) for vs in vals_s):
+                        # Likely a display-label mapping dict (not a palette dict)
+                        display_label_colls.add(vn)
+    # Functions performing fallback string cleaning (e.g. def clean_h(...)) exempt collections referenced inside them
+    fallback_cleaner_colls: set[str] = set()
+    for nd in ast.walk(tree):
+        if isinstance(nd, (ast.FunctionDef, ast.AsyncFunctionDef)) and re.search(r"(?i)(?:clean|norm|canon|map_label|fallback)", nd.name):
+            for sub in ast.walk(nd):
+                if isinstance(sub, ast.Name) and sub.id in class_collections:
+                    fallback_cleaner_colls.add(sub.id)
+
     if loaded_tables and class_collections:
         seen_cat_mm: set[tuple[str, str]] = set()
-        unique_loaded = {str(fp): (fp, flds, rws) for fp, flds, rws in loaded_tables.values()}
-        for _fp_s, (fp_t, flds_t, rws_t) in unique_loaded.items():
-            for col_t in flds_t:
+        for coll_nm, (coll_ln, coll_keys) in class_collections.items():
+            if coll_nm in display_label_colls or coll_nm in fallback_cleaner_colls:
+                continue
+            coll_set = set(coll_keys)
+            # Build strictly bound (table, col) candidates for this collection
+            bound_targets: list[tuple[Path, str, list[dict[str, str]]]] = []
+            for df_v, col_v in sorted(coll_df_bindings.get(coll_nm, set())):
+                if df_v in df_var_tables:
+                    fp_t, flds_t, rws_t = df_var_tables[df_v]
+                    if col_v in flds_t:
+                        bound_targets.append((fp_t, col_v, rws_t))
+            # If the collection has zero explicit DataFrame bindings, avoid Cartesian products:
+            # only allow fallback if EXACTLY ONE loaded (table, col) uniquely overlaps >=2 keys of this collection
+            # and the column has 2..30 distinct values (preserves R33 GLUL_CLASSES catch while eliminating T-FP-03 15/15 FPs).
+            if not bound_targets:
+                unique_loaded = {str(fp): (fp, flds, rws) for fp, flds, rws in loaded_tables.values()}
+                if len(unique_loaded) == 1 and coll_nm not in df_var_tables:
+                    fp_t, flds_t, rws_t = next(iter(unique_loaded.values()))
+                    for col_t in flds_t:
+                        if f'"{col_t}"' in src or f"'{col_t}'" in src:
+                            bound_targets.append((fp_t, col_t, rws_t))
+                elif (
+                    coll_nm not in df_var_tables
+                    and coll_nm not in palette_dicts
+                    and re.search(r"(?i)(?:class|order|tier|strata|group|cohort|arm|type)", coll_nm)
+                    and not re.search(r"(?i)(?:pick|lbl|label|ann|spec|callout|offset|pos|coord|xy|cfg|highlight|note|text)", coll_nm)
+                ):
+                    uniq_cands: list[tuple[Path, str, list[dict[str, str]]]] = []
+                    for _fp_s, (fp_t, flds_t, rws_t) in unique_loaded.items():
+                        for col_t in flds_t:
+                            vals_c = {str(r.get(col_t) or "").strip() for r in rws_t if str(r.get(col_t) or "").strip()}
+                            if 2 <= len(vals_c) <= 30 and len(coll_set & vals_c) >= 2:
+                                uniq_cands.append((fp_t, col_t, rws_t))
+                    if len(uniq_cands) == 1:
+                        bound_targets = uniq_cands
+
+            for fp_t, col_t, rws_t in bound_targets:
                 vals_t = {str(r.get(col_t) or "").strip() for r in rws_t if str(r.get(col_t) or "").strip()}
                 if not (2 <= len(vals_t) <= 30):
                     continue
-                for coll_nm, (coll_ln, coll_keys) in class_collections.items():
-                    coll_set = set(coll_keys)
-                    exact_hits = coll_set & vals_t
-                    if len(exact_hits) < 2:
-                        continue
-                    unmatched_csv = sorted(vals_t - coll_set)
-                    zero_script_keys = sorted(coll_set - vals_t)
-                    if not unmatched_csv or not zero_script_keys:
-                        continue
-                    for u_csv in unmatched_csv:
-                        u_toks = {t for t in re.split(r"[^a-z0-9]+", u_csv.lower()) if len(t) >= 3}
-                        for z_key in zero_script_keys:
-                            z_toks = {t for t in re.split(r"[^a-z0-9]+", z_key.lower()) if len(t) >= 3}
-                            if not u_toks or not z_toks:
-                                continue
-                            ov = len(u_toks & z_toks) / float(max(1, min(len(u_toks), len(z_toks))))
-                            if ov >= 0.50 and (coll_nm, u_csv) not in seen_cat_mm:
-                                seen_cat_mm.add((coll_nm, u_csv))
-                                findings.append(
-                                    {
-                                        "rule_code": "ZERO_SAMPLE_CATEGORY_KEY_MISMATCH",
-                                        "severity": "CRITICAL",
-                                        "line": coll_ln,
-                                        "file": fname,
-                                        "table": fp_t.name,
-                                        "column": col_t,
-                                        "detail": (
-                                            f"Category map '{coll_nm}' looks up {z_key!r} (0 matching rows in "
-                                            f"'{fp_t.name}:{col_t}'), silently dropping real category {u_csv!r}."
-                                        ),
-                                    }
-                                )
-                                break
+                exact_hits = coll_set & vals_t
+                if len(exact_hits) < 2:
+                    continue
+                unmatched_csv = sorted(vals_t - coll_set)
+                zero_script_keys = sorted(coll_set - vals_t)
+                if not unmatched_csv or not zero_script_keys:
+                    continue
+                for u_csv in unmatched_csv:
+                    u_toks = {t for t in re.split(r"[^a-z0-9]+", u_csv.lower()) if len(t) >= 3}
+                    for z_key in zero_script_keys:
+                        z_toks = {t for t in re.split(r"[^a-z0-9]+", z_key.lower()) if len(t) >= 3}
+                        if not u_toks or not z_toks:
+                            continue
+                        ov = len(u_toks & z_toks) / float(max(1, min(len(u_toks), len(z_toks))))
+                        if ov >= 0.50 and (coll_nm, u_csv) not in seen_cat_mm:
+                            seen_cat_mm.add((coll_nm, u_csv))
+                            findings.append(
+                                {
+                                    "rule_code": "ZERO_SAMPLE_CATEGORY_KEY_MISMATCH",
+                                    "severity": "CRITICAL",
+                                    "line": coll_ln,
+                                    "file": fname,
+                                    "table": fp_t.name,
+                                    "column": col_t,
+                                    "detail": (
+                                        f"Category map '{coll_nm}' looks up {z_key!r} (0 matching rows in "
+                                        f"'{fp_t.name}:{col_t}'), silently dropping real category {u_csv!r}."
+                                    ),
+                                }
+                            )
+                            break
 
-    # D) FDR_LABEL_WITHOUT_PASSING_FDR_DATA: figure asserts FDR<0.05 while upstream table has 0 FDR cols or 0 rows < 0.05
+    # D) FDR_LABEL_WITHOUT_PASSING_FDR_DATA (v3.7.0 T-FP-04 / DANQING-004 fix):
+    #    Check union of tables in scope, recognize Abs_BH_WithinLineage, exempt 0/N, 0 DEGs, and `if *.any():` guarded branches!
     _fdr_claim_rx = re.compile(r"(?i)(?:\b(?:bh[-_\s]?)?fdr|\bq)\s*[<≤]\s*0\.05\b")
-    _fdr_neg_rx = re.compile(r"(?i)(?:\b0\s*/\s*\d+\b|\bnone\b|\bno\s+(?:pair|gene|feature|hit|row)s?\s+(?:pass|reach)|nominal|exploratory|≥\s*0\.05|>=\s*0\.05)")
-    _fdr_col_rx_v362 = re.compile(r"(?i)(?:^|_)(?:fdr|bh_fdr|fdr_bh|padj|p_adj|adj_p|q_?val(?:ue)?|bonferroni|holm)(?:$|_)")
+    _fdr_neg_rx = re.compile(
+        r"(?i)(?:\b0\s*/\s*\d+\b|\b0\s+(?:degs?|genes?|pairs?|hits?|features?|rows?|significant)\b|"
+        r"\bnone\b|\bno\s+(?:pair|gene|feature|hit|row|deg)s?\s+(?:pass|reach)|nominal|exploratory|≥\s*0\.05|>=\s*0\.05)"
+    )
+    _fdr_col_rx_v362 = re.compile(
+        r"(?i)(?:^|_)(?:fdr|bh_fdr|fdr_bh|bh_(?:within|global|adj|corr)\w*|padj|p_adj|adj_p|q_?val(?:ue)?|bonferroni|holm)(?:$|_)"
+    )
     _raw_p_col_rx_v362 = re.compile(r"(?i)(?:^|_)(?:p|pval|p_val|p_value|perm_?p|blockperm|wilcox_p|mwu_p|cox_p)(?:$|_)")
+
+    # Lines guarded inside `if <expr>.any():` blocks
+    any_guarded_lines: set[int] = set()
+    for nd in ast.walk(tree):
+        if isinstance(nd, ast.If):
+            test_src = ast.unparse(nd.test) if hasattr(ast, "unparse") else ""
+            if ".any(" in test_src or "np.any(" in test_src:
+                for body_n in nd.body:
+                    s_b = getattr(body_n, "lineno", 0)
+                    e_b = getattr(body_n, "end_lineno", s_b) or s_b
+                    any_guarded_lines.update(range(s_b, e_b + 1))
+
     if loaded_tables:
         seen_fdr_lbl: set[tuple[str, str]] = set()
         for sc_name, sc_node, s_ln, e_ln, sc_txt in scopes:
             sc_fdr_hits = [
                 (ln_s, txt_s)
                 for ln_s, txt_s in plot_strings
-                if s_ln <= ln_s <= e_ln and _fdr_claim_rx.search(txt_s) and not _fdr_neg_rx.search(txt_s)
+                if s_ln <= ln_s <= e_ln
+                and ln_s not in any_guarded_lines
+                and _fdr_claim_rx.search(txt_s)
+                and not _fdr_neg_rx.search(txt_s)
             ]
             if not sc_fdr_hits:
                 continue
@@ -1222,14 +1334,50 @@ def audit_script_v321_semantics(
             ]
             if not sc_tables:
                 continue
-            # Deduplicate by path
+            # Deduplicate by path & evaluate UNION of tables read in this scope
             sc_tables_u = list({str(x[0]): x for x in sc_tables}.values())
+            union_fdr_cols: list[tuple[Path, str, list[dict[str, str]]]] = []
+            union_raw_cols: list[tuple[Path, str]] = []
             for fp_t, flds_t, rws_t in sc_tables_u:
-                fdr_cols_t = [c for c in flds_t if _fdr_col_rx_v362.search(c) and not re.match(r"(?i)^(?:n|num|count|pass|sig)_", c)]
-                raw_cols_t = [c for c in flds_t if _raw_p_col_rx_v362.search(c) and c not in fdr_cols_t]
-                ln_hit, txt_hit = sc_fdr_hits[0]
-                if not fdr_cols_t and raw_cols_t:
-                    k_f = (sc_name, fp_t.name)
+                fc_t = [c for c in flds_t if _fdr_col_rx_v362.search(c) and not re.match(r"(?i)^(?:n|num|count|pass|sig)_", c)]
+                rc_t = [c for c in flds_t if _raw_p_col_rx_v362.search(c) and c not in fc_t]
+                for c in fc_t:
+                    union_fdr_cols.append((fp_t, c, rws_t))
+                for c in rc_t:
+                    union_raw_cols.append((fp_t, c))
+
+            ln_hit, txt_hit = sc_fdr_hits[0]
+            tbl_names_label = ",".join(fp_t.name for fp_t, _, _ in sc_tables_u[:3])
+            if not union_fdr_cols and union_raw_cols:
+                k_f = (sc_name, tbl_names_label)
+                if k_f not in seen_fdr_lbl:
+                    seen_fdr_lbl.add(k_f)
+                    findings.append(
+                        {
+                            "rule_code": "FDR_LABEL_WITHOUT_PASSING_FDR_DATA",
+                            "severity": "CRITICAL",
+                            "line": ln_hit,
+                            "file": fname,
+                            "table": tbl_names_label,
+                            "detail": (
+                                f"Scope '{sc_name}' labels {txt_hit[:60]!r} with 'FDR<0.05', but union of upstream tables "
+                                f"[{tbl_names_label}] has ZERO FDR/adjusted-p columns (only raw/perm p columns {[c for _, c in union_raw_cols][:3]})."
+                            ),
+                        }
+                    )
+            elif union_fdr_cols:
+                fdr_vals_all: list[float] = []
+                for _fp_t, fc, rws_t in union_fdr_cols:
+                    for rw in rws_t:
+                        raw_v = rw.get(fc)
+                        try:
+                            fv = float(raw_v)  # type: ignore[arg-type]
+                            if math.isfinite(fv) and 0.0 <= fv <= 1.0:
+                                fdr_vals_all.append(fv)
+                        except (TypeError, ValueError):
+                            pass
+                if fdr_vals_all and min(fdr_vals_all) >= 0.05:
+                    k_f = (sc_name, tbl_names_label)
                     if k_f not in seen_fdr_lbl:
                         seen_fdr_lbl.add(k_f)
                         findings.append(
@@ -1238,43 +1386,17 @@ def audit_script_v321_semantics(
                                 "severity": "CRITICAL",
                                 "line": ln_hit,
                                 "file": fname,
-                                "table": fp_t.name,
+                                "table": tbl_names_label,
+                                "min_fdr": round(min(fdr_vals_all), 6),
                                 "detail": (
-                                    f"Scope '{sc_name}' labels {txt_hit[:60]!r} with 'FDR<0.05', but upstream table "
-                                    f"'{fp_t.name}' has ZERO FDR/adjusted-p columns (only raw/perm p columns {raw_cols_t[:3]})."
+                                    f"Scope '{sc_name}' labels {txt_hit[:60]!r} with 'FDR<0.05', but 0/{len(fdr_vals_all)} "
+                                    f"values across [{tbl_names_label}] pass FDR<0.05 (min={min(fdr_vals_all):.6f})."
                                 ),
                             }
                         )
-                elif fdr_cols_t:
-                    # Check if ANY row across all FDR columns actually passes < 0.05
-                    fdr_vals_all: list[float] = []
-                    for fc in fdr_cols_t:
-                        for rw in rws_t:
-                            raw_v = rw.get(fc)
-                            try:
-                                fv = float(raw_v)  # type: ignore[arg-type]
-                                if math.isfinite(fv) and 0.0 <= fv <= 1.0:
-                                    fdr_vals_all.append(fv)
-                            except (TypeError, ValueError):
-                                pass
-                    if fdr_vals_all and min(fdr_vals_all) >= 0.05:
-                        k_f = (sc_name, fp_t.name)
-                        if k_f not in seen_fdr_lbl:
-                            seen_fdr_lbl.add(k_f)
-                            findings.append(
-                                {
-                                    "rule_code": "FDR_LABEL_WITHOUT_PASSING_FDR_DATA",
-                                    "severity": "CRITICAL",
-                                    "line": ln_hit,
-                                    "file": fname,
-                                    "table": fp_t.name,
-                                    "min_fdr": round(min(fdr_vals_all), 6),
-                                    "detail": (
-                                        f"Scope '{sc_name}' labels {txt_hit[:60]!r} with 'FDR<0.05', but 0/{len(fdr_vals_all)} "
-                                        f"values in '{fp_t.name}' pass FDR<0.05 (min={min(fdr_vals_all):.6f})."
-                                    ),
-                                }
-                            )
+
+    # v3.7.0 (BS-09 & BS-12): SOLID_MARKER_ON_NON_FDR_Q, LEGEND_MARKER_SHAPE_PARITY, GROUP_HEADER_ENTITY_TAXONOMY_MISMATCH
+    findings.extend(_audit_v370_marker_and_taxonomy_blindspots(src, tree, fname, loaded_tables))
 
     # v3.4.2 R26+R27 Iron-Law Checks: BARE_SAVEFIG_WITHOUT_VERIFIED, UNCENTERED_DIVERGING_HEATMAP_NORM, MIXED_UNIT_SINGLE_AXIS
     findings.extend(audit_script_v342_r27_iron_laws(src, tree, script_path, allow_bare_savefig=allow_bare_savefig))
@@ -1436,10 +1558,24 @@ def audit_script_v342_r27_iron_laws(
             if not isinstance(expr, ast.Call):
                 return False
             if isinstance(expr.func, ast.Attribute) and expr.func.attr == "clip":
-                return True
-            if isinstance(expr.func, ast.Name) and expr.func.id == "clip":
-                return True
-            return False
+                pass
+            elif isinstance(expr.func, ast.Name) and expr.func.id == "clip":
+                pass
+            else:
+                return False
+            # v3.7.0 (DANQING-006): Exempt natural probability/weight [0, 1] closed-interval clipping
+            num_bounds: list[float] = []
+            for a_idx in (1, 2) if len(expr.args) >= 3 else ((0, 1) if len(expr.args) == 2 else ()):
+                a_nd = expr.args[a_idx]
+                if isinstance(a_nd, ast.Constant) and isinstance(a_nd.value, (int, float)) and not isinstance(a_nd.value, bool):
+                    num_bounds.append(float(a_nd.value))
+            if not num_bounds:
+                for kw in expr.keywords:
+                    if kw.arg in {"a_min", "a_max", "lower", "upper"} and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, (int, float)):
+                        num_bounds.append(float(kw.value.value))
+            if len(num_bounds) == 2 and abs(num_bounds[0] - 0.0) <= 1e-12 and abs(num_bounds[1] - 1.0) <= 1e-12:
+                return False
+            return True
 
         func_scopes_clip: list[ast.AST] = [
             nd for nd in ast.walk(tree) if isinstance(nd, (ast.FunctionDef, ast.AsyncFunctionDef))
@@ -1498,6 +1634,114 @@ def audit_script_v342_r27_iron_laws(
                 )
 
     return findings
+
+
+def _audit_v370_marker_and_taxonomy_blindspots(
+    src: str,
+    tree: ast.AST,
+    fname: str,
+    loaded_tables: dict[str, tuple[Path, list[str], list[dict[str, str]]]],
+) -> list[dict[str, Any]]:
+    """v3.7.0 BS-09 & BS-12: SOLID_MARKER_ON_NON_FDR_Q, LEGEND_MARKER_SHAPE_PARITY, GROUP_HEADER_ENTITY_TAXONOMY_MISMATCH."""
+    out: list[dict[str, Any]] = []
+
+    # 1. SOLID_MARKER_ON_NON_FDR_Q: solid marker drawn for q >= 0.05 without raw P / nominal legend disclosure
+    has_raw_p_disclosure = bool(re.search(r"(?i)(?:raw\s*p\s*<\s*0\.05|nominal\s*p\s*<\s*0\.05|unadjusted\s*p)", src))
+    for nd in ast.walk(tree):
+        if isinstance(nd, ast.Call):
+            fn = nd.func.attr if isinstance(nd.func, ast.Attribute) else (nd.func.id if isinstance(nd.func, ast.Name) else "")
+            if fn in {"scatter", "plot", "Line2D"}:
+                kw_map = {kw.arg: kw.value for kw in nd.keywords if kw.arg}
+                lbl_s = kw_map["label"].value if ("label" in kw_map and isinstance(kw_map["label"], ast.Constant) and isinstance(kw_map["label"].value, str)) else ""
+                fc_s = kw_map["facecolor"].value if ("facecolor" in kw_map and isinstance(kw_map["facecolor"], ast.Constant) and isinstance(kw_map["facecolor"].value, str)) else (
+                    kw_map["color"].value if ("color" in kw_map and isinstance(kw_map["color"], ast.Constant) and isinstance(kw_map["color"].value, str)) else ""
+                )
+                if lbl_s and re.search(r"(?i)\bq\s*(?:=|≥|>=)\s*(0?\.\d+)", lbl_s):
+                    m_q = re.search(r"(?i)\bq\s*(?:=|≥|>=)\s*(0?\.\d+)", lbl_s)
+                    if m_q and float(m_q.group(1)) >= 0.05 and fc_s.lower() not in {"none", "white", "#ffffff"} and not has_raw_p_disclosure:
+                        out.append(
+                            {
+                                "rule_code": "SOLID_MARKER_ON_NON_FDR_Q",
+                                "severity": "HIGH",
+                                "line": getattr(nd, "lineno", 1),
+                                "file": fname,
+                                "detail": (
+                                    f"Solid/filled marker labeled '{lbl_s[:60]}' (q >= 0.05) lacks explicit "
+                                    "'raw P < 0.05' / 'nominal' legend rule disclosure."
+                                ),
+                            }
+                        )
+
+    # 2. LEGEND_MARKER_SHAPE_PARITY: series scatter/plot marker differs from Line2D legend handle for same label
+    series_markers: dict[str, tuple[str, int]] = {}
+    legend_markers: dict[str, tuple[str, int]] = {}
+    for nd in ast.walk(tree):
+        if not isinstance(nd, ast.Call):
+            continue
+        fn = nd.func.attr if isinstance(nd.func, ast.Attribute) else (nd.func.id if isinstance(nd.func, ast.Name) else "")
+        kw_map = {kw.arg: kw.value for kw in nd.keywords if kw.arg}
+        if "label" in kw_map and "marker" in kw_map and isinstance(kw_map["label"], ast.Constant) and isinstance(kw_map["marker"], ast.Constant):
+            lbl = str(kw_map["label"].value).strip()
+            mk = str(kw_map["marker"].value).strip()
+            if not lbl or not mk:
+                continue
+            if fn in {"scatter", "plot"}:
+                series_markers.setdefault(lbl, (mk, getattr(nd, "lineno", 1)))
+            elif fn == "Line2D":
+                legend_markers.setdefault(lbl, (mk, getattr(nd, "lineno", 1)))
+    for lbl, (smk, sln) in series_markers.items():
+        if lbl in legend_markers and legend_markers[lbl][0] != smk:
+            out.append(
+                {
+                    "rule_code": "LEGEND_MARKER_SHAPE_PARITY",
+                    "severity": "HIGH",
+                    "line": sln,
+                    "file": fname,
+                    "label": lbl,
+                    "detail": (
+                        f"Series '{lbl}' plotted with marker={smk!r} but Line2D legend handle uses "
+                        f"marker={legend_markers[lbl][0]!r}."
+                    ),
+                }
+            )
+
+    # 3. GROUP_HEADER_ENTITY_TAXONOMY_MISMATCH (e.g. HCC accession GSE287319 placed under 'PDAC / NSCLC / CRC / HN')
+    non_hcc_hdr_re = re.compile(r"(?i)\b(?:non[- ]?hcc|non[- ]?liver|pdac\s*/\s*nsclc|nsclc\s*/\s*crc)\b")
+    hcc_tax_re = re.compile(r"(?i)\b(?:hcc|lihc|hepatocellular|liver\s+cancer)\b")
+    if loaded_tables and non_hcc_hdr_re.search(src):
+        hcc_accs: set[str] = set()
+        for fp_t, flds_t, rws_t in {str(v[0]): v for v in loaded_tables.values()}.values():
+            ct_col = next((c for c in flds_t if re.search(r"(?i)cancer_?type|tumor_?type|indication|cohort_?type", c)), None)
+            acc_col = next((c for c in flds_t if re.search(r"(?i)accession|dataset|gse|cohort_?id", c)), None)
+            if not ct_col:
+                continue
+            for rw in rws_t:
+                ct_val = str(rw.get(ct_col) or "")
+                if hcc_tax_re.search(ct_val):
+                    raw_id = str(rw.get(acc_col) or "") if acc_col else " ".join(rw.values())
+                    for m_g in re.finditer(r"\b(?:GSE\d{4,}|EGAS\d+|ZENODO\d+)\b", raw_id, re.I):
+                        hcc_accs.add(m_g.group(0).upper())
+        if hcc_accs:
+            for ln_no, raw_ln in enumerate(src.splitlines(), 1):
+                if non_hcc_hdr_re.search(raw_ln):
+                    win = "\n".join(src.splitlines()[max(0, ln_no - 3) : min(len(src.splitlines()), ln_no + 15)])
+                    for acc in sorted(hcc_accs):
+                        if acc in win.upper():
+                            out.append(
+                                {
+                                    "rule_code": "GROUP_HEADER_ENTITY_TAXONOMY_MISMATCH",
+                                    "severity": "CRITICAL",
+                                    "line": ln_no,
+                                    "file": fname,
+                                    "accession": acc,
+                                    "detail": (
+                                        f"Line {ln_no} groups HCC accession '{acc}' (source Cancer_Type indicates HCC/liver) "
+                                        "under a non-HCC/non-liver group header."
+                                    ),
+                                }
+                            )
+                            break
+    return out
 
 
 def audit_cross_script_cutpoint_switches(scripts: Sequence[str | Path]) -> list[dict[str, Any]]:

@@ -71,6 +71,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_insp.add_argument("--audit-images", action="store_true", help="Run P3-1 micrograph/blot duplication forensics")
     p_insp.add_argument("--all-pages", action="store_true", help="Scan all PDF pages during image duplication audit")
     p_insp.add_argument("--emit-defect-tickets", default="", dest="emit_defect_tickets", help="Write Contract E suite.defect_ticket.v1.1 JSON")
+    p_insp.add_argument("--emit-triad-findings", default="", dest="emit_triad_findings", help="Write unified triad.finding.v1 JSON")
     p_insp.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
 
     p_rec = sub.add_parser("recolor", help="Losslessly recolor a PDF/SVG figure + emit fidelity certificate")
@@ -141,7 +142,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_vis = sub.add_parser("audit-visual", help="Run P5 + v3.0 publication visual, typography & provenance gates")
     p_vis.add_argument("--scripts", nargs="*", default=[], help="Plotting scripts (.py, .R) to audit")
     p_vis.add_argument("--images", nargs="*", default=[], help="Raster images (.png, .tif, .jpg) to audit")
-    p_vis.add_argument("--figures-dir", default="", dest="figures_dir", help="Optional figures directory to enforce 100%% Danqing .canvas.json SHA-256 provenance")
+    p_vis.add_argument("--figures-dir", default="", dest="figures_dir", help="Figures directory (or comma-separated multi-dir list) to enforce 100%% Danqing .canvas.json SHA-256 provenance")
     p_vis.add_argument("--pptx", default="", dest="pptx_path", help="Optional .pptx deck path to ground target_width_in to real embedded widths and detect redundant inner titles")
     p_vis.add_argument("--target-width-in", type=float, default=None, help="Target layout width in inches (default: 9.2 or profile width)")
     p_vis.add_argument(
@@ -156,6 +157,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_vis.add_argument("--evidence-bundle", default="", dest="evidence_bundle", help="Optional read-only gewu evidence_bundle.json or domain_knowledge_context.json to verify grounding integrity")
     p_vis.add_argument("-o", "--output", default="", dest="output_path", help="Optional JSON report destination path")
     p_vis.add_argument("--emit-defect-tickets", default="", dest="emit_defect_tickets", help="Write Contract E suite.defect_ticket.v1.1 JSON")
+    p_vis.add_argument("--emit-triad-findings", default="", dest="emit_triad_findings", help="Write unified triad.finding.v1 JSON")
     p_vis.add_argument("--serial", action="store_true", help="Disable parallel plate/script auditing (debug mode)")
     p_vis.add_argument("--workers", type=int, default=0, help="Max parallel workers (0=auto)")
     p_vis.add_argument("--fail-on-anomaly", action="store_true", help="Exit non-zero when verdict is VISUAL-REJECTED")
@@ -237,6 +239,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--workers", type=int, default=0, help="Max parallel workers (0=auto)")
     p_sync.add_argument("--fail-on-anomaly", action="store_true", help="Exit non-zero when any slide diverges from its local plate")
     p_sync.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+
+    p_cvc = sub.add_parser("council-visual-check", help="Run V5-V7 visual checks and emit triad.seat_receipt.v2 JSON with visual_pixel_anchor")
+    p_cvc.add_argument("--input", required=True, dest="input_path", help="SVG/PNG figure file to inspect")
+    p_cvc.add_argument("--seat-id", default="V5", dest="seat_id", help="Triad seat ID (V5, V6, or V7)")
+    p_cvc.add_argument("--chunk-id", default="", dest="chunk_id", help="Surface manifest chunk ID")
+    p_cvc.add_argument("--bound-arrows-json", default="", dest="bound_arrows_json", help="Optional JSON list of bound arrow values for BS-08 audit")
+    p_cvc.add_argument("-o", "--output", default="", dest="output_path", help="Optional triad.seat_receipt.v2 output path")
+    p_cvc.add_argument("--json", action="store_true", help="Emit JSON output")
     return parser
 
 
@@ -278,6 +288,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             report=res,
             evidence_path=ns.file_path,
         )
+        if getattr(ns, "emit_triad_findings", ""):
+            from .triad_contract import emit_triad_findings
+
+            insp_findings = list(res.get("findings") or [])
+            diag_i = res.get("diagnostics") or {}
+            if diag_i.get("colorblind_deutan_safe") is False:
+                insp_findings.append(
+                    {
+                        "rule_code": "COLORBLIND_DEUTAN_UNSAFE",
+                        "severity": "HIGH",
+                        "file": str(ns.file_path),
+                        "detail": f"min_de2000_deutan={diag_i.get('min_de2000_deutan')}",
+                    }
+                )
+            emit_triad_findings(
+                ns.emit_triad_findings,
+                command="inspect",
+                raw_findings=insp_findings,
+                source_report_path=str(ns.file_path),
+            )
         if ns.json:
             print(json.dumps(res, ensure_ascii=False, indent=2))
         else:
@@ -528,6 +558,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             report=res,
             evidence_path=ev_src,
         )
+        if getattr(ns, "emit_triad_findings", ""):
+            from .triad_contract import emit_triad_findings
+
+            emit_triad_findings(
+                ns.emit_triad_findings,
+                command="audit-visual",
+                raw_findings=list(res.get("findings") or []),
+                source_report_path=str(ns.output_path or ev_src),
+            )
         print(json.dumps(res, ensure_ascii=False, indent=2))
         if ns.fail_on_anomaly and not res.get("passed", False):
             return 1
@@ -561,6 +600,80 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(json.dumps(res, ensure_ascii=False, indent=2))
         if ns.fail_on_anomaly and not res.get("passed", False):
             return 1
+        return 0
+
+    if ns.command == "council-visual-check":
+        import hashlib as _hl
+        from .svg_engine import audit_svg_arrows_fidelity
+        from .triad_contract import build_visual_seat_receipt
+
+        ip = Path(ns.input_path).expanduser().resolve()
+        raw_b = ip.read_bytes()
+        sha_pref = _hl.sha256(raw_b).hexdigest()[:12]
+        findings_vc: list[dict] = []
+        measured: dict = {"file_name": ip.name, "size_bytes": len(raw_b)}
+        if ip.suffix.lower() == ".svg":
+            insp = execute_tool("danqing_inspect_figure", {"file_path": str(ip), "page_index": 0})
+            diag = insp.get("diagnostics") or {}
+            measured.update(
+                {
+                    "panel_count": len(insp.get("panels") or []),
+                    "element_count": int(insp.get("element_count") or 0),
+                    "continuous_scale_count": int(insp.get("continuous_scale_count") or 0),
+                    "min_de2000_deutan": diag.get("min_de2000_deutan"),
+                    "min_de2000_protan": diag.get("min_de2000_protan"),
+                    "min_de2000_tritan": diag.get("min_de2000_tritan"),
+                    "colorblind_deutan_safe": diag.get("colorblind_deutan_safe"),
+                    "g3_apca_min_lc": diag.get("g3_apca_min_lc"),
+                }
+            )
+            if diag.get("colorblind_deutan_safe") is False:
+                findings_vc.append(
+                    {
+                        "severity": "HIGH",
+                        "rule_code": "COLORBLIND_DEUTAN_UNSAFE",
+                        "file_line": ip.name,
+                        "summary": f"Panel min_de2000_deutan={diag.get('min_de2000_deutan')} < 8.0",
+                        "evidence_quote": f"deutan_safe=false, min_de2000_deutan={diag.get('min_de2000_deutan')}",
+                        "falsification_test": f"danqing inspect --json {ip.name}",
+                    }
+                )
+            b_arrows = []
+            if ns.bound_arrows_json and Path(ns.bound_arrows_json).is_file():
+                b_arrows = json.loads(Path(ns.bound_arrows_json).read_text(encoding="utf-8"))
+            arrow_hits = audit_svg_arrows_fidelity(raw_b, bound_values=b_arrows)
+            measured["arrow_fidelity_hits"] = len(arrow_hits)
+            for ah in arrow_hits:
+                findings_vc.append(
+                    {
+                        "severity": ah["severity"],
+                        "rule_code": ah["rule_code"],
+                        "file_line": f"{ip.name}:{ah.get('patch_id', 'svg')}",
+                        "summary": ah["detail"],
+                        "evidence_quote": ah["detail"],
+                        "falsification_test": f"Inspect SVG arrow {ah.get('patch_id', '')} geometry in {ip.name}",
+                    }
+                )
+        cid = ns.chunk_id or f"{ip.name}#BIN"
+        rec = build_visual_seat_receipt(
+            seat_id=ns.seat_id,
+            chunk_attestations=[
+                {
+                    "chunk_id": cid,
+                    "status": "DEFECT_FOUND" if findings_vc else "VERIFIED_CLEAN",
+                    "anchor_type": "visual_pixel_anchor",
+                    "anchor_proof": f"sha256:{sha_pref}",
+                    "observed_sha256_prefix": sha_pref,
+                    "measured_features": measured,
+                }
+            ],
+            findings=findings_vc,
+        )
+        if ns.output_path:
+            op = Path(ns.output_path).expanduser().resolve()
+            op.parent.mkdir(parents=True, exist_ok=True)
+            op.write_text(json.dumps(rec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        print(json.dumps(rec, ensure_ascii=False, indent=2))
         return 0
 
     if ns.command == "audit-vlm":

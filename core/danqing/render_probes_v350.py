@@ -37,9 +37,14 @@ _DANQING_ESCAPE_RE = re.compile(
     r"#\s*(DANQING_INTERNAL_ONLY|DIVERGING_NORM_VERIFIED|MIXED_UNIT_AXIS_VERIFIED)\b([^\n]*)"
 )
 _HARDCODED_ENTITY_STAT_RE = re.compile(
-    r"(?:[A-Z][A-Z0-9_-]{1,10}\s*\([^)]*(?:\+|-)?\d+\.\d+[^)]*\b(?:NS|q\s*[<=>]\s*0\.\d+|p\s*[<=>]\s*0\.\d+)\b|"
+    r"(?:[A-Z][A-Z0-9_-]{1,10}\s*\([^)]*(?:\+|-)?\d+\.\d+[^)]*\b(?:NS|q\s*[<=>≥≤]\s*0\.\d+|p\s*[<=>≥≤]\s*0\.\d+)\b|"
     r"\b(?:100%|99\.\d+%)\s+recall\b|"
-    r"\b(?:IFN-?TAM|CAD|PAK4|EPHB4|DDX49)\s+(?:[+-]\d+\.\d+|NS)\b)"
+    r"\b(?:IFN-?TAM|CAD|PAK4|EPHB4|DDX49)\s+(?:[+-]\d+\.\d+|NS)\b|"
+    r"\bq\s*(?:All|all|global)?\s*[=≥≤<>]\s*0\.\d+|"
+    r"\bR²\s*=\s*0?\.\d+|"
+    r"\bR\^2\s*=\s*0?\.\d+|"
+    r"\b\d{1,3}\.\d+%\s+(?:Durv|Pembro|Atezo|Nivo|Ipi|SBRT|ICB|ORR|DCR|OS|PFS|EFS)\b|"
+    r"\b(?:TNBC|HCC|NSCLC|PDAC|CRC|RCC)\s+P\s*[=<>≤≥]\s*0\.\d+)"
 )
 _DATA_LOADER_RE = re.compile(
     r"\b(?:read_csv|read_table|read_parquet|read_excel|DictReader|tsv|csv)\b"

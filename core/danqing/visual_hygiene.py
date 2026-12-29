@@ -2537,10 +2537,14 @@ def audit_plotting_script(
 
     # 3) LABEL_ENTITY_PURITY_MISMATCH (CRITICAL): renaming a 'Mixed' cluster key to a label omitting 'Mixed'
     if "# ENTITY_PURITY_VERIFIED:" not in src:
+        _hex_val_re = re.compile(r"^#(?:[0-9A-Fa-f]{3}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$")
         for node in ast.walk(tree):
             if isinstance(node, ast.Dict):
                 for k_n, v_n in zip(node.keys, node.values):
                     if isinstance(k_n, ast.Constant) and isinstance(k_n.value, str) and isinstance(v_n, ast.Constant) and isinstance(v_n.value, str):
+                        # v3.7.0 (DANQING-007): Exempt #RRGGBB hex palette dictionaries
+                        if _hex_val_re.match(v_n.value.strip()):
+                            continue
                         if re.search(r"(?i)(?:^|_|\b)mixed(?:$|_|\b)", k_n.value) and not re.search(r"(?i)mixed", v_n.value):
                             findings.append(
                                 {
@@ -4668,17 +4672,39 @@ def _audit_single_vector_file_worker(vec_path_str: str) -> dict[str, Any]:
     return {"name": vec_p.name, "findings": out_findings, "bold_ratio": vb}
 
 
+def _normalize_figures_dirs(figures_dir: str | Path | Sequence[str | Path] | None) -> list[Path]:
+    """v3.7.0 (DANQING-007): Normalize single, comma-separated, or sequence of figure directories."""
+    out: list[Path] = []
+    if figures_dir is None:
+        return out
+    raw_items = list(figures_dir) if isinstance(figures_dir, (list, tuple, set)) else [figures_dir]
+    for item in raw_items:
+        if item is None:
+            continue
+        s = str(item).strip()
+        if not s:
+            continue
+        parts = [p.strip() for p in s.split(",") if p.strip()] if ("," in s and not Path(s).exists()) else [s]
+        for pt in parts:
+            rp = Path(pt).expanduser().resolve()
+            if rp not in out:
+                out.append(rp)
+    return out
+
+
 def verify_figure_provenance_bundle(
-    figures_dir: str | Path,
+    figures_dir: str | Path | Sequence[str | Path],
     *,
     require_all: bool = True,
     serial: bool = False,
     max_workers: int | None = None,
 ) -> dict[str, Any]:
-    """Verify every PNG figure in `figures_dir` has a valid, untampered Danqing `.canvas.json` manifest."""
-    fdir = Path(figures_dir).expanduser().resolve()
+    """Verify every PNG figure in `figures_dir` (single or multi-dir list) has a valid `.canvas.json` manifest."""
+    fdirs = _normalize_figures_dirs(figures_dir)
+    fdir = fdirs[0] if fdirs else Path("").resolve()
     findings: list[dict[str, Any]] = []
-    if not fdir.exists() or not fdir.is_dir():
+    valid_fdirs = [d for d in fdirs if d.exists() and d.is_dir()]
+    if not valid_fdirs:
         return {
             "status": "PROVENANCE-REJECTED",
             "passed": False,
@@ -4696,13 +4722,20 @@ def verify_figure_provenance_bundle(
             ],
         }
 
-    pngs = sorted(
-        p for p in fdir.iterdir() if p.is_file() and p.suffix.lower() == ".png" and not p.name.startswith(".")
-    )
-    if not pngs:
-        pngs = sorted(
-            p for p in fdir.rglob("*.png") if p.is_file() and not p.name.startswith(".")
+    pngs: list[Path] = []
+    seen_png: set[Path] = set()
+    for fd in valid_fdirs:
+        loc_pngs = sorted(
+            p for p in fd.iterdir() if p.is_file() and p.suffix.lower() == ".png" and not p.name.startswith(".")
         )
+        if not loc_pngs:
+            loc_pngs = sorted(
+                p for p in fd.rglob("*.png") if p.is_file() and not p.name.startswith(".")
+            )
+        for p in loc_pngs:
+            if p not in seen_png:
+                seen_png.add(p)
+                pngs.append(p)
     verified_count = 0
     child_canvas_manifests: list[dict[str, Any]] = []
     seen_child_manifest_paths: set[Path] = set()
@@ -4939,7 +4972,7 @@ def audit_visual_bundle(
     *,
     scripts: Sequence[str | Path] = (),
     images: Sequence[str | Path] = (),
-    figures_dir: str | Path | None = None,
+    figures_dir: str | Path | Sequence[str | Path] | None = None,
     pptx_path: str | Path | None = None,
     evidence_bundle: str | Path | None = None,
     target_width_in: float = 9.2,
@@ -4952,6 +4985,7 @@ def audit_visual_bundle(
     """Run all P5 + v3.0 + v3.2.1 + v3.6.2 visual hygiene, PPTX width/title & provenance gates."""
     script_reports: list[dict[str, Any]] = []
     all_findings: list[dict[str, Any]] = []
+    _fdirs_audit = _normalize_figures_dirs(figures_dir)
 
     # v3.6.2: Ground target_width_in and host slide titles against real PPTX when --pptx is provided
     pptx_sync_report: dict[str, Any] | None = None
@@ -5037,7 +5071,7 @@ def audit_visual_bundle(
         )
         recipe_wl = audit_recipe_whitelist(
             scan_paths=scripts,
-            figures_dir=figures_dir,
+            figures_dir=(_fdirs_audit[0] if _fdirs_audit else None),
             evidence_bundle=evidence_bundle,
         )
     else:
@@ -5114,9 +5148,8 @@ def audit_visual_bundle(
             }
         )
 
-    # v3.6.2: PPTX-grounded projected font shrink & redundant inner English suptitle audit across figures_dir canvases
-    if pptx_sync_report is not None and figures_dir is not None and Path(figures_dir).is_dir():
-        fdir_p = Path(figures_dir).expanduser().resolve()
+    # v3.6.2 / v3.7.0: PPTX-grounded projected font shrink & redundant inner English suptitle audit across multi-dir figures_dir canvases
+    if pptx_sync_report is not None and _fdirs_audit:
         plate_min_w_map = dict(pptx_sync_report.get("plate_min_embedded_width") or {})
         slide_titles_map = dict(pptx_sync_report.get("slide_titles_by_num") or {})
         plate_to_slide_titles: dict[str, list[str]] = {}
@@ -5130,7 +5163,8 @@ def audit_visual_bundle(
             stop = {"the", "and", "for", "with", "from", "into", "that", "this", "across", "over", "under", "via", "data", "fig", "figure"}
             return {w for w in re.findall(r"[a-z0-9]{3,}", s.lower()) if w not in stop}
 
-        for cj_p in sorted(fdir_p.rglob("*.canvas.json")):
+        cj_paths_all = sorted({cp for fd in _fdirs_audit if fd.is_dir() for cp in fd.rglob("*.canvas.json")})
+        for cj_p in cj_paths_all:
             if not cj_p.is_file():
                 continue
             try:

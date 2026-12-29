@@ -53,10 +53,10 @@ def _make_reference_png_bytes(accent_rgb: tuple[int, int, int], second_rgb: tupl
 
 def test_p13_version_exports_rules_and_exact_13_cli_subcommands() -> None:
     repo_root = Path(__file__).resolve().parents[1]
-    assert danqing.__version__ == "3.6.2"
-    assert json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))["version"] == "3.6.2"
-    assert 'version = "3.6.2"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version: "3.6.2"' in (repo_root / "CITATION.cff").read_text(encoding="utf-8")
+    assert danqing.__version__ == "3.7.0"
+    assert json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))["version"] == "3.7.0"
+    assert 'version = "3.7.0"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version: "3.7.0"' in (repo_root / "CITATION.cff").read_text(encoding="utf-8")
 
     # Re-exports on danqing and danqing.schematic_engine
     for sym in (
@@ -79,7 +79,7 @@ def test_p13_version_exports_rules_and_exact_13_cli_subcommands() -> None:
     subparsers_action = next(
         a for a in parser._actions if getattr(a, "choices", None) is not None and isinstance(a.choices, dict)
     )
-    assert len(subparsers_action.choices) == 13
+    assert len(subparsers_action.choices) == 14
 
     # Verify v3.4.2 rules preserved + P13 documented in rules/AGENTS.md
     rules_txt = (repo_root / "rules" / "AGENTS.md").read_text(encoding="utf-8")

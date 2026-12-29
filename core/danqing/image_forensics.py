@@ -1026,7 +1026,7 @@ def _find_slide_render_png(sdir: Path, sn_int: int) -> Path | None:
 
 def verify_pptx_media_sync(
     pptx_path: str | Path,
-    plates_dir: str | Path | None = None,
+    plates_dir: str | Path | Sequence[str | Path] | None = None,
     *,
     max_aspect_distortion: float = 0.02,
     max_resample_ink_diff_px: int = 0,
@@ -1090,12 +1090,24 @@ def verify_pptx_media_sync(
 
     local_sha_to_plates: dict[str, list[str]] = {}
     local_plate_paths: list[Path] = []
-    if plates_dir is not None and Path(plates_dir).is_dir():
-        pdir = Path(plates_dir).expanduser().resolve()
+    # v3.7.0 (DANQING-007): Support multi-directory plates_dir (sequence or comma-separated string)
+    _plates_dirs: list[Path] = []
+    if isinstance(plates_dir, (list, tuple, set)):
+        for d in plates_dir:
+            if d and Path(d).is_dir():
+                _plates_dirs.append(Path(d).expanduser().resolve())
+    elif plates_dir is not None:
+        raw_pd = str(plates_dir)
+        for part in ([p.strip() for p in raw_pd.split(",") if p.strip()] if "," in raw_pd and not Path(raw_pd).exists() else [raw_pd]):
+            if Path(part).is_dir():
+                _plates_dirs.append(Path(part).expanduser().resolve())
+    seen_pnames: set[Path] = set()
+    for pdir in _plates_dirs:
         for png in sorted(pdir.rglob("*.png")):
             low = png.name.lower()
-            if not png.is_file() or low.startswith("contact_sheet") or "_thumb" in low:
+            if not png.is_file() or low.startswith("contact_sheet") or "_thumb" in low or png in seen_pnames:
                 continue
+            seen_pnames.add(png)
             local_plate_paths.append(png)
             try:
                 sh = hashlib.sha256(png.read_bytes()).hexdigest()

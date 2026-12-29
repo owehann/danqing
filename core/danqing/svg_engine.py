@@ -827,6 +827,84 @@ def _detect_svg_vector_colorbars(
             )
 
 
+def audit_svg_arrows_fidelity(
+    svg_bytes: bytes,
+    bound_values: Sequence[dict[str, Any]] | None = None,
+) -> list[dict[str, Any]]:
+    """v3.7.0 (BS-08): Audit SVG FancyArrowPatch / bezier arrow shafts for sign inversion and undisclosed compression.
+
+    Each optional `bound_values` item may contain:
+      - `patch_id` (str, e.g. "patch_20", "patch_25")
+      - `value` (float, signed data effect e.g. +171.63 or +8.31)
+      - `rendered_pct` (float, optional axis-mapped endpoint e.g. +34.44)
+      - `disclosed_clip` (bool, optional)
+    """
+    findings: list[dict[str, Any]] = []
+    parser = etree.XMLParser(remove_blank_text=False, recover=True)
+    root = etree.fromstring(svg_bytes, parser=parser)
+    num_pair_re = re.compile(r"([+-]?\d+(?:\.\d+)?)\s*[,\s]\s*([+-]?\d+(?:\.\d+)?)")
+    patch_shafts: dict[str, tuple[float, float, float, float]] = {}
+    for el in root.iter():
+        if not isinstance(el.tag, str) or etree.QName(el).localname != "g":
+            continue
+        gid = el.get("id") or ""
+        if not gid.startswith("patch_"):
+            continue
+        paths = [d for d in el.iter() if isinstance(d.tag, str) and etree.QName(d).localname == "path" and d.get("d")]
+        if not paths:
+            continue
+        d_str = paths[0].get("d") or ""
+        pts = [(float(x), float(y)) for x, y in num_pair_re.findall(d_str)]
+        if len(pts) >= 2:
+            x0, y0 = pts[0]
+            x1, y1 = pts[-1]
+            patch_shafts[gid] = (x0, y0, x1, y1)
+
+    for bv in (bound_values or []):
+        if not isinstance(bv, dict):
+            continue
+        pid = str(bv.get("patch_id") or "").strip()
+        val = bv.get("value")
+        if pid not in patch_shafts or not isinstance(val, (int, float)):
+            continue
+        x0, _y0, x1, _y1 = patch_shafts[pid]
+        dx = x1 - x0
+        if abs(dx) > 1e-4 and abs(float(val)) > 1e-9:
+            if dx * float(val) < 0:
+                findings.append(
+                    {
+                        "rule_code": "ARROW_DIRECTION_SIGN_INVERSION",
+                        "severity": "CRITICAL",
+                        "patch_id": pid,
+                        "value": float(val),
+                        "dx_svg": round(dx, 3),
+                        "detail": (
+                            f"SVG arrow '{pid}' points opposite to bound value sign "
+                            f"(dx_svg={dx:+.3f} vs value={float(val):+.3f})."
+                        ),
+                    }
+                )
+        rend = bv.get("rendered_pct")
+        if isinstance(rend, (int, float)) and abs(float(rend)) > 1e-6 and not bool(bv.get("disclosed_clip", False)):
+            ratio = abs(float(val)) / abs(float(rend))
+            if ratio >= 1.5:
+                findings.append(
+                    {
+                        "rule_code": "ARROW_DATA_COMPRESSION_UNDISCLOSED",
+                        "severity": "CRITICAL",
+                        "patch_id": pid,
+                        "value": float(val),
+                        "rendered_pct": float(rend),
+                        "compression_ratio": round(ratio, 2),
+                        "detail": (
+                            f"SVG arrow '{pid}' silently compresses bound value {float(val):+.2f} "
+                            f"to {float(rend):+.2f} ({ratio:.2f}x compression) without disclosure/break mark."
+                        ),
+                    }
+                )
+    return findings
+
+
 def parse_svg_scene(
     svg_bytes: bytes,
     filename: str = "figure.svg",
@@ -1002,6 +1080,54 @@ def parse_svg_scene(
                 iw = _parse_len(el.get("width"), 100.0, width)
                 ih = _parse_len(el.get("height"), 100.0, height)
                 ibb = _xform_bbox(cur_ctm, ix, iy, ix + iw, iy + ih)
+                # v3.7.0 (DANQING-002): Detect thin high-aspect-ratio rasterized colorbars (embedded PNG data URI)
+                # and extract LUT stops into continuous_scales instead of hiding them in class0_sacrosanct_evidence.
+                bw_cb = max(0.1, ibb[2] - ibb[0])
+                bh_cb = max(0.1, ibb[3] - ibb[1])
+                aspect_cb = max(bw_cb / bh_cb, bh_cb / bw_cb)
+                min_side_cb = min(bw_cb, bh_cb)
+                is_cb_strip = aspect_cb >= 4.0 and min_side_cb <= 32.0 and href.startswith("data:image/png;base64,")
+                if is_cb_strip:
+                    try:
+                        import base64 as _b64
+                        import io as _io
+                        from PIL import Image as _PILImage
+
+                        raw_b = _b64.b64decode(href.split(",", 1)[1])
+                        with _PILImage.open(_io.BytesIO(raw_b)) as im_cb:
+                            arr_cb = np.asarray(im_cb.convert("RGB"), dtype=np.float64) / 255.0
+                        if bh_cb >= bw_cb:
+                            lut_src = arr_cb[:, arr_cb.shape[1] // 2, :]
+                            lut_src = lut_src[::-1]  # bottom -> top ascending
+                        else:
+                            lut_src = arr_cb[arr_cb.shape[0] // 2, :, :]
+                        if len(lut_src) >= 4:
+                            idx_u = np.linspace(0, len(lut_src) - 1, 256)
+                            lut = np.stack([np.interp(idx_u, np.arange(len(lut_src)), lut_src[:, c]) for c in range(3)], axis=-1)
+                            labs = srgb_to_oklab(lut)
+                            l_curve = labs[:, 0]
+                            uniq_cols = len({tuple((np.round(p * 255)).astype(int)) for p in lut[::8]})
+                            if uniq_cols >= 6:
+                                mid_rel = int(np.argmax(l_curve[64:192])) + 64
+                                is_div = bool(l_curve[mid_rel] - max(float(l_curve[0]), float(l_curve[-1])) > 0.08)
+                                scale_id = f"scale_raster_{len(continuous_scales) + 1:02d}"
+                                orig_stops = [srgb01_to_hex(lut[i]) for i in (0, 64, 128, 192, 255)]
+                                continuous_scales[scale_id] = ContinuousScale(
+                                    scale_id=scale_id,
+                                    panel_id="Panel A",
+                                    title="Raster Colorbar LUT",
+                                    kind="continuous_diverging" if is_div else "continuous_sequential",
+                                    midpoint_t=round(mid_rel / 255.0, 3) if is_div else 0.5,
+                                    colorbar_xobject=el.get("id", scale_id),
+                                    colorbar_bbox=tuple(round(v, 2) for v in ibb),
+                                    raster_heatmap_xobject=None,
+                                    member_group_ids=[],
+                                    original_stops_hex=orig_stops,
+                                    current_stops_hex=list(orig_stops),
+                                )
+                                return
+                    except Exception:
+                        pass
                 evidence_regions.append(
                     EvidenceRegion(
                         region_id=f"ev_img_{len(evidence_regions) + 1}",

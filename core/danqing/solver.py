@@ -849,6 +849,7 @@ def evaluate_gates(
     if color_groups is not None and len(ent_list) >= 1:
         W_spatial, mark_mms = compute_spatial_conflict_graph(entities, color_groups, collision_scope=collision_scope)
 
+    same_hex_distinct_label_reuse: list[dict[str, str]] = []
     if len(ent_list) >= 2:
         srgbs = np.stack([hex_to_srgb01(entity_hex[e.entity_id]) for e in ent_list], axis=0)
         m_norm = ciede2000_matrix(srgbs)
@@ -878,6 +879,19 @@ def evaluate_gates(
                     continue
                 shared_panels = sorted(set(ea.panels) & set(eb.panels))
                 same_panel = bool(shared_panels)
+                # v3.7.0 (DANQING-001): Deduplicate identical semantic hex values within the same panel
+                # before computing pairwise Machado CVD ΔE2000 (record advisory when labels differ).
+                if same_panel and entity_hex[ea.entity_id].upper() == entity_hex[eb.entity_id].upper():
+                    if _entity_fiber_sig(ea) == _entity_fiber_sig(eb):
+                        same_hex_distinct_label_reuse.append(
+                            {
+                                "hex": entity_hex[ea.entity_id].upper(),
+                                "label_a": ea.label,
+                                "label_b": eb.label,
+                                "panels": ",".join(shared_panels),
+                            }
+                        )
+                    continue
                 dn = float(m_norm[i, j])
                 dsz = float(m_size[i, j])
                 dcsf = float(m_csf[i, j])
@@ -1005,6 +1019,8 @@ def evaluate_gates(
         "g4_intra_panel_collisions": intra_panel_violations,
         "cross_panel_reused_count": len(cross_panel_shared_pairs),
         "cross_panel_reused_pairs": cross_panel_shared_pairs[:8],
+        "same_hex_distinct_label_reuse": same_hex_distinct_label_reuse[:16],
+        "same_hex_distinct_label_reuse_count": len(same_hex_distinct_label_reuse),
         "palette_color_count": palette_color_count,
         "required_color_count": required_color_count,
         "generated_count": generated_count,
