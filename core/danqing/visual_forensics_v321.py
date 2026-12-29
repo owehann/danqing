@@ -1298,8 +1298,12 @@ def audit_script_v321_semantics(
         r"(?i)(?:\b0\s*/\s*\d+\b|\b0\s+(?:degs?|genes?|pairs?|hits?|features?|rows?|significant)\b|"
         r"\bnone\b|\bno\s+(?:pair|gene|feature|hit|row|deg)s?\s+(?:pass|reach)|nominal|exploratory|≥\s*0\.05|>=\s*0\.05)"
     )
+    # v4.0.7: Recognize BH_91 / BH_Family / BH_8 / OS_BH91_Firth aliases while excluding non-p BH metadata
     _fdr_col_rx_v362 = re.compile(
-        r"(?i)(?:^|_)(?:fdr|bh_fdr|fdr_bh|bh_(?:within|global|adj|corr)\w*|padj|p_adj|adj_p|q_?val(?:ue)?|bonferroni|holm)(?:$|_)"
+        r"(?i)(?:(?:^|_)(?:fdr|bh_fdr|fdr_bh|bh_(?:within|global|adj|corr)\w*|padj|p_adj|adj_p|q_?val(?:ue)?|bonferroni|holm)(?:$|_)|(?:^|_)bh(?:\d+)?(?:$|_))"
+    )
+    _fdr_meta_exclude_rx_v407 = re.compile(
+        r"(?i)(?:^(?:n|num|count|pass|sig)_|(?:^|_)bh_(?:method|scope|flag|note|notes|comment|mode|type|id|name|col|column|test|source|basis|cutoff|thresh|status|call|tier|label|rank|group|stratum|count|counts|size|pool_size|n)(?:$|_))"
     )
     _raw_p_col_rx_v362 = re.compile(r"(?i)(?:^|_)(?:p|pval|p_val|p_value|perm_?p|blockperm|wilcox_p|mwu_p|cox_p)(?:$|_)")
 
@@ -1372,7 +1376,7 @@ def audit_script_v321_semantics(
             union_fdr_cols: list[tuple[Path, str, list[dict[str, str]]]] = []
             union_raw_cols: list[tuple[Path, str]] = []
             for fp_t, flds_t, rws_t in sc_tables_u:
-                fc_t = [c for c in flds_t if _fdr_col_rx_v362.search(c) and not re.match(r"(?i)^(?:n|num|count|pass|sig)_", c)]
+                fc_t = [c for c in flds_t if _fdr_col_rx_v362.search(c) and not _fdr_meta_exclude_rx_v407.search(c)]
                 rc_t = [c for c in flds_t if _raw_p_col_rx_v362.search(c) and c not in fc_t]
                 for c in fc_t:
                     union_fdr_cols.append((fp_t, c, rws_t))

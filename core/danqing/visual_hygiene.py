@@ -5009,13 +5009,31 @@ def verify_figure_provenance_bundle(
                         continue
                     xlo, xhi = float(xlim[0]), float(xlim[1])
                     ylo, yhi = float(ylim[0]), float(ylim[1])
+                    xscale = str(ag.get("xscale") or "linear").strip().lower()
+                    yscale = str(ag.get("yscale") or "linear").strip().lower()
                     xspan, yspan = abs(xhi - xlo), abs(yhi - ylo)
                     if xspan <= 1e-12 or yspan <= 1e-12:
                         continue
-                    if abs(xlo - (-0.5)) < 1e-3 and abs(ylo - (-0.5)) < 1e-3:
+                    if xscale == "linear" and yscale == "linear" and abs(xlo - (-0.5)) < 1e-3 and abs(ylo - (-0.5)) < 1e-3:
                         continue
                     ax_w_pt = fw_pt * float(bbox[2])
                     ax_h_pt = fh_pt * float(bbox[3])
+
+                    def _axis_dist_from_lo_pt(val: float, lo: float, hi: float, span_pt: float, scale: str) -> float:
+                        lo_v, hi_v = min(lo, hi), max(lo, hi)
+                        if scale == "log":
+                            if val <= 0.0 or lo_v <= 0.0 or hi_v <= 0.0:
+                                return float("inf")
+                            l_lo, l_hi = math.log10(lo_v), math.log10(hi_v)
+                            l_span = abs(l_hi - l_lo)
+                            if l_span <= 1e-12:
+                                return float("inf")
+                            return abs(math.log10(val) - l_lo) / l_span * span_pt
+                        sp = abs(hi_v - lo_v)
+                        if sp <= 1e-12:
+                            return float("inf")
+                        return abs(val - lo_v) / sp * span_pt
+
                     pts_to_check: list[tuple[float, float]] = []
                     for ss in ag.get("scatter_series") or []:
                         for pt in (ss.get("points") or [])[:500]:
@@ -5034,8 +5052,8 @@ def verify_figure_provenance_bundle(
                             continue
                         if not (min(xlo, xhi) - 1e-6 <= px_d <= max(xlo, xhi) + 1e-6 and min(ylo, yhi) - 1e-6 <= py_d <= max(ylo, yhi) + 1e-6):
                             continue
-                        dx_left_pt = abs(px_d - min(xlo, xhi)) / xspan * ax_w_pt
-                        dy_bot_pt = abs(py_d - min(ylo, yhi)) / yspan * ax_h_pt
+                        dx_left_pt = _axis_dist_from_lo_pt(px_d, xlo, xhi, ax_w_pt, xscale)
+                        dy_bot_pt = _axis_dist_from_lo_pt(py_d, ylo, yhi, ax_h_pt, yscale)
                         if dx_left_pt < 1.8 or dy_bot_pt < 2.2:
                             side_nm = "left" if dx_left_pt < 1.8 else "bottom"
                             d_val = dx_left_pt if side_nm == "left" else dy_bot_pt
@@ -5048,7 +5066,7 @@ def verify_figure_provenance_bundle(
                                     "ax_index": ag.get("ax_index", 0),
                                     "detail": (
                                         f"Marker at ({px_d:.3g}, {py_d:.3g}) in '{cm_file}' sits {d_val:.2f} pt from "
-                                        f"the {side_nm} axis spine (< 2.2 pt margin), bisecting/clipping the marker."
+                                        f"the {side_nm} axis spine (< 2.2 pt margin, scale={xscale}/{yscale}), bisecting/clipping the marker."
                                     ),
                                 }
                             )

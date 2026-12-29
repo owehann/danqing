@@ -875,8 +875,8 @@ def extract_figure_canvas_manifest(
         raw_ylim = ax.get_ylim()
         xlim = [float(raw_xlim[0]), float(raw_xlim[1])]
         ylim = [float(raw_ylim[0]), float(raw_ylim[1])]
-        xscale = str(ax.get_xscale()) if hasattr(ax, "get_xscale") else "linear"
-        yscale = str(ax.get_yscale()) if hasattr(ax, "get_yscale") else "linear"
+        xscale = (str(ax.get_xscale() or "linear").strip().lower() or "linear") if hasattr(ax, "get_xscale") else "linear"
+        yscale = (str(ax.get_yscale() or "linear").strip().lower() or "linear") if hasattr(ax, "get_yscale") else "linear"
 
         x_lo, x_hi = min(xlim[0], xlim[1]), max(xlim[0], xlim[1])
         y_lo, y_hi = min(ylim[0], ylim[1]), max(ylim[0], ylim[1])

@@ -47,7 +47,7 @@ def _embed_on_slide_with_footer(plate_im: Image.Image, target_size: tuple[int, i
 
 
 def test_v4_0_3_version() -> None:
-    assert danqing.__version__ == "4.0.6"
+    assert danqing.__version__ == "4.0.7"
 
 
 def test_aa_downsampled_identical_slide_passes_slides_synced(tmp_path: Path) -> None:
