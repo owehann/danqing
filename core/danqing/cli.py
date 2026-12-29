@@ -718,6 +718,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Normalized Triad v4.0.0 schema payload (`triad.pptx_media_sync.v1`)
         res = {
             "schema_version": TRIAD_PPTX_MEDIA_SYNC_SCHEMA,
+            "producer": "danqing",
             "slide_count": len(raw_res.get("slide_roi_by_num") or {}),
             **raw_res,
             "status": "SLIDES-SYNCED" if synced else str(raw_res.get("status") or "PPTX-MEDIA-OUT-OF-SYNC"),
