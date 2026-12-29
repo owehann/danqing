@@ -17,10 +17,10 @@ from danqing.visual_hygiene import audit_plotting_script, audit_visual_bundle
 
 def test_v4_0_7_version_consistency() -> None:
     root = Path(__file__).resolve().parents[1]
-    assert danqing.__version__ == "4.0.8"
-    assert json.loads((root / "plugin.json").read_text(encoding="utf-8"))["version"] == "4.0.8"
-    assert 'version = "4.0.8"' in (root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version: "4.0.8"' in (root / "CITATION.cff").read_text(encoding="utf-8")
+    assert danqing.__version__ == "4.0.9"
+    assert json.loads((root / "plugin.json").read_text(encoding="utf-8"))["version"] == "4.0.9"
+    assert 'version = "4.0.9"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version: "4.0.9"' in (root / "CITATION.cff").read_text(encoding="utf-8")
 
 
 def test_mpl_canvas_records_default_linear_and_log_scales() -> None:
