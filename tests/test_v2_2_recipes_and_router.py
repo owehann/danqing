@@ -23,7 +23,7 @@ from recipes.tests.generate_synthetic_data import generate_all_stress_datasets
 
 
 def test_version_is_2_2_0() -> None:
-    assert __version__ == "4.0.5"
+    assert __version__ == "4.0.6"
 
 
 def test_recipe_index_schema_and_14_recipes_valid() -> None:

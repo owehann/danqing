@@ -13,10 +13,10 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 def test_danqing_v4_0_2_version_and_contract_compat() -> None:
-    assert danqing.__version__ == "4.0.5"
-    assert json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "4.0.5"
-    assert 'version = "4.0.5"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version: "4.0.5"' in (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
+    assert danqing.__version__ == "4.0.6"
+    assert json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "4.0.6"
+    assert 'version = "4.0.6"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version: "4.0.6"' in (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
 
 
 def test_audit_visual_cli_fail_closed_by_default(tmp_path: Path, capsys) -> None:
