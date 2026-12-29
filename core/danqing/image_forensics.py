@@ -879,13 +879,45 @@ def audit_image_duplications(
 # v3.3.0: Live Slides vs Local Plates Zero-Pixel Shift-Invariant Sync Gate
 # ---------------------------------------------------------------------------
 
+def _estimate_border_bg_rgb(rgb: np.ndarray) -> np.ndarray:
+    """Estimate background RGB from perimeter/corner pixels (immune to warm-ivory #F6F5F1 vs #FFFFFF)."""
+    h, w = rgb.shape[:2]
+    if h < 4 or w < 4:
+        return np.array([255.0, 255.0, 255.0], dtype=np.float64)
+    border = np.concatenate(
+        [
+            rgb[0, :, :],
+            rgb[h - 1, :, :],
+            rgb[:, 0, :],
+            rgb[:, w - 1, :],
+        ],
+        axis=0,
+    ).astype(np.float64)
+    return np.median(border, axis=0)
+
+
+def _foreground_content_mask(rgb: np.ndarray, gray: np.ndarray) -> np.ndarray:
+    """Compute foreground content mask robust to warm-ivory #F6F5F1 (BT.709 lum 244.9238) and off-white canvases."""
+    bg = _estimate_border_bg_rgb(rgb)
+    bg_lum = float(0.2126 * bg[0] + 0.7152 * bg[1] + 0.0722 * bg[2])
+    rgb_f = rgb.astype(np.float64)
+    dist = np.sqrt(np.sum((rgb_f - bg[None, None, :]) ** 2, axis=2))
+    if bg_lum >= 220.0:
+        # Light/warm-ivory canvas: exclude near-white/ivory borders (lum >= 238.0) AND pixels close to estimated bg
+        lum_cut = min(238.0, bg_lum - 8.0)
+        return (gray < lum_cut) & (dist > 14.0)
+    # Dark canvas (e.g. navy cover): foreground differs significantly from dark background
+    return dist > 18.0
+
+
 def _strip_slide_footer_band(rgb: np.ndarray) -> np.ndarray:
     """Strip native slide footer text and thin divider rules below a clear whitespace gap in the bottom 15%."""
     h = rgb.shape[0]
     if h < 100:
         return rgb
     gray = 0.2126 * rgb[..., 0].astype(np.float64) + 0.7152 * rgb[..., 1].astype(np.float64) + 0.0722 * rgb[..., 2].astype(np.float64)
-    row_has_ink = (gray < 245.0).mean(axis=1) > 0.002
+    fg_mask = _foreground_content_mask(rgb, gray)
+    row_has_ink = fg_mask.mean(axis=1) > 0.002
     if not bool(row_has_ink[int(h * 0.92):].any()):
         return rgb
     # Find all whitespace gaps inside bottom 15% (y in [0.85*h, 0.98*h]) that lie above footer ink
@@ -928,8 +960,8 @@ def _shift_invariant_ink_diff(
     sg = 0.2126 * s_body[..., 0].astype(np.float64) + 0.7152 * s_body[..., 1].astype(np.float64) + 0.0722 * s_body[..., 2].astype(np.float64)
     pg = 0.2126 * plate_rgb[..., 0].astype(np.float64) + 0.7152 * plate_rgb[..., 1].astype(np.float64) + 0.0722 * plate_rgb[..., 2].astype(np.float64)
 
-    sy, sx = np.where(sg < 245.0)
-    py, px = np.where(pg < 245.0)
+    sy, sx = np.where(_foreground_content_mask(s_body, sg))
+    py, px = np.where(_foreground_content_mask(plate_rgb, pg))
     if len(sy) == 0 or len(py) == 0:
         return {
             "only_slide_px": int(len(sy)),
@@ -961,15 +993,49 @@ def _shift_invariant_ink_diff(
     }
 
 
+def _find_slide_render_png(sdir: Path, sn_int: int) -> Path | None:
+    """Resolve exported slide render PNG across slide_01.png, S001.png, S01.png, live_s1.png conventions."""
+    for cand_name in (
+        f"slide_{sn_int:02d}.png",
+        f"slide_{sn_int:03d}.png",
+        f"slide_{sn_int}.png",
+        f"S{sn_int:03d}.png",
+        f"S{sn_int:02d}.png",
+        f"S{sn_int}.png",
+        f"s{sn_int:03d}.png",
+        f"s{sn_int:02d}.png",
+        f"s{sn_int}.png",
+        f"slide-{sn_int:02d}.png",
+        f"slide-{sn_int:03d}.png",
+        f"live_s{sn_int}.png",
+        f"live_s{sn_int:02d}.png",
+        f"live_s{sn_int:03d}.png",
+    ):
+        cp = sdir / cand_name
+        if cp.is_file():
+            return cp
+    pat = re.compile(r"^(?:slide[_-]?|live_s|s)(\d+)$", re.IGNORECASE)
+    for png in sorted(sdir.glob("*.png")):
+        if png.name.lower().startswith("contact_sheet"):
+            continue
+        m = pat.match(png.stem)
+        if m and int(m.group(1)) == sn_int:
+            return png
+    return None
+
+
 def verify_pptx_media_sync(
     pptx_path: str | Path,
     plates_dir: str | Path | None = None,
     *,
     max_aspect_distortion: float = 0.02,
+    max_resample_ink_diff_px: int = 0,
 ) -> dict[str, Any]:
-    """Verify `.pptx` embedded `ppt/media/*` SHA-256 parity against local 300-DPI plates,
-    extracting exact physical embedded widths/heights (`<a:ext cx, cy>`) and normalized slide ROIs."""
+    """Verify `.pptx` embedded `ppt/media/*` parity against local 300-DPI plates (SHA-256 + pixel-resampling
+    fallback for Google Slides 200-DPI recompression), extracting exact physical embedded widths/heights
+    (`<a:ext cx, cy>`), slide titles, and normalized slide ROIs."""
     import hashlib
+    import io
     import posixpath
     import struct
     import xml.etree.ElementTree as ET
@@ -993,11 +1059,16 @@ def verify_pptx_media_sync(
             "slide_height_in": None,
             "media_count": 0,
             "matched_count": 0,
+            "resampled_matched_count": 0,
             "unmatched_count": 0,
             "entries": [],
             "plate_embedded_widths": {},
+            "plate_min_embedded_width": {},
+            "global_min_embedded_width_in": None,
+            "global_max_embedded_width_in": None,
             "uniform_embedded_width_in": None,
             "slide_roi_by_num": {},
+            "slide_titles_by_num": {},
             "findings": [{
                 "rule_code": "PPTX_FILE_NOT_FOUND",
                 "severity": "CRITICAL",
@@ -1012,31 +1083,110 @@ def verify_pptx_media_sync(
             if w > 0 and h > 0:
                 return int(w), int(h)
         try:
-            import io
             with Image.open(io.BytesIO(data)) as im:
                 return int(im.width), int(im.height)
         except Exception:
             return None
 
     local_sha_to_plates: dict[str, list[str]] = {}
+    local_plate_paths: list[Path] = []
     if plates_dir is not None and Path(plates_dir).is_dir():
         pdir = Path(plates_dir).expanduser().resolve()
         for png in sorted(pdir.rglob("*.png")):
             low = png.name.lower()
             if not png.is_file() or low.startswith("contact_sheet") or "_thumb" in low:
                 continue
+            local_plate_paths.append(png)
             try:
                 sh = hashlib.sha256(png.read_bytes()).hexdigest()
                 local_sha_to_plates.setdefault(sh, []).append(png.name)
             except OSError:
                 pass
 
+    # Lazy perceptual thumbnail index (computed only if at least one embedded media misses SHA-256)
+    _thumb_index: list[tuple[Path, float, np.ndarray]] | None = None
+
+    def _get_thumb_index() -> list[tuple[Path, float, np.ndarray]]:
+        nonlocal _thumb_index
+        if _thumb_index is not None:
+            return _thumb_index
+        idx_list: list[tuple[Path, float, np.ndarray]] = []
+        for lp in local_plate_paths:
+            try:
+                with Image.open(lp) as im:
+                    ar = float(im.width) / max(1.0, float(im.height))
+                    th = np.asarray(im.convert("L").resize((48, 28), Image.Resampling.BILINEAR), dtype=np.float32)
+                idx_list.append((lp, ar, th))
+            except Exception:
+                continue
+        _thumb_index = idx_list
+        return _thumb_index
+
+    def _pixel_fallback_match(raw_bytes: bytes) -> tuple[str | None, int]:
+        """Match Google Slides resampled/recompressed media back to local 300-DPI plate via 0-px shift-invariant diff."""
+        from scipy.ndimage import binary_dilation
+
+        if not local_plate_paths:
+            return None, -1
+        try:
+            with Image.open(io.BytesIO(raw_bytes)) as im_m:
+                m_ar = float(im_m.width) / max(1.0, float(im_m.height))
+                m_th = np.asarray(im_m.convert("L").resize((48, 28), Image.Resampling.BILINEAR), dtype=np.float32)
+                m_rgb = np.asarray(im_m.convert("RGB"))
+        except Exception:
+            return None, -1
+        cands = []
+        for lp, p_ar, p_th in _get_thumb_index():
+            if abs(m_ar - p_ar) / max(p_ar, 1e-6) > 0.04:
+                continue
+            mae = float(np.mean(np.abs(m_th - p_th)))
+            cands.append((mae, lp))
+        if not cands:
+            return None, -1
+        cands.sort(key=lambda x: x[0])
+        best_diff = 10**9
+        best_name: str | None = None
+        m_in = m_rgb[2:-2, 2:-2] if (m_rgb.shape[0] > 40 and m_rgb.shape[1] > 40) else m_rgb
+        mf = m_in.astype(np.float64)
+        mg = 0.2126 * mf[..., 0] + 0.7152 * mf[..., 1] + 0.0722 * mf[..., 2]
+        m_ink = mg < 200.0
+        m_tol = binary_dilation(mg < 235.0, iterations=3)
+        for mae, lp in cands[:2]:
+            if mae > 12.0:
+                break
+            try:
+                with Image.open(lp) as im_p:
+                    p_rgb = np.asarray(im_p.convert("RGB"))
+                # Direct full-frame diff after 2-px border inset (immune to Google Slides 1-px resampling border seam)
+                p_in = p_rgb[2:-2, 2:-2] if (p_rgb.shape[0] > 40 and p_rgb.shape[1] > 40) else p_rgb
+                p_res = np.asarray(
+                    Image.fromarray(p_in).resize((m_in.shape[1], m_in.shape[0]), Image.Resampling.LANCZOS),
+                    dtype=np.float64,
+                )
+                pg = 0.2126 * p_res[..., 0] + 0.7152 * p_res[..., 1] + 0.0722 * p_res[..., 2]
+                p_ink = pg < 200.0
+                p_tol = binary_dilation(pg < 235.0, iterations=3)
+                td = int((m_ink & ~p_tol).sum() + (p_ink & ~m_tol).sum())
+                if td > int(max_resample_ink_diff_px):
+                    res_d = _shift_invariant_ink_diff(m_in, p_in, skip_footer_strip=True)
+                    td = min(td, int(res_d["total_ink_diff_px"]))
+                if td < best_diff:
+                    best_diff = td
+                    best_name = lp.name
+                if td <= int(max_resample_ink_diff_px):
+                    return lp.name, td
+            except Exception:
+                continue
+        return None, (best_diff if best_name is not None else -1)
+
     slide_w_in = 10.0
     slide_h_in = 5.625
     entries: list[dict[str, Any]] = []
     plate_embedded_widths: dict[str, list[float]] = {}
     slide_roi_by_num: dict[int, list[dict[str, Any]]] = {}
+    slide_titles_by_num: dict[int, list[str]] = {}
     matched_count = 0
+    resampled_matched_count = 0
     unmatched_count = 0
 
     try:
@@ -1084,6 +1234,25 @@ def verify_pptx_media_sync(
                             norm = posixpath.normpath(posixpath.join("ppt/slides", tgt))
                             rid_to_media[rid] = norm
                 sroot = ET.fromstring(zf.read(sxml))
+                # Extract top-band native slide title text shapes for redundant-inner-title checks
+                top_titles: list[str] = []
+                for sp_el in sroot.findall(".//p:sp", ns):
+                    off_sp = sp_el.find(".//p:spPr/a:xfrm/a:off", ns)
+                    y_sp_in = 0.0
+                    if off_sp is not None:
+                        try:
+                            y_sp_in = float(off_sp.attrib.get("y") or 0) / emu_per_in
+                        except ValueError:
+                            y_sp_in = 0.0
+                    is_title_ph = sp_el.find(".//p:ph[@type='title']", ns) is not None or sp_el.find(".//p:ph[@type='ctrTitle']", ns) is not None
+                    if is_title_ph or y_sp_in <= slide_h_in * 0.22:
+                        t_parts = [t.text for t in sp_el.findall(".//a:t", ns) if t.text and t.text.strip()]
+                        joined_t = " ".join(t_parts).strip()
+                        if len(joined_t) >= 8:
+                            top_titles.append(joined_t)
+                if top_titles:
+                    slide_titles_by_num[sn] = top_titles
+
                 for pic in sroot.findall(".//p:pic", ns):
                     blip = pic.find(".//a:blip", ns)
                     off = pic.find(".//p:spPr/a:xfrm/a:off", ns)
@@ -1105,7 +1274,16 @@ def verify_pptx_media_sync(
                         continue
                     sh = media_sha[mpath]
                     matched_plates = list(local_sha_to_plates.get(sh) or [])
+                    match_mode = "sha256" if matched_plates else "none"
+                    resample_diff_px: int | None = None
                     if plates_dir is not None:
+                        if not matched_plates:
+                            fb_plate, fb_diff = _pixel_fallback_match(media_bytes[mpath])
+                            if fb_plate is not None:
+                                matched_plates = [fb_plate]
+                                match_mode = "pixel_resampled_sync"
+                                resample_diff_px = fb_diff
+                                resampled_matched_count += 1
                         if matched_plates:
                             matched_count += 1
                             for pl_name in matched_plates:
@@ -1121,7 +1299,7 @@ def verify_pptx_media_sync(
                                 "sha256": sh,
                                 "detail": (
                                     f"Slide {sn:02d} embedded media '{Path(mpath).name}' (sha256={sh[:12]}) "
-                                    f"does not match any local plate PNG in '{plates_dir}'."
+                                    f"matches no local plate PNG in '{plates_dir}' by SHA-256 or pixel-resampling parity."
                                 ),
                             })
                     norm_roi = [
@@ -1154,6 +1332,8 @@ def verify_pptx_media_sync(
                         "media": mpath,
                         "sha256": sh,
                         "matched_plates": matched_plates,
+                        "match_mode": match_mode,
+                        "resample_diff_px": resample_diff_px,
                         "x_in": round(x_in, 4),
                         "y_in": round(y_in, 4),
                         "width_in": round(w_in, 4),
@@ -1172,6 +1352,11 @@ def verify_pptx_media_sync(
         })
 
     all_w = [e["width_in"] for e in entries]
+    plate_min_embedded_width: dict[str, float] = {
+        k: round(min(v), 4) for k, v in sorted(plate_embedded_widths.items()) if v
+    }
+    global_min_w: float | None = round(min(all_w), 4) if all_w else None
+    global_max_w: float | None = round(max(all_w), 4) if all_w else None
     uniform_w: float | None = None
     if all_w and (max(all_w) - min(all_w) <= 0.05):
         uniform_w = round(float(np.median(all_w)), 4)
@@ -1185,11 +1370,16 @@ def verify_pptx_media_sync(
         "slide_height_in": round(slide_h_in, 4),
         "media_count": len(entries),
         "matched_count": matched_count,
+        "resampled_matched_count": resampled_matched_count,
         "unmatched_count": unmatched_count,
         "entries": entries,
         "plate_embedded_widths": plate_embedded_widths,
+        "plate_min_embedded_width": plate_min_embedded_width,
+        "global_min_embedded_width_in": global_min_w,
+        "global_max_embedded_width_in": global_max_w,
         "uniform_embedded_width_in": uniform_w,
         "slide_roi_by_num": {str(k): v for k, v in slide_roi_by_num.items()},
+        "slide_titles_by_num": {str(k): v for k, v in slide_titles_by_num.items()},
         "findings": findings,
     }
 
@@ -1259,31 +1449,30 @@ def verify_slides_sync(
                     if sn is None or not fig_ref:
                         continue
                     sn_int = int(sn)
-                    sp = sdir / f"slide_{sn_int:02d}.png"
-                    if not sp.is_file():
-                        sp = sdir / f"slide_{sn_int}.png"
+                    sp = _find_slide_render_png(sdir, sn_int)
                     pp = pdir / Path(str(fig_ref)).name
                     if not pp.is_file():
                         cand_pp = Path(str(fig_ref))
                         if cand_pp.is_file():
                             pp = cand_pp
-                    if sp.is_file() and pp.is_file():
+                    if sp is not None and sp.is_file() and pp.is_file():
                         pairs.append((sn_int, sp, pp))
 
+    unmatched_pptx_pattern = False
     if not pairs and pptx_roi_map:
         for sn_int, (_roi, plate_name) in sorted(pptx_roi_map.items()):
             if not plate_name:
                 continue
-            sp = sdir / f"slide_{sn_int:02d}.png"
-            if not sp.is_file():
-                sp = sdir / f"slide_{sn_int}.png"
+            sp = _find_slide_render_png(sdir, sn_int)
             pp_cands = list(pdir.rglob(plate_name))
-            if sp.is_file() and pp_cands:
+            if sp is not None and sp.is_file() and pp_cands:
                 pairs.append((sn_int, sp, pp_cands[0]))
+        if not pairs:
+            unmatched_pptx_pattern = True
 
-    if not pairs:
-        slide_pngs = sorted(sdir.glob("*.png"))
-        plate_pngs = sorted(pdir.glob("*.png"))
+    if not pairs and not unmatched_pptx_pattern:
+        slide_pngs = sorted(p for p in sdir.glob("*.png") if not p.name.lower().startswith("contact_sheet"))
+        plate_pngs = sorted(p for p in pdir.glob("*.png") if not p.name.lower().startswith("contact_sheet"))
         plate_by_stem = {p.stem.lower(): p for p in plate_pngs}
         for idx_s, sp in enumerate(slide_pngs, start=1):
             if sp.stem.lower() in plate_by_stem:
@@ -1311,7 +1500,11 @@ def verify_slides_sync(
                 y1_p = max(y0_p + 2, min(sh, int(round(ny1 * sh))))
                 x0_p = max(0, min(sw - 2, int(round(nx0 * sw))))
                 x1_p = max(x0_p + 2, min(sw, int(round(nx1 * sw))))
-                s_rgb = s_rgb[y0_p:y1_p, x0_p:x1_p]
+                roi_crop = s_rgb[y0_p:y1_p, x0_p:x1_p]
+                # Inset 2 px on each edge to shed 1-px PPTX/GSlides anti-alias border seam
+                if roi_crop.shape[0] > 40 and roi_crop.shape[1] > 40:
+                    roi_crop = roi_crop[2:-2, 2:-2]
+                s_rgb = roi_crop
                 used_pptx_roi = True
         res = _shift_invariant_ink_diff(
             s_rgb,
@@ -1364,22 +1557,30 @@ def verify_slides_sync(
             findings.append(finding)
 
     if not pairs:
+        rc = "UNMATCHED_SLIDE_FILENAME_PATTERN" if unmatched_pptx_pattern else "NO_SLIDE_PLATE_PAIRS_MATCHED"
         findings.append(
             {
-                "rule_code": "NO_SLIDE_PLATE_PAIRS_MATCHED",
+                "rule_code": rc,
                 "severity": "CRITICAL",
                 "line": 1,
                 "file": str(sdir),
-                "detail": f"Could not pair any slide PNGs in '{sdir}' with plates in '{pdir}'.",
+                "detail": (
+                    f"PPTX ROI map had {len(pptx_roi_map)} slide(s), but none matched slide render filenames in '{sdir}' "
+                    "(refusing silent positional fallback)."
+                    if unmatched_pptx_pattern
+                    else f"Could not pair any slide PNGs in '{sdir}' with plates in '{pdir}'."
+                ),
             }
         )
 
+    max_obs_diff = int(max((c["total_ink_diff_px"] for c in comparisons), default=0))
     passed = len(findings) == 0
     return {
         "status": "SLIDES-SYNCED" if passed else "SLIDES-OUT-OF-SYNC",
         "passed": passed,
         "slides_checked": len(comparisons),
         "max_ink_diff_px": int(max_ink_diff_px),
+        "max_observed_ink_diff_px": max_obs_diff,
         "comparisons": comparisons,
         "total_findings": len(findings),
         "findings": findings,

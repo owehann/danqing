@@ -1093,6 +1093,189 @@ def audit_script_v321_semantics(
                     }
                 )
 
+    # ------------------------------------------------------------------
+    # v3.6.2: ZERO_SAMPLE_CATEGORY_KEY_MISMATCH, SILENT_PALETTE_DEFAULT_COLLISION,
+    #         PREPLOT_CLIP_WITHOUT_COLORBAR_EXTEND, FDR_LABEL_WITHOUT_PASSING_FDR_DATA
+    # ------------------------------------------------------------------
+    # A) Collect module/script palette dicts & class lists (e.g. CNA_PAL, GLUL_CLASSES_ORDERED)
+    hex_pat_v362 = re.compile(r"^#[0-9A-Fa-f]{6}$")
+    palette_dicts: dict[str, dict[str, str]] = {}
+    class_collections: dict[str, tuple[int, list[str]]] = {}
+    for nd in ast.walk(tree):
+        if isinstance(nd, ast.Assign) and len(nd.targets) == 1 and isinstance(nd.targets[0], ast.Name):
+            vname = nd.targets[0].id
+            ln_v = getattr(nd, "lineno", 1)
+            if isinstance(nd.value, ast.Dict):
+                d_map: dict[str, str] = {}
+                for k_n, v_n in zip(nd.value.keys, nd.value.values):
+                    if isinstance(k_n, ast.Constant) and isinstance(k_n.value, str) and isinstance(v_n, ast.Constant) and isinstance(v_n.value, str):
+                        d_map[k_n.value] = v_n.value
+                if len(d_map) >= 3:
+                    if sum(1 for v in d_map.values() if hex_pat_v362.match(v)) >= 3:
+                        palette_dicts[vname] = d_map
+                    class_collections[vname] = (ln_v, list(d_map.keys()))
+            elif isinstance(nd.value, (ast.List, ast.Tuple)):
+                keys_l: list[str] = []
+                for el in nd.value.elts:
+                    if isinstance(el, ast.Constant) and isinstance(el.value, str):
+                        keys_l.append(el.value)
+                    elif isinstance(el, (ast.Tuple, ast.List)) and el.elts and isinstance(el.elts[0], ast.Constant) and isinstance(el.elts[0].value, str):
+                        keys_l.append(el.elts[0].value)
+                if len(keys_l) >= 3:
+                    class_collections[vname] = (ln_v, keys_l)
+
+    # B) SILENT_PALETTE_DEFAULT_COLLISION: PAL.get(key, "#HEX") where #HEX already belongs to PAL
+    if palette_dicts and "# PALETTE_FALLBACK_VERIFIED:" not in src:
+        seen_pal_col: set[tuple[str, str]] = set()
+        for nd in ast.walk(tree):
+            if (
+                isinstance(nd, ast.Call)
+                and isinstance(nd.func, ast.Attribute)
+                and nd.func.attr == "get"
+                and isinstance(nd.func.value, ast.Name)
+                and nd.func.value.id in palette_dicts
+                and len(nd.args) >= 2
+                and isinstance(nd.args[1], ast.Constant)
+                and isinstance(nd.args[1].value, str)
+                and hex_pat_v362.match(nd.args[1].value)
+            ):
+                pnm = nd.func.value.id
+                def_hex = nd.args[1].value.upper()
+                existing_hexes = {v.upper(): k for k, v in palette_dicts[pnm].items() if hex_pat_v362.match(v)}
+                if def_hex in existing_hexes and (pnm, def_hex) not in seen_pal_col:
+                    seen_pal_col.add((pnm, def_hex))
+                    findings.append(
+                        {
+                            "rule_code": "SILENT_PALETTE_DEFAULT_COLLISION",
+                            "severity": "HIGH",
+                            "line": getattr(nd, "lineno", 1),
+                            "file": fname,
+                            "detail": (
+                                f"'{pnm}.get(..., {nd.args[1].value!r})' silently falls back to color {def_hex} "
+                                f"already assigned to '{existing_hexes[def_hex]}', causing silent category color collisions."
+                            ),
+                        }
+                    )
+
+    # C) ZERO_SAMPLE_CATEGORY_KEY_MISMATCH: script category dict/list key matches 0 rows in referenced CSV while sibling CSV class is unmatched
+    if loaded_tables and class_collections:
+        seen_cat_mm: set[tuple[str, str]] = set()
+        unique_loaded = {str(fp): (fp, flds, rws) for fp, flds, rws in loaded_tables.values()}
+        for _fp_s, (fp_t, flds_t, rws_t) in unique_loaded.items():
+            for col_t in flds_t:
+                vals_t = {str(r.get(col_t) or "").strip() for r in rws_t if str(r.get(col_t) or "").strip()}
+                if not (2 <= len(vals_t) <= 30):
+                    continue
+                for coll_nm, (coll_ln, coll_keys) in class_collections.items():
+                    coll_set = set(coll_keys)
+                    exact_hits = coll_set & vals_t
+                    if len(exact_hits) < 2:
+                        continue
+                    unmatched_csv = sorted(vals_t - coll_set)
+                    zero_script_keys = sorted(coll_set - vals_t)
+                    if not unmatched_csv or not zero_script_keys:
+                        continue
+                    for u_csv in unmatched_csv:
+                        u_toks = {t for t in re.split(r"[^a-z0-9]+", u_csv.lower()) if len(t) >= 3}
+                        for z_key in zero_script_keys:
+                            z_toks = {t for t in re.split(r"[^a-z0-9]+", z_key.lower()) if len(t) >= 3}
+                            if not u_toks or not z_toks:
+                                continue
+                            ov = len(u_toks & z_toks) / float(max(1, min(len(u_toks), len(z_toks))))
+                            if ov >= 0.50 and (coll_nm, u_csv) not in seen_cat_mm:
+                                seen_cat_mm.add((coll_nm, u_csv))
+                                findings.append(
+                                    {
+                                        "rule_code": "ZERO_SAMPLE_CATEGORY_KEY_MISMATCH",
+                                        "severity": "CRITICAL",
+                                        "line": coll_ln,
+                                        "file": fname,
+                                        "table": fp_t.name,
+                                        "column": col_t,
+                                        "detail": (
+                                            f"Category map '{coll_nm}' looks up {z_key!r} (0 matching rows in "
+                                            f"'{fp_t.name}:{col_t}'), silently dropping real category {u_csv!r}."
+                                        ),
+                                    }
+                                )
+                                break
+
+    # D) FDR_LABEL_WITHOUT_PASSING_FDR_DATA: figure asserts FDR<0.05 while upstream table has 0 FDR cols or 0 rows < 0.05
+    _fdr_claim_rx = re.compile(r"(?i)(?:\b(?:bh[-_\s]?)?fdr|\bq)\s*[<≤]\s*0\.05\b")
+    _fdr_neg_rx = re.compile(r"(?i)(?:\b0\s*/\s*\d+\b|\bnone\b|\bno\s+(?:pair|gene|feature|hit|row)s?\s+(?:pass|reach)|nominal|exploratory|≥\s*0\.05|>=\s*0\.05)")
+    _fdr_col_rx_v362 = re.compile(r"(?i)(?:^|_)(?:fdr|bh_fdr|fdr_bh|padj|p_adj|adj_p|q_?val(?:ue)?|bonferroni|holm)(?:$|_)")
+    _raw_p_col_rx_v362 = re.compile(r"(?i)(?:^|_)(?:p|pval|p_val|p_value|perm_?p|blockperm|wilcox_p|mwu_p|cox_p)(?:$|_)")
+    if loaded_tables:
+        seen_fdr_lbl: set[tuple[str, str]] = set()
+        for sc_name, sc_node, s_ln, e_ln, sc_txt in scopes:
+            sc_fdr_hits = [
+                (ln_s, txt_s)
+                for ln_s, txt_s in plot_strings
+                if s_ln <= ln_s <= e_ln and _fdr_claim_rx.search(txt_s) and not _fdr_neg_rx.search(txt_s)
+            ]
+            if not sc_fdr_hits:
+                continue
+            sc_tables = [
+                (fp_t, flds_t, rws_t)
+                for rel_k, (fp_t, flds_t, rws_t) in loaded_tables.items()
+                if fp_t.name in sc_txt or rel_k in sc_txt
+            ]
+            if not sc_tables:
+                continue
+            # Deduplicate by path
+            sc_tables_u = list({str(x[0]): x for x in sc_tables}.values())
+            for fp_t, flds_t, rws_t in sc_tables_u:
+                fdr_cols_t = [c for c in flds_t if _fdr_col_rx_v362.search(c) and not re.match(r"(?i)^(?:n|num|count|pass|sig)_", c)]
+                raw_cols_t = [c for c in flds_t if _raw_p_col_rx_v362.search(c) and c not in fdr_cols_t]
+                ln_hit, txt_hit = sc_fdr_hits[0]
+                if not fdr_cols_t and raw_cols_t:
+                    k_f = (sc_name, fp_t.name)
+                    if k_f not in seen_fdr_lbl:
+                        seen_fdr_lbl.add(k_f)
+                        findings.append(
+                            {
+                                "rule_code": "FDR_LABEL_WITHOUT_PASSING_FDR_DATA",
+                                "severity": "CRITICAL",
+                                "line": ln_hit,
+                                "file": fname,
+                                "table": fp_t.name,
+                                "detail": (
+                                    f"Scope '{sc_name}' labels {txt_hit[:60]!r} with 'FDR<0.05', but upstream table "
+                                    f"'{fp_t.name}' has ZERO FDR/adjusted-p columns (only raw/perm p columns {raw_cols_t[:3]})."
+                                ),
+                            }
+                        )
+                elif fdr_cols_t:
+                    # Check if ANY row across all FDR columns actually passes < 0.05
+                    fdr_vals_all: list[float] = []
+                    for fc in fdr_cols_t:
+                        for rw in rws_t:
+                            raw_v = rw.get(fc)
+                            try:
+                                fv = float(raw_v)  # type: ignore[arg-type]
+                                if math.isfinite(fv) and 0.0 <= fv <= 1.0:
+                                    fdr_vals_all.append(fv)
+                            except (TypeError, ValueError):
+                                pass
+                    if fdr_vals_all and min(fdr_vals_all) >= 0.05:
+                        k_f = (sc_name, fp_t.name)
+                        if k_f not in seen_fdr_lbl:
+                            seen_fdr_lbl.add(k_f)
+                            findings.append(
+                                {
+                                    "rule_code": "FDR_LABEL_WITHOUT_PASSING_FDR_DATA",
+                                    "severity": "CRITICAL",
+                                    "line": ln_hit,
+                                    "file": fname,
+                                    "table": fp_t.name,
+                                    "min_fdr": round(min(fdr_vals_all), 6),
+                                    "detail": (
+                                        f"Scope '{sc_name}' labels {txt_hit[:60]!r} with 'FDR<0.05', but 0/{len(fdr_vals_all)} "
+                                        f"values in '{fp_t.name}' pass FDR<0.05 (min={min(fdr_vals_all):.6f})."
+                                    ),
+                                }
+                            )
+
     # v3.4.2 R26+R27 Iron-Law Checks: BARE_SAVEFIG_WITHOUT_VERIFIED, UNCENTERED_DIVERGING_HEATMAP_NORM, MIXED_UNIT_SINGLE_AXIS
     findings.extend(audit_script_v342_r27_iron_laws(src, tree, script_path, allow_bare_savefig=allow_bare_savefig))
 
@@ -1242,6 +1425,74 @@ def audit_script_v342_r27_iron_laws(
                         "file": fname,
                         "detail": (
                             f"Line {ln} {fn_name}() mixes incompatible statistical/physical units {fams_hit} on a single axis: '{joined[:120]}'."
+                        ),
+                    }
+                )
+
+    # 4. v3.6.2: PREPLOT_CLIP_WITHOUT_COLORBAR_EXTEND — catch np.clip()/.clip() before scatter/imshow
+    #    paired with colorbar() lacking extend='max'/'min'/'both' (closes S01_Fig07 silent clipping bypass)
+    if "# CLIPPING_DISCLOSED:" not in src and "# CLIPPING_OPT_OUT_VERIFIED:" not in src:
+        def _is_clip_call(expr: ast.AST) -> bool:
+            if not isinstance(expr, ast.Call):
+                return False
+            if isinstance(expr.func, ast.Attribute) and expr.func.attr == "clip":
+                return True
+            if isinstance(expr.func, ast.Name) and expr.func.id == "clip":
+                return True
+            return False
+
+        func_scopes_clip: list[ast.AST] = [
+            nd for nd in ast.walk(tree) if isinstance(nd, (ast.FunctionDef, ast.AsyncFunctionDef))
+        ]
+        if not func_scopes_clip:
+            func_scopes_clip = [tree]
+        seen_clip_ln: set[int] = set()
+        for fsc in func_scopes_clip:
+            clipped_vars: set[str] = set()
+            clip_plot_ln: int | None = None
+            has_cbar = False
+            cbar_has_extend = False
+            for nd in ast.walk(fsc):
+                if isinstance(nd, ast.Assign) and _is_clip_call(nd.value):
+                    for tgt in nd.targets:
+                        if isinstance(tgt, ast.Name):
+                            clipped_vars.add(tgt.id)
+                elif isinstance(nd, ast.Call):
+                    fn_c = nd.func.attr if isinstance(nd.func, ast.Attribute) else (nd.func.id if isinstance(nd.func, ast.Name) else "")
+                    if fn_c == "colorbar":
+                        has_cbar = True
+                        for kw in nd.keywords:
+                            if kw.arg == "extend" and isinstance(kw.value, ast.Constant) and str(kw.value.value).lower() in ("max", "min", "both"):
+                                cbar_has_extend = True
+                    elif fn_c in {"scatter", "imshow", "pcolormesh", "hexbin"}:
+                        # Check c= kwarg or data positional arg for direct np.clip(...) or clipped_vars
+                        check_nodes: list[ast.AST] = []
+                        if fn_c == "scatter":
+                            for kw in nd.keywords:
+                                if kw.arg == "c":
+                                    check_nodes.append(kw.value)
+                            if len(nd.args) >= 4:
+                                check_nodes.append(nd.args[3])
+                        else:
+                            if nd.args:
+                                check_nodes.append(nd.args[0])
+                        for cn in check_nodes:
+                            hit_clip = _is_clip_call(cn) or any(
+                                isinstance(sub, ast.Name) and sub.id in clipped_vars for sub in ast.walk(cn)
+                            )
+                            if hit_clip and clip_plot_ln is None:
+                                clip_plot_ln = getattr(nd, "lineno", 1)
+            if clip_plot_ln is not None and has_cbar and not cbar_has_extend and clip_plot_ln not in seen_clip_ln:
+                seen_clip_ln.add(clip_plot_ln)
+                findings.append(
+                    {
+                        "rule_code": "COLORBAR_CLIPPING_WITHOUT_EXTEND",
+                        "severity": "HIGH",
+                        "line": clip_plot_ln,
+                        "file": fname,
+                        "detail": (
+                            f"Line {clip_plot_ln} passes pre-clipped np.clip()/.clip() data into a color-mapped plot "
+                            "while colorbar() omits extend='max'/'min'/'both' (silent saturation clipping)."
                         ),
                     }
                 )

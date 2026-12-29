@@ -122,6 +122,8 @@ _INTERNAL_AUDIT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("CLEAN_COHORT_INTERNAL", re.compile(r"\bClean[- ]?(?:[1-9]\d?)\b", re.IGNORECASE)),
     ("WAVE_INTERNAL", re.compile(r"\bWave\s+[1-9]\b", re.IGNORECASE)),
     ("SAP_VERSION_INTERNAL", re.compile(r"\bSAP\s+v\d+(?:\.\d+)?\b", re.IGNORECASE)),
+    ("INTERNAL_DECK_CODE", re.compile(r"\b(?:EX[12]|Main[12])\b")),
+    ("EXTENDED_DATA_PREFIX", re.compile(r"(?:^|\b)Extended\s+Data\s+\d+\s*:", re.IGNORECASE)),
 )
 
 _CONSOLE_JARGON_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
@@ -3724,7 +3726,8 @@ def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]
                     ),
                 )
 
-        # Reference lines (axvline/axhline/spans) and horizontal significance brackets
+        # Reference lines (axvline/axhline/spans), horizontal significance brackets & v3.6.2 leader lines
+        leader_segs: list[tuple[str, tuple[float, float], tuple[float, float], Any, Any]] = []
         for l_idx, line in enumerate(getattr(ax, "lines", []) or []):
             if not line.get_visible():
                 continue
@@ -3761,6 +3764,7 @@ def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]
                     cx1, cy1 = clipped[1]
                     dx = abs(cx1 - cx0)
                     dy = abs(cy1 - cy0)
+                    seg_len = float(np.hypot(cx1 - cx0, cy1 - cy0))
                     if dx <= 1.5 and dy >= 0.40 * ax_h:
                         ref_and_bracket_segs.append(
                             ("REF_LINE_TEXT_COLLISION", f"ax[{ax_idx}].refline[{l_idx}]", clipped[0], clipped[1], ax)
@@ -3773,6 +3777,9 @@ def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]
                         ref_and_bracket_segs.append(
                             ("TEXT_BRACKET_COLLISION", f"ax[{ax_idx}].bracket[{l_idx}]", clipped[0], clipped[1], ax)
                         )
+                    elif seg_len >= 8.0 and (dx > 1.5 and dy > 1.5):
+                        # 2-point diagonal callout / leader line segment (e.g. Gas6-Axl -> label)
+                        leader_segs.append((f"ax[{ax_idx}].leader[{l_idx}]", clipped[0], clipped[1], ax, None))
             elif len(disp) == 4:
                 # Standard U-shaped 4-point significance bracket: [(x0, y0), (x0, y1), (x1, y1), (x1, y0)]
                 dx_left = abs(float(disp[1, 0] - disp[0, 0]))
@@ -3786,6 +3793,42 @@ def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]
                     if clipped is not None:
                         ref_and_bracket_segs.append(
                             ("TEXT_BRACKET_COLLISION", f"ax[{ax_idx}].bracket[{l_idx}]", clipped[0], clipped[1], ax)
+                        )
+
+        # Also collect Annotation arrow segments for leader-through-other-text detection
+        for t_idx, t_art in enumerate(getattr(ax, "texts", []) or []):
+            if not t_art.get_visible():
+                continue
+            ap = getattr(t_art, "arrow_patch", None)
+            if ap is not None and ap.get_visible():
+                try:
+                    p_start = ax.transData.transform(t_art.xy) if getattr(t_art, "xycoords", "data") == "data" else None
+                    tbb_own = _bbox_tuple(t_art.get_window_extent(renderer))
+                    if p_start is not None and _bbox_valid(tbb_own):
+                        p_end = (0.5 * (tbb_own[0] + tbb_own[2]), 0.5 * (tbb_own[1] + tbb_own[3]))
+                        if float(np.hypot(p_end[0] - float(p_start[0]), p_end[1] - float(p_start[1]))) >= 8.0:
+                            leader_segs.append((f"ax[{ax_idx}].arrow[{t_idx}]", (float(p_start[0]), float(p_start[1])), p_end, ax, tbb_own))
+                except Exception:
+                    pass
+        if leader_segs:
+            for l_nm, lp0, lp1, l_ax, own_bb in leader_segs:
+                for nt, bt, t_ax, has_opaque_bg in free_texts:
+                    if t_ax is not l_ax:
+                        continue
+                    if own_bb is not None and bt == own_bb:
+                        continue
+                    # Skip the leader's own attached endpoint text (either endpoint within 8 px of text bbox)
+                    def _pt_near_box(pt: tuple[float, float], b: tuple[float, float, float, float], margin: float = 8.0) -> bool:
+                        return (b[0] - margin <= pt[0] <= b[2] + margin) and (b[1] - margin <= pt[1] <= b[3] + margin)
+                    if _pt_near_box(lp0, bt) or _pt_near_box(lp1, bt):
+                        continue
+                    if _segment_intersects_bbox(lp0, lp1, bt, pad_px=0.0):
+                        _add(
+                            "LEADER_LINE_TEXT_COLLISION",
+                            nt,
+                            l_nm,
+                            f"Leader/callout line {l_nm} cuts directly through unrelated Text bbox {nt}",
+                            severity="HIGH",
                         )
 
         # PathCollection (scatter dots) & LineCollection (errorbars)
@@ -4897,6 +4940,7 @@ def audit_visual_bundle(
     scripts: Sequence[str | Path] = (),
     images: Sequence[str | Path] = (),
     figures_dir: str | Path | None = None,
+    pptx_path: str | Path | None = None,
     evidence_bundle: str | Path | None = None,
     target_width_in: float = 9.2,
     min_l: float = 95.0,
@@ -4905,9 +4949,30 @@ def audit_visual_bundle(
     serial: bool = False,
     max_workers: int | None = None,
 ) -> dict[str, Any]:
-    """Run all P5 + v3.0 + v3.2.1 visual hygiene, cross-panel & provenance gates over plotting scripts and raster images."""
+    """Run all P5 + v3.0 + v3.2.1 + v3.6.2 visual hygiene, PPTX width/title & provenance gates."""
     script_reports: list[dict[str, Any]] = []
     all_findings: list[dict[str, Any]] = []
+
+    # v3.6.2: Ground target_width_in and host slide titles against real PPTX when --pptx is provided
+    pptx_sync_report: dict[str, Any] | None = None
+    eff_target_width = float(target_width_in)
+    if pptx_path:
+        from .image_forensics import verify_pptx_media_sync
+
+        pptx_sync_report = verify_pptx_media_sync(pptx_path, figures_dir)
+        gmin_w = pptx_sync_report.get("global_min_embedded_width_in")
+        if isinstance(gmin_w, (int, float)) and float(gmin_w) > 0:
+            eff_target_width = min(eff_target_width, float(gmin_w))
+        for pf_px in pptx_sync_report.get("findings") or []:
+            all_findings.append(
+                {
+                    "rule_code": str(pf_px.get("rule_code") or "PPTX_MEDIA_SYNC"),
+                    "severity": str(pf_px.get("severity") or "CRITICAL"),
+                    "line": 1,
+                    "file": str(pf_px.get("file") or Path(pptx_path).name),
+                    "detail": str(pf_px.get("detail") or ""),
+                }
+            )
 
     allowed_scope: str | None = None
     if evidence_bundle:
@@ -4925,8 +4990,8 @@ def audit_visual_bundle(
 
     def _audit_one_script(sp: str | Path) -> dict[str, Any]:
         if Path(sp).suffix.lower() == ".r":
-            return audit_r_plotting_script(sp, target_width_in=target_width_in)
-        return audit_plotting_script(sp, target_width_in=target_width_in, allowed_claim_scope=allowed_scope)
+            return audit_r_plotting_script(sp, target_width_in=eff_target_width)
+        return audit_plotting_script(sp, target_width_in=eff_target_width, allowed_claim_scope=allowed_scope)
 
     def _run_scripts_stage() -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         if not scripts:
@@ -5049,11 +5114,109 @@ def audit_visual_bundle(
             }
         )
 
+    # v3.6.2: PPTX-grounded projected font shrink & redundant inner English suptitle audit across figures_dir canvases
+    if pptx_sync_report is not None and figures_dir is not None and Path(figures_dir).is_dir():
+        fdir_p = Path(figures_dir).expanduser().resolve()
+        plate_min_w_map = dict(pptx_sync_report.get("plate_min_embedded_width") or {})
+        slide_titles_map = dict(pptx_sync_report.get("slide_titles_by_num") or {})
+        plate_to_slide_titles: dict[str, list[str]] = {}
+        for ent_px in pptx_sync_report.get("entries") or []:
+            sn_key = str(ent_px.get("slide_num"))
+            st_list = slide_titles_map.get(sn_key) or []
+            for mp_nm in ent_px.get("matched_plates") or []:
+                plate_to_slide_titles.setdefault(mp_nm, []).extend(st_list)
+
+        def _title_tokens(s: str) -> set[str]:
+            stop = {"the", "and", "for", "with", "from", "into", "that", "this", "across", "over", "under", "via", "data", "fig", "figure"}
+            return {w for w in re.findall(r"[a-z0-9]{3,}", s.lower()) if w not in stop}
+
+        for cj_p in sorted(fdir_p.rglob("*.canvas.json")):
+            if not cj_p.is_file():
+                continue
+            try:
+                cj_obj = json.loads(cj_p.read_text(encoding="utf-8"))
+            except Exception:
+                continue
+            if not isinstance(cj_obj, dict):
+                continue
+            out_nm = str(cj_obj.get("output_file") or cj_p.name.replace(".canvas.json", ""))
+            # 1. PPTX real-width projected font shrink audit
+            act_w = plate_min_w_map.get(out_nm)
+            decl_w = cj_obj.get("target_width_in")
+            fig_w = cj_obj.get("fig_width_in")
+            min_eff = cj_obj.get("min_eff_pt_observed")
+            if isinstance(act_w, (int, float)) and float(act_w) > 0:
+                if isinstance(decl_w, (int, float)) and float(decl_w) > 0 and float(act_w) < float(decl_w) * 0.95:
+                    all_findings.append(
+                        {
+                            "rule_code": "EMBEDDED_WIDTH_SMALLER_THAN_DECLARED",
+                            "severity": "HIGH",
+                            "line": 1,
+                            "file": out_nm,
+                            "detail": (
+                                f"PPTX embeds '{out_nm}' at {float(act_w):.2f} in vs canvas-declared "
+                                f"target_width_in={float(decl_w):.2f} in (>5% narrower)."
+                            ),
+                        }
+                    )
+                if isinstance(min_eff, (int, float)) and isinstance(decl_w, (int, float)) and float(decl_w) > 0:
+                    proj_min = float(min_eff) * (float(act_w) / float(decl_w))
+                    if proj_min < 7.0 - 1e-3:
+                        all_findings.append(
+                            {
+                                "rule_code": "PROJECTED_FONT_BELOW_7PT_IN_PPTX",
+                                "severity": "CRITICAL",
+                                "line": 1,
+                                "file": out_nm,
+                                "projected_min_eff_pt": round(proj_min, 2),
+                                "detail": (
+                                    f"At real PPTX width {float(act_w):.2f} in, '{out_nm}' min projected font "
+                                    f"shrinks to {proj_min:.2f} pt (< 7.0 pt floor)."
+                                ),
+                            }
+                        )
+            # 2. Redundant inner English main title (suptitle / top-band figure_text duplicating host PPTX slide title)
+            host_titles = plate_to_slide_titles.get(out_nm) or []
+            if host_titles:
+                host_toks = set().union(*(_title_tokens(ht) for ht in host_titles)) if host_titles else set()
+                for te in cj_obj.get("text_entries") or []:
+                    if not isinstance(te, dict):
+                        continue
+                    role_t = str(te.get("role") or "")
+                    txt_t = str(te.get("text") or "").strip()
+                    raw_pt_t = float(te.get("raw_pt") or 0.0)
+                    y_norm_t = te.get("y_norm")
+                    is_inner_banner = (
+                        role_t == "suptitle"
+                        or (role_t == "figure_text" and raw_pt_t >= 10.0 and (y_norm_t is None or float(y_norm_t) >= 0.85))
+                    )
+                    if not is_inner_banner or len(txt_t) < 12:
+                        continue
+                    inner_toks = _title_tokens(txt_t)
+                    if not inner_toks:
+                        continue
+                    jacc = len(inner_toks & host_toks) / float(max(1, len(inner_toks | host_toks)))
+                    overlap_frac = len(inner_toks & host_toks) / float(max(1, min(len(inner_toks), len(host_toks))))
+                    if jacc >= 0.35 or (len(inner_toks & host_toks) >= 3 and overlap_frac >= 0.50):
+                        all_findings.append(
+                            {
+                                "rule_code": "REDUNDANT_INNER_SUPTITLE",
+                                "severity": "HIGH",
+                                "line": 1,
+                                "file": out_nm,
+                                "detail": (
+                                    f"Inner English figure title {txt_t[:80]!r} duplicates host PPTX slide title "
+                                    f"{host_titles[0][:80]!r} (remove redundant baked-in figure banner)."
+                                ),
+                            }
+                        )
+                        break
+
     passed = len(all_findings) == 0
     out: dict[str, Any] = {
         "verdict": "VISUAL-CLEAN" if passed else "VISUAL-REJECTED",
         "passed": passed,
-        "target_width_in": float(target_width_in),
+        "target_width_in": float(eff_target_width),
         "scripts_audited": script_reports,
         "images_audited": [Path(i).name for i in images],
         "microscopy_luminance": lum_report,
@@ -5062,6 +5225,8 @@ def audit_visual_bundle(
         "total_findings": len(all_findings),
         "findings": all_findings,
     }
+    if pptx_sync_report is not None:
+        out["pptx_sync_report"] = {k: v for k, v in pptx_sync_report.items() if k != "entries"}
     if provenance_report is not None:
         out["provenance_verification"] = provenance_report
         out["bold_ratio_summary"] = provenance_report.get("bold_ratio_summary")

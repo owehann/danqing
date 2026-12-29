@@ -658,20 +658,26 @@ def extract_figure_canvas_manifest(
             return
         raw_pt = float(artist.get_fontsize()) if hasattr(artist, "get_fontsize") else 0.0
         eff_pt = round(raw_pt * scale, 3) if raw_pt > 0 else 0.0
-        entries.append(
-            {
-                "role": role,
-                "text": txt,
-                "raw_pt": round(raw_pt, 3),
-                "eff_pt": eff_pt,
-                "is_bold": _artist_is_bold(artist),
-            }
-        )
+        entry_rec: dict[str, Any] = {
+            "role": role,
+            "text": txt,
+            "raw_pt": round(raw_pt, 3),
+            "eff_pt": eff_pt,
+            "is_bold": _artist_is_bold(artist),
+        }
+        if role in ("figure_text", "suptitle"):
+            try:
+                tbb_ft = artist.get_window_extent(renderer)
+                fig_h_px_ft = max(1.0, float(fig.bbox.height))
+                entry_rec["y_norm"] = round(0.5 * (float(tbb_ft.y0) + float(tbb_ft.y1)) / fig_h_px_ft, 4)
+            except Exception:
+                pass
+        entries.append(entry_rec)
 
-    for ft in getattr(fig, "texts", []):
-        _add_artist("figure_text", ft)
     if getattr(fig, "_suptitle", None) is not None:
         _add_artist("suptitle", fig._suptitle)
+    for ft in getattr(fig, "texts", []):
+        _add_artist("figure_text", ft)
 
     axes_geometries: list[dict[str, Any]] = []
     clipping_hits: list[dict[str, Any]] = []
@@ -2111,6 +2117,69 @@ def extract_figure_canvas_manifest(
                                     ),
                                 }
                             )
+            # (c) v3.6.2: Sparse/NA Rectangle-patch matrix heatmaps (e.g. Main2 S043 drawn with ax.add_patch(Rectangle))
+            if not getattr(ax, "images", []):
+                ax_bg_p = getattr(ax, "patch", None)
+                grid_rects: list[Any] = []
+                for p_rect in getattr(ax, "patches", []) or []:
+                    if p_rect is ax_bg_p or id(p_rect) in bar_patch_ids or not p_rect.get_visible():
+                        continue
+                    if isinstance(p_rect, Rectangle) and not isinstance(p_rect, FancyBboxPatch):
+                        if isinstance(p_rect.get_data_transform(), BlendedGenericTransform):
+                            continue
+                        rw = abs(float(p_rect.get_width()))
+                        rh = abs(float(p_rect.get_height()))
+                        if rw > 1e-6 and rh > 1e-6:
+                            grid_rects.append((p_rect, round(float(p_rect.get_x()), 3), round(float(p_rect.get_y()), 3), rw, rh))
+                if len(grid_rects) >= 6:
+                    rws = [g[3] for g in grid_rects]
+                    rhs = [g[4] for g in grid_rects]
+                    med_w = float(np.median(rws))
+                    med_h = float(np.median(rhs))
+                    uniform_rects = [
+                        g for g in grid_rects
+                        if abs(g[3] - med_w) <= 0.20 * max(med_w, 1e-6) and abs(g[4] - med_h) <= 0.20 * max(med_h, 1e-6)
+                    ]
+                    uniq_rx = {round(g[1] / max(med_w, 1e-6), 1) for g in uniform_rects}
+                    uniq_ry = {round(g[2] / max(med_h, 1e-6), 1) for g in uniform_rects}
+                    if len(uniform_rects) >= 6 and len(uniq_rx) >= 2 and len(uniq_ry) >= 2:
+                        total_rcells = max(len(uniform_rects), len(uniq_rx) * len(uniq_ry))
+                        missing_rcells = max(0, len(uniq_rx) * len(uniq_ry) - len(uniform_rects))
+                        # Collect NA/ND/blank labels centered inside cells
+                        na_text_centers: list[tuple[float, float]] = []
+                        for _tx in getattr(ax, "texts", []) or []:
+                            if not _tx.get_visible():
+                                continue
+                            _ts = str(_tx.get_text() or "").strip().upper()
+                            if _ts in {"NA", "N/A", "ND", "NAN", "—", "-", ""}:
+                                try:
+                                    _pos = _tx.get_position()
+                                    na_text_centers.append((float(_pos[0]), float(_pos[1])))
+                                except Exception:
+                                    pass
+                        blank_rcells = missing_rcells
+                        for p_r, rx0, ry0, rw, rh in uniform_rects:
+                            has_hatch = bool(p_r.get_hatch())
+                            has_na_lbl = any(
+                                (rx0 - 0.1 * rw <= cx <= rx0 + 1.1 * rw) and (ry0 - 0.1 * rh <= cy <= ry0 + 1.1 * rh)
+                                for cx, cy in na_text_centers
+                            )
+                            if has_hatch or has_na_lbl:
+                                blank_rcells += 1
+                        blank_frac_r = blank_rcells / float(max(1, total_rcells))
+                        if blank_frac_r > 0.40:
+                            stat_graphics_hits.append(
+                                {
+                                    "rule_code": "SPARSE_MAIN_DIRECTORY_PANEL",
+                                    "severity": "HIGH",
+                                    "ax_index": ax_index,
+                                    "blank_fraction": round(blank_frac_r, 4),
+                                    "detail": (
+                                        f"Axes[{ax_index}] Rectangle-patch heatmap matrix has {blank_rcells}/{total_rcells} "
+                                        f"({blank_frac_r * 100:.1f}% > 40%) NA/hatched/empty cells; demote to Extended Data Table."
+                                    ),
+                                }
+                            )
 
         ax_pos = ax.get_position()
         ax_disp_bb = ax.get_window_extent(renderer)
@@ -2270,6 +2339,66 @@ def extract_figure_canvas_manifest(
                             }
                         )
                         break
+
+        # v3.6.2: VOLCANO_CHROMATIC_BELOW_FDR_CUTOFF (CRITICAL) — catches Combo S029 / Main2 S069
+        # where a -log10(BH-FDR) volcano draws an FDR=0.05 cutoff line (y≈1.301) yet chromatically
+        # highlights points sitting strictly BELOW y = -log10(0.05) (i.e. FDR >= 0.05, 0 passing FDR!)
+        if re.search(r"(?i)(?:-\s*log\s*10|−\s*log\s*10|\blog10\b).*(?:fdr|padj|p_?adj|q[-_ ]?val)", ax_ylabel_txt):
+            _fdr05_y = -math.log10(0.05)  # 1.30103
+            has_fdr05_ref = False
+            for _ln_v in getattr(ax, "lines", []) or []:
+                if not _ln_v.get_visible():
+                    continue
+                try:
+                    _yd = np.asarray(_ln_v.get_ydata(), dtype=float)
+                    if _yd.size >= 2 and np.all(np.isfinite(_yd)) and float(np.ptp(_yd)) < 1e-4:
+                        if abs(float(_yd[0]) - _fdr05_y) <= 0.03:
+                            has_fdr05_ref = True
+                            break
+                except Exception:
+                    pass
+            if not has_fdr05_ref and any(re.search(r"(?i)(?:fdr|q)\s*[=<≤]\s*0\.05", s) for s in ax_strings):
+                has_fdr05_ref = True
+            if has_fdr05_ref:
+                leg_v = ax.get_legend()
+                leg_v_txts = [str(lt.get_text() or "").lower() for lt in (leg_v.get_texts() if leg_v is not None else [])]
+                nominal_disclosed = any(re.search(r"(?:nominal|exploratory|raw\s*p|unadjusted)", lt) for lt in leg_v_txts)
+                if not nominal_disclosed:
+                    chrom_below = 0
+                    chrom_above = 0
+                    for _sc_v in getattr(ax, "collections", []) or []:
+                        if not _sc_v.get_visible() or not hasattr(_sc_v, "get_offsets"):
+                            continue
+                        try:
+                            _offs = np.asarray(_sc_v.get_offsets(), dtype=float)
+                            _fcs = _sc_v.get_facecolors()
+                        except Exception:
+                            continue
+                        if _offs.ndim != 2 or _offs.shape[0] == 0 or _fcs is None or len(_fcs) == 0:
+                            continue
+                        for _pi in range(_offs.shape[0]):
+                            _yv = float(_offs[_pi, 1])
+                            if not math.isfinite(_yv):
+                                continue
+                            _fc = _fcs[_pi] if len(_fcs) > _pi else _fcs[0]
+                            if _rgba_is_chromatic(_fc):
+                                if _yv < _fdr05_y - 1e-4:
+                                    chrom_below += 1
+                                else:
+                                    chrom_above += 1
+                    if chrom_below >= 3 and chrom_above == 0:
+                        stat_graphics_hits.append(
+                            {
+                                "rule_code": "VOLCANO_CHROMATIC_BELOW_FDR_CUTOFF",
+                                "severity": "CRITICAL",
+                                "ax_index": ax_index,
+                                "chromatic_below_fdr05_count": chrom_below,
+                                "detail": (
+                                    f"Axes[{ax_index}] (-log10 FDR volcano) chromatically highlights {chrom_below} point(s) "
+                                    f"strictly below the FDR=0.05 cutoff (y={_fdr05_y:.3f}) with 0 points passing FDR<0.05."
+                                ),
+                            }
+                        )
 
         # P12-5: UNADJUSTED_CI_WITHOUT_FDR_DISCLOSURE (Path A: ClaimHandle-grounded; Path B: multi-row forest geometry)
         eff_hdr = " ".join(s for s in (ax_xlabel_txt, ax_ylabel_txt, ax_title_txt) if s)
@@ -2697,12 +2826,18 @@ def extract_figure_canvas_manifest(
                 leg_bbox_px = []
             leg_labels_m = [str(lt.get_text() or "").strip() for lt in leg.get_texts()]
             leg_handle_rgbs: list[tuple[float, float, float]] = []
+            leg_handle_pairs: list[tuple[str, tuple[float, float, float], str]] = []
             raw_handles = getattr(leg, "legend_handles", None)
             if raw_handles is None:
                 raw_handles = getattr(leg, "legendHandles", [])
-            for lh in raw_handles or []:
+            for _lh_idx, lh in enumerate(raw_handles or []):
                 c_cand = None
+                h_kind = type(lh).__name__
                 try:
+                    if hasattr(lh, "get_marker") and str(lh.get_marker() or "") not in ("", "None", "none", " "):
+                        h_kind = f"marker:{lh.get_marker()}"
+                    elif hasattr(lh, "get_linestyle") and str(lh.get_linestyle() or "") not in ("", "None", "none", " "):
+                        h_kind = f"line:{lh.get_linestyle()}"
                     if hasattr(lh, "get_facecolor"):
                         fc = lh.get_facecolor()
                         if hasattr(fc, "__len__") and len(fc) > 0:
@@ -2717,7 +2852,10 @@ def extract_figure_canvas_manifest(
                     try:
                         from matplotlib.colors import to_rgb
                         rgb_t = to_rgb(c_cand)
-                        leg_handle_rgbs.append((round(float(rgb_t[0]), 4), round(float(rgb_t[1]), 4), round(float(rgb_t[2]), 4)))
+                        rgb_round = (round(float(rgb_t[0]), 4), round(float(rgb_t[1]), 4), round(float(rgb_t[2]), 4))
+                        leg_handle_rgbs.append(rgb_round)
+                        lbl_h = leg_labels_m[_lh_idx] if _lh_idx < len(leg_labels_m) else ""
+                        leg_handle_pairs.append((lbl_h, rgb_round, h_kind))
                     except Exception:
                         pass
             ax_legends_meta.append(
@@ -2727,6 +2865,37 @@ def extract_figure_canvas_manifest(
                     "handle_colors": [list(c) for c in leg_handle_rgbs],
                 }
             )
+            # v3.6.2: DUPLICATE_LEGEND_CATEGORY_COLOR — detect distinct categorical legend labels sharing identical HEX
+            if len(leg_handle_pairs) >= 2:
+                _dup_leg_seen = False
+                for _li in range(len(leg_handle_pairs)):
+                    lbl_a, rgb_a, kind_a = leg_handle_pairs[_li]
+                    if not lbl_a or not _rgba_is_chromatic((*rgb_a, 1.0)):
+                        continue
+                    for _lj in range(_li + 1, len(leg_handle_pairs)):
+                        lbl_b, rgb_b, kind_b = leg_handle_pairs[_lj]
+                        if not lbl_b or lbl_a.lower() == lbl_b.lower() or not _rgba_is_chromatic((*rgb_b, 1.0)):
+                            continue
+                        if kind_a != kind_b:
+                            continue
+                        rgb_dist = math.sqrt(sum((rgb_a[k] - rgb_b[k]) ** 2 for k in range(3)))
+                        if rgb_dist < 0.05:
+                            stat_graphics_hits.append(
+                                {
+                                    "rule_code": "DUPLICATE_LEGEND_CATEGORY_COLOR",
+                                    "severity": "HIGH",
+                                    "ax_index": ax_index,
+                                    "labels": [lbl_a, lbl_b],
+                                    "detail": (
+                                        f"Axes[{ax_index}] legend assigns identical/indistinguishable color "
+                                        f"(RGB dist={rgb_dist:.4f} < 0.05) to distinct categories {lbl_a!r} and {lbl_b!r}."
+                                    ),
+                                }
+                            )
+                            _dup_leg_seen = True
+                            break
+                    if _dup_leg_seen:
+                        break
             # v3.3.0: Live LEGEND_COLOR_PARITY_MISMATCH on categorical plots with legends
             if not has_2d_heatmap and not has_colormapped_scatter and leg_handle_rgbs:
                 plotted_rgbs = _distinct_chromatic_rgbs(
@@ -2894,6 +3063,49 @@ def extract_figure_canvas_manifest(
                         ),
                     }
                 )
+
+    # v3.6.2: INTRA_FIGURE_COLOR_POLARITY_REVERSAL — catch sibling panels on the same canvas
+    # encoding red as NEGATIVE (-) in one panel and POSITIVE (+) in another panel (e.g. Combo S020)
+    try:
+        _red_pos_rx = re.compile(r"(?i)(?:\benrich\w*\b|\bup(?:reg\w*)?\b|\bpositive\b|\bgain\b|\bhigher\b|\bactivat\w*\b|\(\s*\+\s*\)|\+\s*$)")
+        _red_neg_rx = re.compile(r"(?i)(?:\bdeplet\w*\b|\bdown(?:reg\w*)?\b|\bnegative\b|\bloss\b|\blower\b|\bsuppres\w*\b|\bdeficit\b|\(\s*[-−]\s*\)|[-−]\s*$)")
+        _panel_red_pol: list[tuple[int, str, str]] = []
+        for ag_p in axes_geometries:
+            ax_pi = int(ag_p.get("ax_index", 0))
+            for lm in ag_p.get("legends") or []:
+                lbls_p = lm.get("labels") or []
+                cols_p = lm.get("handle_colors") or []
+                for lb_p, col_p in zip(lbls_p, cols_p):
+                    if not isinstance(col_p, list) or len(col_p) < 3:
+                        continue
+                    rr_c, gg_c, bb_c = float(col_p[0]), float(col_p[1]), float(col_p[2])
+                    is_red_fam = (rr_c >= 0.65 and gg_c <= 0.45 and bb_c <= 0.45 and (rr_c - max(gg_c, bb_c)) >= 0.25)
+                    if not is_red_fam:
+                        continue
+                    is_pos = bool(_red_pos_rx.search(str(lb_p)))
+                    is_neg = bool(_red_neg_rx.search(str(lb_p)))
+                    if is_pos and not is_neg:
+                        _panel_red_pol.append((ax_pi, "POS", str(lb_p)))
+                    elif is_neg and not is_pos:
+                        _panel_red_pol.append((ax_pi, "NEG", str(lb_p)))
+        pos_panels = [p for p in _panel_red_pol if p[1] == "POS"]
+        neg_panels = [p for p in _panel_red_pol if p[1] == "NEG"]
+        if pos_panels and neg_panels and any(pp[0] != np_[0] for pp in pos_panels for np_ in neg_panels):
+            pp0, np0 = pos_panels[0], neg_panels[0]
+            semantic_polarity_hits.append(
+                {
+                    "rule_code": "INTRA_FIGURE_COLOR_POLARITY_REVERSAL",
+                    "severity": "CRITICAL",
+                    "positive_panel": pp0[0],
+                    "negative_panel": np0[0],
+                    "detail": (
+                        f"Same figure reverses red semantic polarity across panels: Axes[{np0[0]}] maps red to "
+                        f"negative ({np0[2]!r}) while Axes[{pp0[0]}] maps red to positive ({pp0[2]!r})."
+                    ),
+                }
+            )
+    except Exception:
+        pass
 
     # P10-3c: ZERO_ROUNDED_PVALUE_TEXT across all rendered Text artists
     for e in entries:
@@ -3094,6 +3306,12 @@ def extract_figure_canvas_manifest(
                 for ch in (getattr(ax, "_danqing_claim_handles", None) or [])
                 if str(ch.get("normalization_axis") or "").strip()
             }
+            # 1b. v3.6.2: Also capture standalone fig.colorbar(ScalarMappable(...), cax=...) axes
+            cb_self = getattr(ax, "_colorbar", None)
+            if cb_self is not None and not mappables:
+                mp_cb = getattr(cb_self, "mappable", None)
+                if mp_cb is not None:
+                    mappables = [mp_cb]
             for mp in mappables:
                 norm = getattr(mp, "norm", None)
                 arr_fn = getattr(mp, "get_array", None)

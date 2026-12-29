@@ -26,9 +26,9 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_v3_3_1_version_and_agents_budget() -> None:
-    assert danqing.__version__ == "3.6.1"
+    assert danqing.__version__ == "3.6.2"
     pj = json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))
-    assert pj["version"] == "3.6.1"
+    assert pj["version"] == "3.6.2"
     agents_sz = (REPO_ROOT / "rules" / "AGENTS.md").stat().st_size
     assert agents_sz <= 3500, f"danqing AGENTS.md is {agents_sz} B (>3500 B)"
 

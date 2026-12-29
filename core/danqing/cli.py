@@ -142,6 +142,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_vis.add_argument("--scripts", nargs="*", default=[], help="Plotting scripts (.py, .R) to audit")
     p_vis.add_argument("--images", nargs="*", default=[], help="Raster images (.png, .tif, .jpg) to audit")
     p_vis.add_argument("--figures-dir", default="", dest="figures_dir", help="Optional figures directory to enforce 100%% Danqing .canvas.json SHA-256 provenance")
+    p_vis.add_argument("--pptx", default="", dest="pptx_path", help="Optional .pptx deck path to ground target_width_in to real embedded widths and detect redundant inner titles")
     p_vis.add_argument("--target-width-in", type=float, default=None, help="Target layout width in inches (default: 9.2 or profile width)")
     p_vis.add_argument(
         "--deliverable-profile",
@@ -459,6 +460,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             scripts=ns.scripts,
             images=ns.images,
             figures_dir=ns.figures_dir or None,
+            pptx_path=(getattr(ns, "pptx_path", "") or None),
             evidence_bundle=ns.evidence_bundle or None,
             target_width_in=eff_width,
             min_l=ns.min_l,

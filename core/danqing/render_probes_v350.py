@@ -334,6 +334,69 @@ def extract_render_truth_probes(fig: Any, manifest: dict[str, Any]) -> dict[str,
             except Exception:
                 pass
 
+        # Probe 2F (v3.6.2): ZERO_SAMPLE_PLOTTED_CATEGORY (0-height labeled bar series OR % stacked bar dropping a class)
+        try:
+            from matplotlib.container import BarContainer
+            bar_conts = [c for c in getattr(ax, "containers", []) if isinstance(c, BarContainer)]
+            if bar_conts:
+                zero_labeled: list[str] = []
+                for bc in bar_conts:
+                    blbl = str(bc.get_label() or "").strip()
+                    if not blbl or blbl.startswith("_"):
+                        continue
+                    hs = [abs(float(r.get_height())) for r in bc.patches if r.get_visible()]
+                    ws = [abs(float(r.get_width())) for r in bc.patches if r.get_visible()]
+                    if hs and ws and (max(hs) <= 1e-12 or max(ws) <= 1e-12):
+                        zero_labeled.append(blbl)
+                if zero_labeled:
+                    hits.append(
+                        {
+                            "rule_code": "ZERO_SAMPLE_PLOTTED_CATEGORY",
+                            "severity": "CRITICAL",
+                            "axis_index": idx,
+                            "zero_categories": zero_labeled,
+                            "detail": (
+                                f"Axis #{idx} ('{title_txt or ylabel_txt}') contains legend-labeled category series "
+                                f"{zero_labeled} with 0 plotted bar magnitude across all groups (likely key mismatch)."
+                            ),
+                        }
+                    )
+                is_pct_composition = bool(
+                    len(bar_conts) >= 2
+                    and re.search(r"(?i)(?:%|percent|proportion|share|composition|fraction)", ylabel_txt)
+                    and not re.search(r"(?i)(?:subset|filter|top\s+\d|change|delta|diff|error|rate|recall|precision|survival)", ylabel_txt + " " + title_txt)
+                    and not getattr(ax, "_danqing_subset_bar_ok", False)
+                )
+                if is_pct_composition:
+                    col_stacks: dict[float, list[tuple[float, float]]] = {}
+                    for bc in bar_conts:
+                        for r in bc.patches:
+                            if not r.get_visible():
+                                continue
+                            xc = round(float(r.get_x()) + 0.5 * float(r.get_width()), 2)
+                            col_stacks.setdefault(xc, []).append((float(r.get_y()), float(r.get_height())))
+                    stacked_tops: list[float] = []
+                    for _xc, segs in col_stacks.items():
+                        if len(segs) >= 2 and any(y0 > 0.5 for y0, _h in segs):
+                            top_y = max(y0 + h for y0, h in segs)
+                            if top_y > 1.5:
+                                stacked_tops.append(top_y)
+                    if stacked_tops and min(stacked_tops) < 98.0 and max(stacked_tops) <= 101.0:
+                        hits.append(
+                            {
+                                "rule_code": "ZERO_SAMPLE_PLOTTED_CATEGORY",
+                                "severity": "CRITICAL",
+                                "axis_index": idx,
+                                "min_stack_pct": round(min(stacked_tops), 2),
+                                "detail": (
+                                    f"Axis #{idx} ('{title_txt or ylabel_txt}') percentage stacked bar sums to "
+                                    f"{min(stacked_tops):.1f}% (< 98.0%), indicating a silently dropped category."
+                                ),
+                            }
+                        )
+        except Exception:
+            pass
+
         axes_summary.append(
             {
                 "axis_index": idx,
@@ -443,7 +506,7 @@ def scan_slide_pixel_sentinels(
     per_slide: list[dict[str, Any]] = []
     for raw_p in image_paths:
         p = Path(raw_p)
-        if not p.is_file():
+        if not p.is_file() or p.name.lower().startswith("contact_sheet"):
             continue
         arr = np.asarray(Image.open(p).convert("RGB"), dtype=np.float32)
         lum = 0.299 * arr[:, :, 0] + 0.587 * arr[:, :, 1] + 0.114 * arr[:, :, 2]

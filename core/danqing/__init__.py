@@ -94,7 +94,7 @@ from .style_engine import (
 )
 from .table_gates import run_table_gates
 
-__version__ = "3.6.1"
+__version__ = "3.6.2"
 
 __all__ = [
     "AESTHETIC_DIMENSIONS",
