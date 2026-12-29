@@ -37,7 +37,7 @@ from .visual_hygiene import audit_visual_bundle
 from .visual_kb import load_domain_knowledge_context
 from .vlm_forensics import audit_vlm_bundle
 
-DANQING_VERSION = "4.0.0"
+DANQING_VERSION = "4.0.1"
 DANQING_SUPPORTED_SCHEMAS = (
     "triad.envelope.v1",
     "triad.finding.v1",
@@ -308,6 +308,17 @@ def _build_parser() -> argparse.ArgumentParser:
     p_cvc.add_argument("--reviewer-session-fp", default="", dest="reviewer_session_fp", help="Optional reviewer session fingerprint (enables v3 receipt)")
     p_cvc.add_argument("-o", "--output", default="", dest="output_path", help="Optional triad.seat_receipt output path")
     p_cvc.add_argument("--json", action="store_true", help="Emit JSON output")
+
+    p_r1080 = sub.add_parser(
+        "render-1080p-frame",
+        help="Render a distortion-free 1920x1080 pure-white-flattened RGB PNG frame for slide/video preview",
+    )
+    p_r1080.add_argument("src_png", type=str, help="Source PNG/RGBA slide or plate image")
+    p_r1080.add_argument("-o", "--output", required=True, dest="output_path", help="Destination 1920x1080 RGB PNG path")
+    p_r1080.add_argument("--cover", action="store_true", help="Cover-frame mode (edge-to-edge fill when aspect matches within 1%%)")
+    p_r1080.add_argument("--width", type=int, default=1920)
+    p_r1080.add_argument("--height", type=int, default=1080)
+    p_r1080.add_argument("--json", action="store_true", help="Emit JSON metadata")
     return parser
 
 
@@ -871,6 +882,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             op.parent.mkdir(parents=True, exist_ok=True)
             op.write_text(json.dumps(rec, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
         print(json.dumps(rec, ensure_ascii=False, indent=2))
+        return 0
+
+    if ns.command == "render-1080p-frame":
+        from .image_forensics import render_1080p_slide_frame
+
+        info = render_1080p_slide_frame(
+            ns.src_png,
+            ns.output_path,
+            is_cover=bool(ns.cover),
+            canvas_size=(int(ns.width), int(ns.height)),
+        )
+        print(json.dumps(info, ensure_ascii=False, indent=2))
         return 0
 
     if ns.command == "audit-vlm":

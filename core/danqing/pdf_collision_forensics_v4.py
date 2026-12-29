@@ -34,6 +34,14 @@ def _load_optional_module(name: str) -> Any | None:
         return None
 
 
+def _load_pymupdf_module() -> Any | None:
+    """Prefer `pymupdf` (avoids PyMuPDF 1.28+ `fitz` stdout deprecation warning)."""
+    mod = _load_optional_module("pymupdf")
+    if mod is not None:
+        return mod
+    return _load_optional_module("fitz")
+
+
 def _count_pdf_form_xobjects(pdf_path: Path) -> int:
     """Count Form XObjects using `pikepdf` (handles compressed object streams)."""
     try:
@@ -80,7 +88,7 @@ def extract_pdf_text_untruncated(
             f"PDF contains {form_n} Form XObjects (> {form_xobject_warn_threshold}); pypdf may truncate text extraction."
         )
 
-    fitz_mod = fitz_module if fitz_module is not None else _load_optional_module("fitz")
+    fitz_mod = fitz_module if fitz_module is not None else _load_pymupdf_module()
     if fitz_mod is not None:
         doc = fitz_mod.open(str(p))
         try:
@@ -88,7 +96,7 @@ def extract_pdf_text_untruncated(
             return {
                 "schema_version": PDF_TEXT_EXTRACT_SCHEMA,
                 "status": "OK",
-                "backend": "fitz",
+                "backend": "pymupdf",
                 "truncated": False,
                 "form_xobject_count": form_n,
                 "page_count": len(chunks),
@@ -210,7 +218,7 @@ def audit_pdf_collisions(
             ],
         }
 
-    fitz_mod = fitz_module if fitz_module is not None else _load_optional_module("fitz")
+    fitz_mod = fitz_module if fitz_module is not None else _load_pymupdf_module()
     if fitz_mod is None:
         return {
             "schema_version": PDF_COLLISION_SCHEMA,

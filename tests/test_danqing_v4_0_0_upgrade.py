@@ -69,17 +69,17 @@ def _make_minimal_pptx(pptx_path: Path, media_bytes: bytes, *, media_name: str =
 
 
 def test_version_and_contract_version_cli(capsys: pytest.CaptureFixture[str]) -> None:
-    assert __version__ == "4.0.0"
+    assert __version__ == "4.0.1"
     with pytest.raises(SystemExit) as exc:
         cli_main(["--version"])
     assert exc.value.code == 0
-    assert "4.0.0" in capsys.readouterr().out
+    assert "4.0.1" in capsys.readouterr().out
 
     rc = cli_main(["--contract-version"])
     assert rc == 0
     payload = json.loads(capsys.readouterr().out)
     assert payload["plugin"] == "danqing"
-    assert payload["version"] == "4.0.0"
+    assert payload["version"] == "4.0.1"
     assert payload["contract_major"] == 4
     assert TRIAD_ENVELOPE_SCHEMA in payload["supported_schemas"]
 
@@ -369,14 +369,16 @@ def test_phase5_panel_alignment_pdf_collisions_paperbanana_and_oklch(tmp_path: P
     assert single_res["status"] == "NOT AUDITABLE"
     assert single_res["exit_code"] == 2
 
-    # 2. PDF collision forensics (honest UNVERIFIED_ENV when fitz absent + mock fitz overlap catch)
+    # 2. PDF collision forensics (honest UNVERIFIED_ENV when pymupdf absent + mock fitz overlap catch)
     dummy_pdf = tmp_path / "dummy.pdf"
     dummy_pdf.write_bytes(b"%PDF-1.4\n%%EOF\n")
-    no_fitz = audit_pdf_collisions(dummy_pdf, fitz_module=None)
-    if no_fitz["backend"] == "none":
-        assert no_fitz["status"] == "UNVERIFIED_ENV"
-        assert no_fitz["clean"] is False
-        assert no_fitz["exit_code"] == 2
+    from unittest import mock as _mock
+    with _mock.patch("danqing.pdf_collision_forensics_v4._load_pymupdf_module", return_value=None):
+        no_fitz = audit_pdf_collisions(dummy_pdf, fitz_module=None)
+    assert no_fitz["backend"] == "none"
+    assert no_fitz["status"] == "UNVERIFIED_ENV"
+    assert no_fitz["clean"] is False
+    assert no_fitz["exit_code"] == 2
 
     class _Rect:
         def __init__(self, x0: float, y0: float, x1: float, y1: float) -> None:
@@ -417,7 +419,7 @@ def test_phase5_panel_alignment_pdf_collisions_paperbanana_and_oklch(tmp_path: P
     assert "PDF_LEADER_LINE_TEXT_COLLISION" in mc_rules
 
     ext_ok = extract_pdf_text_untruncated(dummy_pdf, fitz_module=fake_fitz)
-    assert ext_ok["backend"] == "fitz" and ext_ok["truncated"] is False and "Alpha" in ext_ok["text"]
+    assert ext_ok["backend"] == "pymupdf" and ext_ok["truncated"] is False and "Alpha" in ext_ok["text"]
 
     # 3. PaperBanana 5-stage loop & relay-arrow guard
     bad_spec = {

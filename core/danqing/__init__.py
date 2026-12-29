@@ -95,9 +95,10 @@ from .style_engine import (
     sculpt_continuous_stops,
     sculpt_scene_style,
 )
+from .image_forensics import render_1080p_slide_frame
 from .table_gates import run_table_gates
 
-__version__ = "4.0.0"
+__version__ = "4.0.1"
 
 __all__ = [
     "AESTHETIC_DIMENSIONS",
@@ -163,6 +164,7 @@ __all__ = [
     "plan_mimic_with_guardrails",
     "query_reference_candidates",
     "register_custom_style",
+    "render_1080p_slide_frame",
     "rna_squiggle_svg",
     "rna_strand_icon_svg",
     "robot_agent_node_svg",

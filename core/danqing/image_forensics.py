@@ -1646,3 +1646,81 @@ def verify_slides_sync(
         "total_findings": len(findings),
         "findings": findings,
     }
+
+
+def render_1080p_slide_frame(
+    src_png: str | Path,
+    out_png: str | Path,
+    *,
+    is_cover: bool = False,
+    canvas_size: tuple[int, int] = (1920, 1080),
+    background_rgb: tuple[int, int, int] = (255, 255, 255),
+) -> dict[str, Any]:
+    """Render a distortion-free 1920x1080 RGB PNG frame for slide/video preview pipelines.
+
+    Flattens any alpha channel onto pure white `(255, 255, 255)` and resizes via LANCZOS.
+    When `is_cover=True` and the source aspect matches the target canvas within 1%, fills
+    edge-to-edge cleanly so cover accent bars never show 1-px letterbox seams; otherwise
+    centers the aspect-locked plate on a pure-white canvas with zero stretching.
+    """
+    src_p = Path(src_png).expanduser().resolve()
+    out_p = Path(out_png).expanduser().resolve()
+    if not src_p.is_file():
+        raise FileNotFoundError(f"Source slide image not found: {src_p}")
+
+    canvas_w, canvas_h = int(canvas_size[0]), int(canvas_size[1])
+    if canvas_w <= 0 or canvas_h <= 0:
+        raise ValueError(f"Invalid canvas_size: {canvas_size!r}")
+
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    with Image.open(src_p) as im:
+        src_w, src_h = im.size
+        if src_w <= 0 or src_h <= 0:
+            raise ValueError(f"Invalid source image dimensions for {src_p}: {im.size!r}")
+
+        rgba = im.convert("RGBA")
+        flat = Image.new("RGB", rgba.size, background_rgb)
+        flat.paste(rgba, mask=rgba.split()[3])
+
+        src_ar = src_w / float(src_h)
+        dst_ar = canvas_w / float(canvas_h)
+        rel_ar_diff = abs(src_ar - dst_ar) / max(dst_ar, 1e-9)
+
+        if is_cover and rel_ar_diff <= 0.01:
+            resized = flat if (src_w, src_h) == (canvas_w, canvas_h) else flat.resize(
+                (canvas_w, canvas_h), Image.Resampling.LANCZOS
+            )
+            new_w, new_h = canvas_w, canvas_h
+            off_x, off_y = 0, 0
+            canvas = resized
+        else:
+            scale = min(canvas_w / float(src_w), canvas_h / float(src_h))
+            new_w = max(1, int(round(src_w * scale)))
+            new_h = max(1, int(round(src_h * scale)))
+            resized = flat if (new_w, new_h) == (src_w, src_h) else flat.resize(
+                (new_w, new_h), Image.Resampling.LANCZOS
+            )
+            off_x = (canvas_w - new_w) // 2
+            off_y = (canvas_h - new_h) // 2
+            if (new_w, new_h) == (canvas_w, canvas_h):
+                canvas = resized
+            else:
+                canvas = Image.new("RGB", (canvas_w, canvas_h), background_rgb)
+                canvas.paste(resized, (off_x, off_y))
+
+        canvas.save(out_p, format="PNG", optimize=False)
+
+    out_ar = new_w / float(new_h)
+    aspect_distortion = abs(out_ar / max(src_ar, 1e-9) - 1.0)
+    return {
+        "schema_version": "danqing.slide_frame_1080p.v1",
+        "src_path": str(src_p),
+        "out_path": str(out_p),
+        "src_size": [int(src_w), int(src_h)],
+        "out_size": [int(canvas_w), int(canvas_h)],
+        "content_size": [int(new_w), int(new_h)],
+        "offset": [int(off_x), int(off_y)],
+        "mode": "RGB",
+        "is_cover": bool(is_cover),
+        "aspect_distortion": round(float(aspect_distortion), 6),
+    }

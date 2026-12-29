@@ -25,13 +25,13 @@ from danqing.visual_hygiene import audit_plotting_script
 
 def test_version_subcommands_and_resources() -> None:
     repo = Path(__file__).resolve().parent.parent
-    assert danqing.__version__ == "4.0.0"
-    assert json.loads((repo / "plugin.json").read_text(encoding="utf-8"))["version"] == "4.0.0"
+    assert danqing.__version__ == "4.0.1"
+    assert json.loads((repo / "plugin.json").read_text(encoding="utf-8"))["version"] == "4.0.1"
     assert (repo / "resources" / "topconf_25_reject_rules.md").is_file()
     assert len((repo / "rules" / "AGENTS.md").read_bytes()) <= 3500
     parser = _build_parser()
     sub_actions = [a for a in parser._actions if getattr(a, "choices", None) and isinstance(a.choices, dict)]
-    assert len(sub_actions[0].choices) == 17
+    assert len(sub_actions[0].choices) == 18
 
 
 def test_per_call_bare_savefig_mixed_bypass_and_clipping_opt_out(tmp_path: Path) -> None:
