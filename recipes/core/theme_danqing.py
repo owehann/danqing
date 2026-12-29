@@ -498,21 +498,34 @@ def set_figure_titles(
     if panel_tag:
         add_panel_tag(fig, panel_tag, mode=mode, spec=st)
     if title:
-        clean_title = str(title).strip()
-        if mode == "paper" and len(clean_title) > 48:
-            clean_title = clean_title[:47].rstrip() + "…"
+        clean_title = " ".join(str(title).strip().split())
         t_x = title_x + (0.04 if panel_tag else 0.0)
+        t_fs = float(st["title"])
+        fig_w_in = float(fig.get_figwidth())
+        avail_pt = max(120.0, fig_w_in * max(0.35, 1.0 - t_x - 0.03) * 72.0)
+        # Estimate single-line char capacity from real physical figure width (no blind 48-char mid-word chops!)
+        est_width_pt = len(clean_title) * t_fs * 0.53
+        if est_width_pt > avail_pt:
+            # Gentle scale down (within >= 7.6 pt paper floor) before word-boundary wrapping
+            scale_fs = max(7.6 if mode == "paper" else 11.0, t_fs * (avail_pt / est_width_pt))
+            if len(clean_title) * scale_fs * 0.53 <= avail_pt:
+                t_fs = scale_fs
+            else:
+                max_c = max(22, int(avail_pt / (max(7.6, t_fs * 0.90) * 0.54)))
+                clean_title = wrap_label(clean_title, max_chars=max_c, max_lines=2)
+                t_fs = max(7.6 if mode == "paper" else 11.0, t_fs * 0.90)
         fig.text(
             t_x,
             0.975,
             clean_title,
             ha="left",
             va="top",
-            fontsize=st["title"],
+            fontsize=t_fs,
             fontweight="normal" if (mode == "paper" and profile in ("nature", "cell")) else "bold",
             color=st["ink"],
         )
-        top_margin = 0.90 if mode == "paper" else 0.87
+        n_lines = clean_title.count("\n") + 1
+        top_margin = (0.87 if n_lines > 1 else 0.90) if mode == "paper" else 0.87
     if subtitle:
         if mode == "ppt":
             fig.text(

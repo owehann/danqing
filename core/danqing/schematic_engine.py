@@ -30,6 +30,14 @@ from typing import Any, Callable
 import numpy as np
 from PIL import Image
 
+from .bio_primitives import (
+    basal_cell_svg,
+    perturbation_badge_svg,
+    pixel_cell_badge_svg,
+    rna_squiggle_svg,
+    robot_agent_node_svg,
+    spiky_cell_svg,
+)
 from .color_science import optimal_cell_text_hex
 from .figure_spec import compile_figure_spec, validate_figure_spec
 from .mpl import find_internal_jargon_hits
@@ -155,8 +163,18 @@ def validate_mechanism_graph(
 
 
 def _deterministic_vector_sprite_svg(entity_type: str, color: str, cx: float, cy: float, r: float = 11.0) -> str:
-    """Emit crisp zero-text biological vector glyph centered at (cx, cy) fitting inside radius r."""
+    """Emit crisp zero-text biological/computational vector glyph centered at (cx, cy) fitting inside radius r."""
     et = entity_type.lower()
+    if "agent" in et or "robot" in et or "llm" in et or "copilot" in et:
+        return robot_agent_node_svg(cx, cy, r=max(7.5, r * 0.72), accent=color)
+    if "model" in et or "encoder" in et or "transformer" in et or "virtual" in et:
+        return pixel_cell_badge_svg(cx, cy, r=max(8.5, r * 0.85), mode="cluster" if "transition" in et else "single")
+    if "rna" in et or "transcript" in et or "isoform" in et:
+        return rna_squiggle_svg(cx, cy, w=max(16.0, r * 1.65), color=color, sw=1.5)
+    if "perturb" in et or "drug" in et or "stimul" in et:
+        return perturbation_badge_svg(cx, cy, r=max(7.5, r * 0.78), stroke=color)
+    if "tumor" in et or "cancer" in et or "stellate" in et or "fibroblast" in et or "activated" in et:
+        return spiky_cell_svg(cx, cy, r=max(9.0, r * 0.85), variant=0, tint="coral")
     if "macrophage" in et or "monocyte" in et:
         return (
             f'<g class="sprite-glyph" data-kind="myeloid">'
@@ -185,13 +203,8 @@ def _deterministic_vector_sprite_svg(entity_type: str, color: str, cx: float, cy
             f'<line x1="{cx:.2f}" y1="{cy-0.05*r:.2f}" x2="{cx+0.55*r:.2f}" y2="{cy-0.65*r:.2f}" stroke="{color}" stroke-width="1.6"/>'
             f'</g>'
         )
-    # Default eukaryotic cell with nucleus
-    return (
-        f'<g class="sprite-glyph" data-kind="cell">'
-        f'<circle cx="{cx:.2f}" cy="{cy:.2f}" r="{0.82*r:.2f}" fill="{color}" fill-opacity="0.16" stroke="{color}" stroke-width="1.3"/>'
-        f'<circle cx="{cx:.2f}" cy="{cy:.2f}" r="{0.36*r:.2f}" fill="{color}" fill-opacity="0.75"/>'
-        f'</g>'
-    )
+    # Default basal eukaryotic cell with eccentric nucleus (Cell Press 2026 style)
+    return basal_cell_svg(cx, cy, r=max(8.5, r * 0.82), tint="blue")
 
 
 def _clean_and_matte_sprite_png(raw_bytes: bytes, target_size: int = 256) -> bytes:

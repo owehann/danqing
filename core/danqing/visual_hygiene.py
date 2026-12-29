@@ -2295,10 +2295,51 @@ def audit_plotting_script(
                         }
                     )
 
-    has_plotting_context = bool(
-        axes_state
-        or re.search(r"\b(?:matplotlib|seaborn|plotly|ggplot|plt\.|ax\.)", src)
+    _PLOT_IMPORT_ROOTS = frozenset({"matplotlib", "seaborn", "plotly", "danqing", "plotnine"})
+    _REAL_PLOT_CALLS = frozenset(
+        {
+            "plot",
+            "scatter",
+            "bar",
+            "barh",
+            "errorbar",
+            "subplots",
+            "savefig",
+            "savefig_verified",
+            "boxplot",
+            "violinplot",
+            "imshow",
+            "hist",
+            "hlines",
+            "vlines",
+            "stem",
+            "regplot",
+            "stripplot",
+            "swarmplot",
+            "pointplot",
+            "lineplot",
+            "barplot",
+            "heatmap",
+            "clustermap",
+        }
     )
+    has_plot_import = False
+    has_real_plot_call = False
+    for _ast_n in ast.walk(tree):
+        if isinstance(_ast_n, ast.Import):
+            for _al in _ast_n.names:
+                if (_al.name or "").split(".", 1)[0] in _PLOT_IMPORT_ROOTS:
+                    has_plot_import = True
+                    break
+        elif isinstance(_ast_n, ast.ImportFrom):
+            if (_ast_n.module or "").split(".", 1)[0] in _PLOT_IMPORT_ROOTS:
+                has_plot_import = True
+        elif isinstance(_ast_n, ast.Call):
+            if _call_name(_ast_n) in _REAL_PLOT_CALLS:
+                has_real_plot_call = True
+        if has_plot_import or has_real_plot_call:
+            break
+    has_plotting_context = bool(has_plot_import or has_real_plot_call)
     if forest_evidence_line is None and has_plotting_context:
         m_for = re.search(r"(?:odds\s+ratio|hazard\s+ratio|forest\s+plot)", src, re.I)
         if m_for:
@@ -3762,35 +3803,38 @@ def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]
                         bb = (x0 - 0.5, y0 - 0.5, x1 + 0.5, y1 + 0.5)
                         data_boxes.append((f"ax[{ax_idx}].errbar[{col_idx}:{s_idx}]", bb, ax))
 
-        # Adjacent ticklabel overlaps + PolarAxes title vs theta ticklabels
-        for axis_name, axis_obj in (("x", ax.xaxis), ("y", ax.yaxis)):
-            ticks = [
-                (tk_i, _bbox_tuple(tk.get_window_extent(renderer)), str(tk.get_text() or ""))
-                for tk_i, tk in enumerate(axis_obj.get_ticklabels())
-                if tk.get_visible() and str(tk.get_text() or "").strip()
-            ]
-            ticks = [(i, b, txt) for i, b, txt in ticks if _bbox_valid(b)]
-            for k in range(len(ticks) - 1):
-                i1, b1, t1 = ticks[k]
-                i2, b2, t2 = ticks[k + 1]
-                if _boxes_collide(b1, b2, pad_px=0.0):
-                    _add(
-                        "TICKLABEL_COLLISION",
-                        f"ax[{ax_idx}].{axis_name}tick[{i1}]:{t1!r}",
-                        f"ax[{ax_idx}].{axis_name}tick[{i2}]:{t2!r}",
-                        f"Adjacent {axis_name}-tick labels {t1!r} and {t2!r} overlap",
-                    )
-            if ax.name == "polar" and axis_name == "x" and ax.title.get_visible() and str(ax.title.get_text() or "").strip():
-                tbb = _bbox_tuple(ax.title.get_window_extent(renderer))
-                if _bbox_valid(tbb):
-                    for _, kb, ktxt in ticks:
-                        if _boxes_collide(tbb, kb, pad_px=pad):
-                            _add(
-                                "POLAR_TITLE_COLLISION",
-                                f"ax[{ax_idx}].polar_title:{ax.title.get_text()[:24]!r}",
-                                f"ax[{ax_idx}].theta_tick:{ktxt!r}",
-                                f"PolarAxes title collides with angular tick label {ktxt!r}",
-                            )
+        # Adjacent ticklabel overlaps + PolarAxes title vs theta ticklabels (skip hidden axis("off") auxiliary strips!)
+        if getattr(ax, "axison", True):
+            for axis_name, axis_obj in (("x", ax.xaxis), ("y", ax.yaxis)):
+                if not axis_obj.get_visible():
+                    continue
+                ticks = [
+                    (tk_i, _bbox_tuple(tk.get_window_extent(renderer)), str(tk.get_text() or ""))
+                    for tk_i, tk in enumerate(axis_obj.get_ticklabels())
+                    if tk.get_visible() and str(tk.get_text() or "").strip()
+                ]
+                ticks = [(i, b, txt) for i, b, txt in ticks if _bbox_valid(b)]
+                for k in range(len(ticks) - 1):
+                    i1, b1, t1 = ticks[k]
+                    i2, b2, t2 = ticks[k + 1]
+                    if _boxes_collide(b1, b2, pad_px=0.0):
+                        _add(
+                            "TICKLABEL_COLLISION",
+                            f"ax[{ax_idx}].{axis_name}tick[{i1}]:{t1!r}",
+                            f"ax[{ax_idx}].{axis_name}tick[{i2}]:{t2!r}",
+                            f"Adjacent {axis_name}-tick labels {t1!r} and {t2!r} overlap",
+                        )
+                if ax.name == "polar" and axis_name == "x" and ax.title.get_visible() and str(ax.title.get_text() or "").strip():
+                    tbb = _bbox_tuple(ax.title.get_window_extent(renderer))
+                    if _bbox_valid(tbb):
+                        for _, kb, ktxt in ticks:
+                            if _boxes_collide(tbb, kb, pad_px=pad):
+                                _add(
+                                    "POLAR_TITLE_COLLISION",
+                                    f"ax[{ax_idx}].polar_title:{ax.title.get_text()[:24]!r}",
+                                    f"ax[{ax_idx}].theta_tick:{ktxt!r}",
+                                    f"PolarAxes title collides with angular tick label {ktxt!r}",
+                                )
 
     # Pairwise free Text vs Text
     for i in range(len(free_texts)):

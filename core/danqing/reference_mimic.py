@@ -39,6 +39,7 @@ PREFERENCES_SCHEMA = "danqing.visual_preferences.v1.0"
 REFERENCE_STYLE_DNA_SCHEMA = "danqing.reference_style_dna.v1.0"
 REFERENCE_BUNDLE_SCHEMA = "danqing.reference_bundle.v1.0"
 MIMIC_PLAN_SCHEMA = "danqing.mimic_plan.v1.0"
+MIMIC_QA_REPORT_SCHEMA = "danqing.mimic_qa_report.v1.0"
 
 VALID_PREFERENCE_ACTIONS: frozenset[str] = frozenset(
     {"like", "reject", "select", "global_like", "global_reject"}
@@ -1101,3 +1102,157 @@ def plan_mimic_with_guardrails(
         "preserved_style_dna": stylist_dna,
         "roles": roles,
     }
+
+
+def evaluate_mimic_reproduction(
+    original_png: str | Path,
+    repro_png: str | Path,
+    *,
+    core_zones: Sequence[tuple[int, int, int, int]] = (),
+    panel_crops: dict[str, tuple[int, int, int, int]] | None = None,
+    repro_svg: str | Path | None = None,
+    out_dir: str | Path | None = None,
+    title_original: str = "Original Reference Figure",
+    title_repro: str = "Danqing Pure-Vector Reproduction",
+    typography_mode: str = "print_dense_cell",
+    target_width_in: float = 9.2,
+    zoom_panel_width: int = 900,
+) -> dict[str, Any]:
+    """Run quantitative visual alignment + 200%-zoom QA plate generation + SVG forensics on a mimic pass.
+
+    Returns a SHA-256 sealed `danqing.mimic_qa_report.v1.0` dictionary reporting:
+      - `foreground_iou`: non-white ink spatial overlap across the full canvas
+      - `core_zones_iou`: structural zone IoU over declared `core_zones` (or full canvas if empty)
+      - `luminance_r`: grayscale luminance Pearson correlation
+      - `rgb_mae_255`: pixel-wise mean absolute RGB difference (0-255 scale)
+      - `svg_forensics`: optional `inspect_svg_canvas()` report when `repro_svg` is supplied
+      - `comparison_plate_path` & `zoom_sheet_paths`: generated high-res QA images when `out_dir` is given
+    """
+    from PIL import Image, ImageDraw, ImageFont
+
+    orig_p = Path(original_png).expanduser().resolve()
+    repro_p = Path(repro_png).expanduser().resolve()
+    im_o = Image.open(orig_p).convert("RGB")
+    im_r = Image.open(repro_p).convert("RGB")
+    if im_r.size != im_o.size:
+        im_r = im_r.resize(im_o.size, Image.Resampling.LANCZOS)
+
+    a = np.asarray(im_o, dtype=np.float64)
+    b = np.asarray(im_r, dtype=np.float64)
+    m_a = np.any(a < 245.0, axis=2)
+    m_b = np.any(b < 245.0, axis=2)
+    fg_union = int(np.sum(m_a | m_b))
+    fg_iou = float(np.sum(m_a & m_b)) / max(1, fg_union)
+
+    ga = (0.299 * a[:, :, 0] + 0.587 * a[:, :, 1] + 0.114 * a[:, :, 2]).ravel()
+    gb = (0.299 * b[:, :, 0] + 0.587 * b[:, :, 1] + 0.114 * b[:, :, 2]).ravel()
+    if float(np.std(ga)) < 1e-9 or float(np.std(gb)) < 1e-9:
+        lum_r = 1.0 if np.allclose(ga, gb) else 0.0
+    else:
+        lum_r = float(np.corrcoef(ga, gb)[0, 1])
+    rgb_mae = float(np.mean(np.abs(a - b)))
+
+    if core_zones:
+        inter, union = 0, 0
+        h_img, w_img = a.shape[:2]
+        for x0, y0, x1, y1 in core_zones:
+            cx0, cy0 = max(0, int(x0)), max(0, int(y0))
+            cx1, cy1 = min(w_img, int(x1)), min(h_img, int(y1))
+            if cx1 <= cx0 or cy1 <= cy0:
+                continue
+            fa = np.any(a[cy0:cy1, cx0:cx1] < 252.0, axis=2)
+            fb = np.any(b[cy0:cy1, cx0:cx1] < 252.0, axis=2)
+            inter += int(np.sum(fa & fb))
+            union += int(np.sum(fa | fb))
+        core_iou = float(inter) / max(1, union)
+    else:
+        core_iou = fg_iou
+
+    comp_path_str = ""
+    zoom_paths: list[str] = []
+    if out_dir is not None:
+        od = Path(out_dir).expanduser().resolve()
+        od.mkdir(parents=True, exist_ok=True)
+        try:
+            font_hdr = ImageFont.truetype("/System/Library/Fonts/Supplemental/Arial Bold.ttf", 20)
+            font_sub = ImageFont.truetype("/System/Library/Fonts/Supplemental/Arial Bold.ttf", 16)
+        except Exception:
+            font_hdr = ImageFont.load_default()
+            font_sub = ImageFont.load_default()
+
+        pad, bar_h, gap = 18, 40, 20
+        pw = im_o.width + 2 * pad
+        ph = pad + bar_h + 6 + im_o.height + gap + bar_h + 6 + im_r.height + pad
+        plate = Image.new("RGB", (pw, ph), (255, 255, 255))
+        dr = ImageDraw.Draw(plate)
+        y = pad
+        dr.rectangle([pad, y, pw - pad, y + bar_h], fill=(240, 244, 250), outline=(188, 202, 224), width=2)
+        dr.text((pad + 12, y + 9), title_original, fill=(18, 38, 72), font=font_hdr)
+        plate.paste(im_o, (pad, y + bar_h + 6))
+
+        y += bar_h + 6 + im_o.height + gap
+        dr.rectangle([pad, y, pw - pad, y + bar_h], fill=(236, 249, 241), outline=(162, 214, 182), width=2)
+        dr.text((pad + 12, y + 9), title_repro, fill=(16, 78, 44), font=font_hdr)
+        plate.paste(im_r, (pad, y + bar_h + 6))
+        comp_p = od / "mimic_compare_plate.png"
+        plate.save(comp_p)
+        comp_path_str = str(comp_p)
+
+        if panel_crops:
+            rows: list[Image.Image] = []
+            for label, box in panel_crops.items():
+                x0, y0, x1, y1 = [int(v) for v in box]
+                co = im_o.crop((max(0, x0), max(0, y0), min(im_o.width, x1), min(im_o.height, y1)))
+                cr = im_r.crop((max(0, x0), max(0, y0), min(im_r.width, x1), min(im_r.height, y1)))
+                tw = max(200, int(zoom_panel_width))
+                sc = tw / max(1, co.width)
+                th = max(80, int(round(co.height * sc)))
+                zo = co.resize((tw, th), Image.Resampling.LANCZOS)
+                zr = cr.resize((tw, th), Image.Resampling.LANCZOS)
+                row = Image.new("RGB", (tw * 2 + 28, th + 38), (248, 250, 252))
+                dr_r = ImageDraw.Draw(row)
+                dr_r.text((10, 8), f"{label} — ORIGINAL", fill=(20, 40, 80), font=font_sub)
+                dr_r.text((tw + 18, 8), f"{label} — REPRO", fill=(16, 85, 44), font=font_sub)
+                row.paste(zo, (10, 32))
+                row.paste(zr, (tw + 18, 32))
+                rows.append(row)
+            for idx in range(0, len(rows), 2):
+                chunk = rows[idx : idx + 2]
+                mw = max(r.width for r in chunk) + 16
+                mh = sum(r.height for r in chunk) + 12 * (len(chunk) - 1) + 16
+                sheet = Image.new("RGB", (mw, mh), (255, 255, 255))
+                cy = 8
+                for r in chunk:
+                    sheet.paste(r, (8, cy))
+                    cy += r.height + 12
+                zp = od / f"mimic_zoom_sheet_{idx // 2 + 1}.png"
+                sheet.save(zp)
+                zoom_paths.append(str(zp))
+
+    svg_report: dict[str, Any] | None = None
+    if repro_svg is not None:
+        from .svg_canvas_forensics import inspect_svg_canvas
+
+        svg_report = inspect_svg_canvas(
+            repro_svg,
+            target_width_in=target_width_in,
+            typography_mode=typography_mode,
+        )
+
+    report: dict[str, Any] = {
+        "schema_version": MIMIC_QA_REPORT_SCHEMA,
+        "canvas_size_px": [im_o.width, im_o.height],
+        "visual_metrics": {
+            "foreground_iou": round(fg_iou, 4),
+            "core_zones_iou": round(core_iou, 4),
+            "luminance_r": round(lum_r, 4),
+            "rgb_mae_255": round(rgb_mae, 3),
+        },
+        "comparison_plate_path": comp_path_str,
+        "zoom_sheet_paths": zoom_paths,
+        "svg_forensics": svg_report,
+        "svg_strict_passed": bool(svg_report["strict_passed"]) if svg_report is not None else None,
+    }
+    digest_bytes = json.dumps(report, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    report["report_sha256"] = hashlib.sha256(digest_bytes).hexdigest()
+    return report

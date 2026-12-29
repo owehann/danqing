@@ -102,6 +102,17 @@ THEMES: dict[str, dict[str, Any]] = {
         "card_fill": "#FFFFFF",
         "accents": ["#1F2937", "#3B6998", "#A47412", "#3B7A57", "#7A5195", "#B84A39"],
     },
+    "cell_2026": {
+        "canvas_bg": "#FFFFFF",
+        "primary_text": "#111111",
+        "secondary_text": "#59636E",
+        "stage_fill": "#F6EFE8",
+        "stage_stroke": "#D6CEC2",
+        "group_fill": "#E8F2E6",
+        "group_stroke": "#689660",
+        "card_fill": "#FFFFFF",
+        "accents": ["#295B77", "#B1756D", "#4D8040", "#B27B4E", "#6F5CA8", "#4E79A7"],
+    },
 }
 
 VALID_CIRCUIT_BLOCK_KINDS: frozenset[str] = frozenset(

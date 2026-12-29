@@ -132,7 +132,7 @@ def test_v3_mcp_tools_schematic_flag_and_skill_budget(tmp_path: Path) -> None:
 
     rec_res = execute_tool("danqing_recipes", {"action": "validate"})
     assert rec_res["status"] == "VALID"
-    assert rec_res["recipe_count"] == 31
+    assert rec_res["recipe_count"] == 35
 
     # v3.1 UNKNOWN_DANQING_RECIPE_ID whitelist guard (CLI, runner, MCP)
     chk_bad = execute_tool("danqing_recipes", {"action": "check_ids", "recipe_ids": ["forest_plot", "dual_track_paired_forest"]})

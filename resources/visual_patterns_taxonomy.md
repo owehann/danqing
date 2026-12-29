@@ -50,3 +50,33 @@ Choose the pattern based on **what visual argument Figure 1 must prove in 5 seco
    - Vertically stacked isometric or flat horizontal planes (`2 µm Subcellular` → `8 µm Cellular` → `50 µm Microniche` → `Whole-Slice Tissue` → `N = 8 Mouse Inference`), linked by vertical projection arrows.
 5. **Dual-Hypothesis Symmetrical Arbiter (Scientific Rigor Gold Standard)**
    - Left empirical evidence matrix + Right symmetric `H1` vs `H2` parallel columns converging on a dark-navy wet-lab arbitration banner at bottom.
+
+---
+
+## 4. Cell Press 2026 Craft Laws (`Cell` Vol. 189 · 20 PDFs · 107 Visual Plates)
+
+Distilled from all 20 papers (442 pages, 13 Graphical Abstracts + 94 Main Figures) in the Sep 17, 2026 *Cell* Special Issue (`mean whitespace 69.6%`, `median HSV saturation 0.348`, `HelveticaNeue` + `CM/STIX` vector math):
+
+1. **Cross-Figure Visual Lexicon Lock (`validate_visual_lexicon`)**: Lock identical entity pigments, fluorescence channels, and orthogonal diverging colormaps (`RdBu_r` for log2FC vs `PRGn` for Pearson *r*) across GA and Figs 1–7.
+2. **Luminance-Stepped Pastel Containers (Zero Drop Shadows)**: Flat low-saturation pastel macro shells (`#F6EFE8` cream, `#D4E8D0→#A6CF9F` sage chevron, `#D7ECFF` ice blue) hosting pure `#FFFFFF` focal cards.
+3. **Bio-Computational Entity Primitives (`bio_primitives.py`)**: Replace empty rectangular text boxes with shaded basal/spiky/split cells, 8-bit pixel-cell badges, 3D shaded latent manifolds, Matryoshka nested shells, telescopic zoom frustums, and robot-agent latency-scaled DAGs.
+4. **Visualized Mathematical Equations (`math_svg.py`)**: Pair every term of a governing equation (`CM/STIX` SVG `<path>`) with an inline biological or statistical vignette card (`visual_equation_strip`).
+5. **Honest Multi-Scale Geometry & Inline Grounding (`recipes/` 32–35)**: Use broken-y-axis log-log scaling curves (`//`), split-scale zero-baseline horizontal bars, detached gray `0` tiles beneath log heatmaps, non-crossing radial perimeter callout UMAPs, and inline exon/domain or cortical-layer tracks directly adjacent to spatial data.
+
+---
+
+## 5. First-Principles Visual Design Reasoning (`VisualDesignBrief`) & Anti-Sloth Locks
+
+Do **not** blindly clone templates or crawl tens of thousands of papers. Top-journal visual craft obeys universal visual physics and a 4-question pre-code design discipline (`validate_visual_design_brief()`):
+
+1. **Data Pathology / Cognitive Bottleneck**: State explicitly what breaks a naive plot (e.g., 300× dynamic range crushing minor species; 30% true biological zeros obscured by `log1p`; 36 tightly packed t-SNE islands where in-cloud labels collide; 1-order-of-magnitude degenerate baseline compressing scaling curves).
+2. **Orthogonal Visual Encoding**: Assign non-interfering perceptual channels (e.g., monochrome luminance for log10 magnitude + mid-gray `#A6ACAC` physically detached `0` swatch; perceptual kNN graph coloring of a calm 9-hue editorial palette for touching islands; luminance-ordered semantic color families `gray → blue → green → orange` for scaling ablations).
+3. **Physical Millimeter Geometry & Ink Budget**: Lock exact physical proportions (`box_height_mm = y_span * row_mm` for `1.0000×` invariant split-scale bar thickness; strict `1:1` square heatmap cells; uniform `va="center"` + along-axis `(-d, -d)` slide AFTER `tick_params` for 45° rotated 2-line labels; `0.45–0.65 pt` charcoal hairlines; zero raw `1e8` offset text; width-aware titles with zero blind `...` truncation).
+4. **6 Anti-Sloth Visual Governance Locks**:
+   - **Reference-First**: Inspect 3×–4× original reference crops BEFORE coding any new recipe or schematic primitive.
+   - **Micro-Work-Packages**: Build & polish 1–2 visual targets per iteration rather than bulk-generating uninspected galleries.
+   - **Cold Visual Critic (`default REJECT`, zero code access)**: Verify side-by-side Original-vs-Repro plates (plus 400% detail crops when overview width >2500 px) until `0 CRITICAL, 0 HIGH`.
+   - **Deterministic Anti-Toy Gates (`danqing.anti_toy_gates`)**: Block `INCONSISTENT_BAR_THICKNESS`, `UGLY_SCIENTIFIC_OFFSET_TEXT`, `SYNTHETIC_DONUT_EMBEDDING`, and `HOLLOW_CONTAINER_SLOP` automatically.
+   - **Decouple `CODE-RUNS` from `VISUAL-APPROVED`**: Never sync or push unverified visual modules; never issue bare `"PASS"`.
+   - **Ascending Concrete Biological Craft**: Never emit hollow concentric ovals, Gantt bars pretending to be latency DAGs, boxy cartoon robot faces, or rigid polygonal wireframes when real anatomical/volumetric SVG specimens are required.
+

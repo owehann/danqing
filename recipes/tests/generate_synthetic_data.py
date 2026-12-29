@@ -938,6 +938,203 @@ def generate_all_stress_datasets(out_dir: str | Path, seed: int = 20261216) -> d
         },
     )
 
+    # 32. broken_axis_scaling_law (authentic State Cell 2026 Fig 1D: 11 series, dense linear FLOPs checkpoints)
+    rows_sc = []
+    # Size 1 degenerate baseline (upper broken strip, terminates early at ~2.4e17 FLOPs)
+    for x in np.linspace(5.0e16, 2.4e17, 26):
+        rows_sc.append({"series": "1", "x": float(x), "y": 14.88, "y_band": "top"})
+    # Main lower scaling-law curves sampled at constant linear FLOPs intervals -> authentic log-x beaded texture!
+    xs_main = np.linspace(7.5e16, 7.0e18, 86)
+    state_curves = [
+        ("16", 0.81, 0.745, 0.055, 0.0),
+        ("32", 0.435, 0.388, 0.065, 0.0),
+        ("64", 0.252, 0.207, 0.090, 0.0),
+        ("128", 0.174, 0.123, 0.145, 0.0),
+        ("256", 0.178, 0.083, 0.285, 0.0),
+        ("256 (masked attention)", 0.155, 0.098, 0.205, 0.0),
+    ]
+    for lbl, y_start, y_asymp, decay_p, _ in state_curves:
+        for x in xs_main:
+            t = (x - xs_main[0]) / max(xs_main[-1] - xs_main[0], 1.0)
+            val = y_asymp + (y_start - y_asymp) * ((1.0 + 18.0 * t) ** (-decay_p * 5.0))
+            rows_sc.append({"series": lbl, "x": float(x), "y": float(val), "y_band": "bottom"})
+    # 256 (pseudobulk): dense early FLOPs band flat around ~0.092 from 5e16 to 7.2e17
+    for x in np.linspace(5.0e16, 7.2e17, 45):
+        rows_sc.append({"series": "256 (pseudobulk)", "x": float(x), "y": float(0.094 - 0.0025 * (x / 7.2e17)), "y_band": "bottom"})
+    # Large optimal sets (512, 768 optimal, 1024 slight overshoot/saturation)
+    large_curves = [
+        ("512", 0.172, 0.0725, 0.42),
+        ("768", 0.170, 0.0615, 0.46),
+        ("1024", 0.232, 0.0765, 0.56),
+    ]
+    for lbl, y_start, y_asymp, k_dec in large_curves:
+        for x in xs_main:
+            t = (x - xs_main[0]) / max(xs_main[-1] - xs_main[0], 1.0)
+            val = y_asymp + (y_start - y_asymp) * ((1.0 + 30.0 * t) ** (-k_dec * 2.2))
+            rows_sc.append({"series": lbl, "x": float(x), "y": float(val), "y_band": "bottom"})
+    _save(
+        "broken_axis_scaling_law",
+        pd.DataFrame(rows_sc),
+        {
+            "title": "Impact of cell set size on perturbation prediction performance",
+            "subtitle": "Broken-y-axis log-log convergence separating size=1 from multi-cell set models",
+            "xlabel": "Cumulative FLOPs",
+            "ylabel": "Validation loss",
+            "legend_title": "Cell set size",
+        },
+    )
+
+    # 33. split_scale_zero_hbar (authentic Cell 2026 scBaseCount Fig 1B multi-species paired counts)
+    df_ssh = pd.DataFrame(
+        {
+            "category": [
+                "H. sapiens", "M. musculus",
+                "M. mulatta", "D. rerio", "C. jacchus", "D. melanogaster",
+                "S. scrofa", "A. thaliana", "R. norvegicus", "B. taurus",
+                "G. gallus", "H. glaber", "O. aries", "P. troglodytes",
+                "O. cuniculus", "C. elegans", "O. sativa", "Z. mays",
+            ],
+            "value": [
+                298e6, 162e6,
+                9.2e6, 6.4e6, 4.8e6, 3.8e6,
+                2.8e6, 2.0e6, 1.35e6, 1.25e6,
+                1.05e6, 0.92e6, 0.80e6, 0.52e6,
+                0.45e6, 0.36e6, 0.32e6, 0.28e6,
+            ],
+            "value_ref": [
+                105e6, 42e6,
+                2.8e6, 0.0, 0.65e6, 0.0,
+                0.0, 0.0, 0.0, 0.0,
+                0.0, 0.0, 0.0, 0.28e6,
+                0.0, 0.0, 0.0, 0.0,
+            ],
+            "scale_tier": ["major", "major"] + ["minor"] * 16,
+        }
+    )
+    _save(
+        "split_scale_zero_hbar",
+        df_ssh,
+        {
+            "title": "Organism cell counts across single-cell repositories",
+            "subtitle": "Vertically stacked equal-row-height split-scale zero-baseline paired bars",
+            "xlabel": "Cell count",
+            "category_header": "Organism",
+            "primary_label": "scBaseCount",
+            "ref_label": "CZ CELLxGENE",
+            "unit_scale": "millions",
+        },
+    )
+
+    # 34. detached_zero_log_heatmap (authentic 18x15 immune-vs-parenchymal tissue atlas matching Cell 2026 P20 Fig 3B)
+    rng_dz = np.random.default_rng(2026)
+    tissues_dz = [
+        "Blood", "Bone marrow", "Lung", "Eye", "Liver", "Skin", "Thymus", "Muscle",
+        "Small intestine", "Spleen", "Mammary", "Pancreas", "Lymph node", "Heart",
+        "Large intestine", "Vasculature", "Fat", "Kidney",
+    ]
+    cts_dz = [
+        "T cell", "B cell", "Neutrophil", "Monocyte", "Macrophage", "Plasma cell",
+        "Natural killer cell", "Other leukocyte", "Erythrocyte", "Hematopoietic precursor cell",
+        "Epithelial cell", "Endothelial cell", "Muscle cell", "Fibroblast", "Progenitor/stem cell",
+    ]
+    rows_dz = []
+    for ri, tis in enumerate(tissues_dz):
+        decay = 10.0 ** (-0.12 * ri)
+        for ci, ct in enumerate(cts_dz):
+            is_immune = ci < 10
+            # Authentic block-diagonal biological absence pattern
+            if ri < 2 and not is_immune:
+                val = 0.0 if (ri == 0 and ci in (10, 11, 12, 13)) or (ri == 1 and ci in (10, 11, 12)) else float(round(10.0 ** rng_dz.uniform(1.0, 5.5)))
+            elif ri >= 10 and ci in (2, 8, 9) and rng_dz.random() < 0.72:
+                val = 0.0
+            elif rng_dz.random() < 0.22:
+                val = 0.0
+            else:
+                lo_exp = 2.6 if is_immune else 2.2
+                hi_exp = 6.9 if (ri < 4 and is_immune) else (6.0 if ri < 8 else 5.0)
+                val = float(round((10.0 ** rng_dz.uniform(lo_exp, hi_exp)) * decay))
+                val = max(1.0, val)
+            rows_dz.append({"row_var": tis, "col_var": ct, "value": val})
+    _save(
+        "detached_zero_log_heatmap",
+        pd.DataFrame(rows_dz),
+        {
+            "title": "Cell type distribution across tissues",
+            "subtitle": "Monochrome blue log10 atlas with mid-gray detached zero tile",
+            "cbar_label": "Cell count",
+            "zero_color": "#A6ACAC",
+            "zero_label": "0",
+        },
+    )
+
+    # 35. radial_callout_embedding (authentic Tahoe-100M Fig 2A: 36 densely packed solid organic islands filling ~82% of disk!)
+    rng_rad = np.random.default_rng(202614)
+    rad_rows = []
+    cl_names = [
+        "A549", "RKO", "MIA PaCa-2", "PANC-1", "SNU-1", "SW 900", "NCI-H2030", "CFPAC-1",
+        "CHP-212", "RPMI-7951", "KATO III", "A-427", "A-172", "A498", "HT-29", "H4",
+        "LS 180", "Hs 766T", "C-33 A", "SW 1271", "SW1417", "NCI-H23", "NCI-H1573", "SNU-423",
+        "BT-474", "SK-MEL-2", "AN3 CA", "LOX-IMVI", "HOP62", "SHP-77", "SW48", "HCT15",
+        "Panc 03.27", "C32", "AsPC-1", "LoVo",
+    ]
+    # Sunflower/phyllotaxis packing with tight Voronoi-bounded solid organic multi-lobe continents!
+    golden = np.pi * (3.0 - np.sqrt(5.0))
+    n_cl = len(cl_names)
+    centers = np.zeros((n_cl, 2), dtype=float)
+    for i in range(n_cl):
+        r_c = 5.3 * np.sqrt((i + 0.45) / n_cl)
+        theta_c = i * golden + rng_rad.uniform(-0.08, 0.08)
+        centers[i] = [r_c * np.cos(theta_c), r_c * np.sin(theta_c)]
+    for i, cname in enumerate(cl_names):
+        cx, cy = centers[i]
+        # Dense organic kidney/amoeba fill inside Voronoi cell (uniform core + lobed fringe -> solid velvety continent!)
+        n_lobes = int(rng_rad.integers(3, 6))
+        rot = rng_rad.uniform(0, np.pi)
+        c_rot, s_rot = np.cos(rot), np.sin(rot)
+        pts_x, pts_y = [], []
+        # 1. Dense uniform-disk interior core (eliminates Gaussian center-sparse confetti holes!)
+        n_core = 420
+        u_r = np.sqrt(rng_rad.uniform(0.0, 1.0, n_core)) * rng_rad.uniform(0.68, 0.86)
+        u_a = rng_rad.uniform(0.0, 2.0 * np.pi, n_core)
+        # Organic angular wobble so boundary looks like real t-SNE continent, not a round circle
+        wobble = 1.0 + 0.16 * np.sin(2.0 * u_a + rot) + 0.12 * np.cos(3.0 * u_a - rot)
+        pts_x.append(cx + u_r * wobble * np.cos(u_a))
+        pts_y.append(cy + u_r * wobble * np.sin(u_a))
+        # 2. Overlapping organic sub-lobes + crisp feathered border spray
+        for _ in range(n_lobes):
+            ox, oy = rng_rad.uniform(-0.55, 0.55), rng_rad.uniform(-0.55, 0.55)
+            sx_l = rng_rad.uniform(0.32, 0.52)
+            sy_l = rng_rad.uniform(0.24, 0.42)
+            u2_r = np.sqrt(rng_rad.uniform(0.0, 1.0, 140))
+            u2_a = rng_rad.uniform(0.0, 2.0 * np.pi, 140)
+            lx = sx_l * u2_r * np.cos(u2_a)
+            ly = sy_l * u2_r * np.sin(u2_a) + 0.12 * np.sin(lx * 2.0)
+            px = cx + ox + c_rot * lx - s_rot * ly
+            py = cy + oy + s_rot * lx + c_rot * ly
+            pts_x.append(px)
+            pts_y.append(py)
+        all_x = np.concatenate(pts_x)
+        all_y = np.concatenate(pts_y)
+        # Tight Voronoi channel ratio (0.93) gives crisp narrow white rivers just like Tahoe-100M Fig 2A
+        d_own = np.hypot(all_x - cx, all_y - cy)
+        d_all = np.hypot(all_x[:, None] - centers[None, :, 0], all_y[:, None] - centers[None, :, 1])
+        d_all[:, i] = np.inf
+        d_nbr = np.min(d_all, axis=1)
+        mask = (d_own < 0.93 * d_nbr) & (np.hypot(all_x, all_y) <= 6.2)
+        keep_x, keep_y = all_x[mask][:720], all_y[mask][:720]
+        for x_v, y_v in zip(keep_x, keep_y):
+            rad_rows.append({"x": float(x_v), "y": float(y_v), "cluster": cname})
+    _save(
+        "radial_callout_embedding",
+        pd.DataFrame(rad_rows),
+        {
+            "title": "Tahoe-100M TSNE by Cell Line",
+            "subtitle": "Non-crossing optimal-assignment perimeter callout embedding across 36 cancer cell lines",
+            "xlabel": "t-SNE 1",
+            "ylabel": "t-SNE 2",
+        },
+    )
+
     return manifest
 
 

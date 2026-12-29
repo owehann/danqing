@@ -113,6 +113,41 @@ def _transform_bbox(mat: tuple[float, ...], x0: float, y0: float, x1: float, y1:
     return (min(xs), min(ys), max(xs), max(ys))
 
 
+def _segment_intersects_box(
+    p0: tuple[float, float],
+    p1: tuple[float, float],
+    box: tuple[float, float, float, float],
+    pad: float = 0.0,
+) -> bool:
+    """Exact Liang-Barsky test: does line segment p0->p1 intersect padded AABB `box`?"""
+    xmin, ymin, xmax, ymax = box[0] - pad, box[1] - pad, box[2] + pad, box[3] + pad
+    dx = p1[0] - p0[0]
+    dy = p1[1] - p0[1]
+    t0, t1 = 0.0, 1.0
+    for p, q in (
+        (-dx, p0[0] - xmin),
+        (dx, xmax - p0[0]),
+        (-dy, p0[1] - ymin),
+        (dy, ymax - p0[1]),
+    ):
+        if abs(p) < 1e-12:
+            if q < 0.0:
+                return False
+        else:
+            r = q / p
+            if p < 0.0:
+                if r > t1:
+                    return False
+                if r > t0:
+                    t0 = r
+            else:
+                if r < t0:
+                    return False
+                if r < t1:
+                    t1 = r
+    return t0 <= t1
+
+
 def _parse_style_dict(style_str: str | None) -> dict[str, str]:
     out: dict[str, str] = {}
     if not style_str:
@@ -430,9 +465,22 @@ def inspect_svg_canvas(
     border_pad_pt: float = 2.0,
     nomenclature_profile: str = "P3_JOURNAL_PRINT_FIG",
     glossary: dict[str, str] | str | Path | None = None,
+    typography_mode: str = "standard",
 ) -> dict[str, Any]:
-    """Audit any R or Python .svg DOM into `danqing.canvas_manifest.v1.0`."""
+    """Audit any R or Python .svg DOM into `danqing.canvas_manifest.v1.0`.
+
+    `typography_mode`:
+      - `"standard"` (default): enforces `min_eff_pt` verbatim (backward-compatible 7.0 pt floor).
+      - `"print_dense_cell"`: 174 mm Cell/Nature dense vector architecture mode (micro-callout floor
+        5.5 pt when `min_eff_pt` is left at default 7.0, while still enforcing median >= 6.0 pt,
+        p75 >= 7.0 pt, zero collisions, and zero CJK/jargon leaks).
+      - `"slide_ppt"`: enforces strict slide floor `min_eff_pt >= 7.0`, `median >= 7.6`, `bold_ratio <= 0.75`.
+    """
     p = Path(svg_path).expanduser().resolve()
+    t_mode = str(typography_mode or "standard").strip().lower()
+    if t_mode not in ("standard", "print_dense_cell", "slide_ppt"):
+        raise ValueError(f"Unknown typography_mode {typography_mode!r}; expected standard | print_dense_cell | slide_ppt")
+    eff_min_floor = 5.5 if (t_mode == "print_dense_cell" and abs(float(min_eff_pt) - 7.0) < 1e-6) else float(min_eff_pt)
     parser = ET.XMLParser(target=ET.TreeBuilder(insert_comments=True))
     root = ET.fromstring(p.read_text(encoding="utf-8", errors="replace"), parser=parser)
 
@@ -480,17 +528,37 @@ def inspect_svg_canvas(
     text_records: list[dict[str, Any]] = []
     outlined_text_records: list[dict[str, Any]] = []
     geom_obstacles: list[tuple[str, tuple[float, float, float, float]]] = []
+    line_obstacles: list[tuple[tuple[float, float], tuple[float, float]]] = []
     axis_spines: list[tuple[float, float, float, float]] = []
     canvas_area = max(1.0, vw * vh)
 
-    # Index <defs> geometry by id so Matplotlib scatter/line markers (<use xlink:href="#...">)
-    # are resolved into real obstacles (ignoring <clipPath>/<mask> and font glyphs).
+    # Index <defs> geometry & translucent fading backdrop gradients (e.g. Cell Press radial glow auras)
     defs_shapes: dict[str, tuple[float, float, float, float]] = {}
+    soft_halo_gradient_ids: set[str] = set()
     for elem in root.iter():
         if _strip_ns(elem.tag).lower() == "defs":
             for dch in elem:
+                dtag = _strip_ns(dch.tag).lower()
                 did = dch.attrib.get("id")
-                if not did or did.startswith(("DejaVu", "Arial", "Helvetica", "CM", "STIX", "glyph")):
+                if not did:
+                    continue
+                if dtag in ("radialgradient", "lineargradient"):
+                    stop_ops: list[float] = []
+                    for st_el in dch:
+                        if _strip_ns(st_el.tag).lower() == "stop":
+                            st_css = _parse_style_dict(st_el.attrib.get("style"))
+                            raw_op = st_el.attrib.get("stop-opacity") or st_css.get("stop-opacity")
+                            if raw_op is not None:
+                                try:
+                                    stop_ops.append(float(raw_op))
+                                except ValueError:
+                                    pass
+                    if dtag == "radialgradient" and stop_ops and min(stop_ops) <= 0.15:
+                        soft_halo_gradient_ids.add(did)
+                    elif dtag == "lineargradient" and stop_ops and min(stop_ops) <= 0.10:
+                        soft_halo_gradient_ids.add(did)
+                    continue
+                if did.startswith(("DejaVu", "Arial", "Helvetica", "CM", "STIX", "glyph")):
                     continue
                 bb_u = _shape_local_bbox_u(dch, vw, vh, user_to_pt)
                 if bb_u is not None:
@@ -631,10 +699,33 @@ def inspect_svg_canvas(
             tspans = [ch for ch in node if _strip_ns(ch.tag).lower() == "tspan"]
             emitted_any_tspan = False
             if tspans:
-                if (node.text or "").strip():
-                    _emit_text_span(node.text or "", base_x, base_y, node_fs, base_anchor, node.attrib.get("textLength"), node_bold)
-                    emitted_any_tspan = True
+                # Separate inline styled spans (superscripts, subscripts, small-caps, bold runs on the
+                # SAME baseline) from genuine multiline tspans (explicit x/y or vertical dy >= 0.65*fs).
+                node_fs_u = node_fs / max(1e-6, user_to_pt)
+                line_runs: list[dict[str, Any]] = []
                 cur_x, cur_y = base_x, base_y
+                cur_run: dict[str, Any] = {
+                    "x": base_x,
+                    "y": base_y,
+                    "anchor": base_anchor,
+                    "base_fs_pt": node_fs,
+                    "is_bold": node_bold,
+                    "parts": [],
+                    "width_u": 0.0,
+                    "textLength": node.attrib.get("textLength"),
+                }
+
+                def _append_part(run: dict[str, Any], seg_txt: str, seg_fs_pt: float, seg_bold: bool) -> None:
+                    if not seg_txt:
+                        return
+                    run["parts"].append(seg_txt)
+                    run["width_u"] += len(seg_txt) * 0.56 * (seg_fs_pt / max(1e-6, user_to_pt))
+                    if seg_bold:
+                        run["is_bold"] = True
+
+                if node.text:
+                    _append_part(cur_run, node.text, node_fs, node_bold)
+
                 for ts in tspans:
                     ts_st = _parse_style_dict(ts.attrib.get("style"))
                     ts_fs = _extract_font_size_pt(ts, node_fs, css_default_pt, user_to_pt)
@@ -644,18 +735,56 @@ def inspect_svg_canvas(
                     y_nums = _NUM_PAIR_RE.findall(ts.attrib.get("y", ""))
                     dx_nums = _NUM_PAIR_RE.findall(ts.attrib.get("dx", ""))
                     dy_nums = _NUM_PAIR_RE.findall(ts.attrib.get("dy", ""))
-                    if x_nums:
-                        cur_x = float(x_nums[0])
-                    elif dx_nums:
-                        cur_x += float(dx_nums[0])
-                    if y_nums:
-                        cur_y = float(y_nums[0])
-                    elif dy_nums:
-                        cur_y += float(dy_nums[0])
-                    ts_txt = "".join(ts.itertext()).strip()
-                    if ts_txt:
-                        _emit_text_span(ts_txt, cur_x, cur_y, ts_fs, ts_anchor, ts.attrib.get("textLength"), ts_bold)
-                        emitted_any_tspan = True
+                    dy_val = float(dy_nums[0]) if dy_nums else 0.0
+                    is_new_line = bool(x_nums or y_nums or abs(dy_val) >= 0.65 * node_fs_u)
+                    ts_inner = "".join(ts.itertext())
+                    if is_new_line:
+                        if "".join(cur_run["parts"]).strip():
+                            line_runs.append(cur_run)
+                        if x_nums:
+                            cur_x = float(x_nums[0])
+                        elif dx_nums:
+                            cur_x += float(dx_nums[0])
+                        if y_nums:
+                            cur_y = float(y_nums[0])
+                        elif dy_nums:
+                            cur_y += dy_val
+                        cur_run = {
+                            "x": cur_x,
+                            "y": cur_y,
+                            "anchor": ts_anchor,
+                            "base_fs_pt": ts_fs,
+                            "is_bold": ts_bold,
+                            "parts": [],
+                            "width_u": 0.0,
+                            "textLength": ts.attrib.get("textLength"),
+                        }
+                        if ts_inner:
+                            _append_part(cur_run, ts_inner, ts_fs, ts_bold)
+                    else:
+                        if ts_inner:
+                            _append_part(cur_run, ts_inner, ts_fs, ts_bold)
+                    if ts.tail:
+                        _append_part(cur_run, ts.tail, node_fs, node_bold)
+
+                if "".join(cur_run["parts"]).strip():
+                    line_runs.append(cur_run)
+
+                for run in line_runs:
+                    combined = re.sub(r"\s+", " ", "".join(run["parts"])).strip()
+                    if not combined:
+                        continue
+                    tl_override = run["textLength"] if run["textLength"] else f"{run['width_u']:.3f}"
+                    _emit_text_span(
+                        combined,
+                        run["x"],
+                        run["y"],
+                        run["base_fs_pt"],
+                        run["anchor"],
+                        tl_override,
+                        run["is_bold"],
+                    )
+                    emitted_any_tspan = True
             if not emitted_any_tspan:
                 txt = "".join(node.itertext()).strip()
                 _emit_text_span(txt, base_x, base_y, node_fs, base_anchor, node.attrib.get("textLength"), node_bold)
@@ -670,7 +799,14 @@ def inspect_svg_canvas(
                 bx0, by0, bx1, by1 = _transform_bbox(mat, rx, ry, rx + rw, ry + rh)
                 area = abs((bx1 - bx0) * (by1 - by0))
                 fill = (node.attrib.get("fill") or st.get("fill") or "").lower()
-                is_bg = (area > 0.35 * canvas_area) or fill == "none" or _is_light_neutral_stroke_or_fill(fill)
+                stroke = (node.attrib.get("stroke") or st.get("stroke") or "").lower()
+                role_tag = (node.attrib.get("data-danqing-role") or node.attrib.get("data-role") or "").lower()
+                is_bg = (
+                    (area > 0.35 * canvas_area)
+                    or fill == "none"
+                    or _is_light_neutral_stroke_or_fill(fill)
+                    or (role_tag in ("container", "backdrop", "decorative-halo") and stroke in ("", "none"))
+                )
                 if not is_bg and area > 2.0:
                     geom_obstacles.append((
                         "rect",
@@ -680,7 +816,23 @@ def inspect_svg_canvas(
             cx = _parse_user_dim(node.attrib.get("cx"), vw, user_to_pt)
             cy = _parse_user_dim(node.attrib.get("cy"), vh, user_to_pt)
             cr = _parse_user_dim(node.attrib.get("r"), min(vw, vh), user_to_pt)
-            if cr > 0.4:
+            fill_raw = (node.attrib.get("fill") or st.get("fill") or "").strip()
+            stroke_raw = (node.attrib.get("stroke") or st.get("stroke") or "").strip().lower()
+            m_grad = re.match(r"^url\(#([^)]+)\)$", fill_raw, re.I)
+            is_soft_halo = False
+            if stroke_raw in ("", "none"):
+                if m_grad and m_grad.group(1) in soft_halo_gradient_ids:
+                    is_soft_halo = True
+                elif (node.attrib.get("data-danqing-role") or node.attrib.get("data-role") or "").lower() in ("decorative-halo", "backdrop"):
+                    is_soft_halo = True
+                else:
+                    raw_op = node.attrib.get("opacity") or st.get("opacity") or node.attrib.get("fill-opacity") or st.get("fill-opacity")
+                    try:
+                        if raw_op is not None and float(raw_op) <= 0.35 and cr >= 24.0:
+                            is_soft_halo = True
+                    except ValueError:
+                        pass
+            if cr > 0.4 and not is_soft_halo:
                 bx0, by0, bx1, by1 = _transform_bbox(mat, cx - cr, cy - cr, cx + cr, cy + cr)
                 geom_obstacles.append((
                     "circle",
@@ -710,8 +862,19 @@ def inspect_svg_canvas(
                 bw, bh = bx1 - bx0, by1 - by0
                 is_tiny_tick = (bw <= 6.0 and bh <= 6.0)
                 is_axis_spine = (bw > 0.45 * vw and bh < 2.5) or (bh > 0.45 * vh and bw < 2.5)
+                role_tag = (node.attrib.get("data-danqing-role") or node.attrib.get("data-role") or "").lower()
+                raw_op_s = node.attrib.get("fill-opacity") or st.get("fill-opacity") or node.attrib.get("opacity") or st.get("opacity")
+                is_translucent_halo = False
+                if tag in ("polygon", "path") and role_tag in ("backdrop", "decorative-halo"):
+                    try:
+                        if raw_op_s is not None and float(raw_op_s) <= 0.35:
+                            is_translucent_halo = True
+                    except ValueError:
+                        pass
                 is_panel_frame_or_bg = (
                     (bw * bh > 0.35 * canvas_area)
+                    or is_translucent_halo
+                    or (role_tag in ("container", "backdrop", "decorative-halo") and stroke in ("", "none"))
                     or (
                         _is_light_neutral_stroke_or_fill(fill)
                         and (not stroke or stroke == "none" or _is_light_neutral_stroke_or_fill(stroke))
@@ -721,7 +884,15 @@ def inspect_svg_canvas(
                 if is_axis_spine and not is_panel_frame_or_bg:
                     axis_spines.append(sp_bbox)
                 elif not is_tiny_tick and not is_axis_spine and not is_panel_frame_or_bg and (bw > 1.0 or bh > 1.0):
-                    geom_obstacles.append((tag, sp_bbox))
+                    if tag == "line" and len(pts) == 2:
+                        lp0 = _apply_mat(mat, pts[0][0], pts[0][1])
+                        lp1 = _apply_mat(mat, pts[1][0], pts[1][1])
+                        line_obstacles.append((
+                            ((lp0[0] - vx0) * user_to_pt, (lp0[1] - vy0) * user_to_pt),
+                            ((lp1[0] - vx0) * user_to_pt, (lp1[1] - vy0) * user_to_pt),
+                        ))
+                    else:
+                        geom_obstacles.append((tag, sp_bbox))
 
         for child in node:
             _walk(child, mat, node_fs, nid, node_bold)
@@ -803,6 +974,7 @@ def inspect_svg_canvas(
                     "severity": "HIGH",
                     "detail": f"SVG text {tr['text']!r} clips outside canvas bounds ({max_w_pt:.1f}x{max_h_pt:.1f} pt)",
                 })
+            hit_geom = False
             for kind, ob in geom_obstacles:
                 enclosing = (ob[0] <= bb[0] and bb[2] <= ob[2] and ob[1] <= bb[1] and bb[3] <= ob[3])
                 if not enclosing and _overlap_boxes(bb, ob, pad=min_pad_pt):
@@ -811,8 +983,19 @@ def inspect_svg_canvas(
                         "severity": "HIGH",
                         "detail": f"SVG text {tr['text']!r} collides with {kind} mark.",
                     })
+                    hit_geom = True
                     break
-            else:
+            if not hit_geom:
+                for lp0, lp1 in line_obstacles:
+                    if _segment_intersects_box(lp0, lp1, bb, pad=min_pad_pt):
+                        collisions.append({
+                            "rule": "SVG_TEXT_GEOMETRY_COLLISION",
+                            "severity": "HIGH",
+                            "detail": f"SVG text {tr['text']!r} collides with line mark.",
+                        })
+                        hit_geom = True
+                        break
+            if not hit_geom:
                 # Flag text straddling cleanly across an axis spine (crosses plot border/spine)
                 for sp in axis_spines:
                     sw, sh = sp[2] - sp[0], sp[3] - sp[1]
@@ -881,8 +1064,15 @@ def inspect_svg_canvas(
         blocking.append(f"Internal audit token leaked: {internal_jargon_hits[0]['token']!r}")
     if collisions:
         blocking.append(f"SVG collision ({collisions[0]['rule']}): {collisions[0]['detail']}")
-    if min_obs is not None and min_obs < float(min_eff_pt) - 1e-6:
-        blocking.append(f"SVG projected font below floor: min_eff_pt={min_obs:.2f} < {float(min_eff_pt):.2f} pt")
+    if min_obs is not None and min_obs < eff_min_floor - 1e-6:
+        blocking.append(f"SVG projected font below floor: min_eff_pt={min_obs:.2f} < {eff_min_floor:.2f} pt")
+    if t_mode == "print_dense_cell" and med_obs is not None and med_obs < 6.0 - 1e-6:
+        blocking.append(f"SVG print_dense_cell median font below floor: median_eff_pt={med_obs:.2f} < 6.00 pt")
+    if t_mode == "slide_ppt":
+        if med_obs is not None and med_obs < 7.6 - 1e-6:
+            blocking.append(f"SVG slide_ppt median font below floor: median_eff_pt={med_obs:.2f} < 7.60 pt")
+        if bold_obs is not None and bold_obs > 0.75 + 1e-6:
+            blocking.append(f"SVG slide_ppt bold ratio exceeded: bold_ratio={bold_obs:.2f} > 0.75")
     if nomenclature_report.get("enforced") and any(f.get("severity") in ("CRITICAL", "HIGH") for f in nomenclature_report.get("findings", [])):
         first_n = nomenclature_report["findings"][0]
         blocking.append(f"Nomenclature defect ({first_n['rule_code']}): {first_n['detail']}")
@@ -891,6 +1081,7 @@ def inspect_svg_canvas(
         "schema_version": "danqing.canvas_manifest.v1.0",
         "source_backend": "svg_dom",
         "glyph_extraction_source": glyph_source,
+        "typography_mode": t_mode,
         "svg_file": p.name,
         "fig_width_in": round(fig_w_in, 4),
         "fig_height_in": round(fig_h_in, 4),

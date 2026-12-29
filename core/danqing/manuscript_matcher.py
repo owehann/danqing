@@ -13,7 +13,9 @@ import urllib.error
 import urllib.request
 from typing import Any
 
-from .color_science import hex_to_oklch
+import numpy as np
+
+from .color_science import ciede2000_matrix, hex_to_oklch, hex_to_srgb01
 from .palettes import PaletteDefinition, get_palette, list_palettes
 
 PRESET_BRIEFS: dict[str, str] = {
@@ -481,4 +483,124 @@ def match_manuscript_palettes(
             }
             for p in chosen[:3]
         ],
+    }
+
+
+VISUAL_LEXICON_SCHEMA = "danqing.visual_lexicon.v1.0"
+
+
+def build_visual_lexicon(
+    *,
+    entity_colors: dict[str, str],
+    diverging_locks: dict[str, str] | None = None,
+    sequential_locks: dict[str, str] | None = None,
+    manuscript_id: str = "manuscript",
+    max_delta_e: float = 8.0,
+) -> dict[str, Any]:
+    """Create a Cell Press Cross-Figure Visual Lexicon Lock (`danqing.visual_lexicon.v1.0`).
+
+    Locks per-entity canonical `#RRGGBB` colors and orthogonal diverging/sequential colormaps
+    across all figures in a manuscript (e.g. `log2fc -> RdBu_r`, `pearson_r -> PRGn`).
+    """
+    norm_entities = {str(k).strip(): str(v).strip().upper() for k, v in entity_colors.items() if str(k).strip() and str(v).strip()}
+    norm_div = {str(k).strip().lower(): str(v).strip() for k, v in (diverging_locks or {}).items() if str(k).strip() and str(v).strip()}
+    norm_seq = {str(k).strip().lower(): str(v).strip() for k, v in (sequential_locks or {}).items() if str(k).strip() and str(v).strip()}
+    return {
+        "schema_version": VISUAL_LEXICON_SCHEMA,
+        "manuscript_id": str(manuscript_id or "manuscript"),
+        "max_delta_e": float(max_delta_e),
+        "entity_colors": norm_entities,
+        "diverging_locks": norm_div,
+        "sequential_locks": norm_seq,
+    }
+
+
+def validate_visual_lexicon(
+    lexicon: dict[str, Any],
+    figure_usages: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Audit a set of manuscript figures against a locked `VisualLexiconLock`.
+
+    Each entry in `figure_usages` is a dict:
+      - `figure_id`: str (e.g. "Fig1", "Fig4")
+      - `entity_colors`: dict[str, str] (observed `#RRGGBB` per entity in that figure)
+      - `diverging_metrics`: optional dict[str, str] (observed metric -> cmap name, e.g. {"log2fc": "RdBu_r"})
+    Flags:
+      - `LEXICON_ENTITY_COLOR_DRIFT` (`HIGH`): entity drifted by CIEDE2000 deltaE > `max_delta_e`
+      - `LEXICON_DIVERGING_SCALE_CONFLICT` (`CRITICAL`): locked metric switched cmap OR two distinct
+        metrics within a figure share the same diverging ramp when locks separate them.
+    """
+    locked_ent = {str(k).strip().lower(): (str(k).strip(), str(v).strip().upper()) for k, v in (lexicon.get("entity_colors") or {}).items()}
+    locked_div = {str(k).strip().lower(): str(v).strip().lower() for k, v in (lexicon.get("diverging_locks") or {}).items()}
+    max_de = float(lexicon.get("max_delta_e") or 8.0)
+
+    findings: list[dict[str, Any]] = []
+    checked_entities = 0
+    checked_metrics = 0
+
+    for fig in figure_usages:
+        fid = str(fig.get("figure_id") or "unknown_figure")
+        obs_ent = fig.get("entity_colors") or {}
+        for raw_k, raw_hex in obs_ent.items():
+            lk = str(raw_k).strip().lower()
+            if lk not in locked_ent:
+                continue
+            checked_entities += 1
+            canon_name, canon_hex = locked_ent[lk]
+            obs_hex = str(raw_hex).strip().upper()
+            try:
+                rgb_a = np.asarray([hex_to_srgb01(canon_hex)], dtype=float)
+                rgb_b = np.asarray([hex_to_srgb01(obs_hex)], dtype=float)
+                de = float(ciede2000_matrix(rgb_a, rgb_b)[0, 0])
+            except Exception:
+                de = 0.0 if canon_hex == obs_hex else 100.0
+            if de > max_de + 1e-6:
+                findings.append({
+                    "rule_code": "LEXICON_ENTITY_COLOR_DRIFT",
+                    "severity": "HIGH",
+                    "figure_id": fid,
+                    "entity": canon_name,
+                    "expected_hex": canon_hex,
+                    "observed_hex": obs_hex,
+                    "delta_e": round(de, 2),
+                    "detail": f"{fid}: entity {canon_name!r} drifted from {canon_hex} to {obs_hex} (CIEDE2000={de:.2f} > {max_de:.1f})",
+                })
+
+        obs_div = fig.get("diverging_metrics") or {}
+        used_ramps: dict[str, str] = {}
+        for raw_m, raw_cmap in obs_div.items():
+            mk = str(raw_m).strip().lower()
+            ck = str(raw_cmap).strip().lower()
+            checked_metrics += 1
+            if mk in locked_div and locked_div[mk] != ck:
+                findings.append({
+                    "rule_code": "LEXICON_DIVERGING_SCALE_CONFLICT",
+                    "severity": "CRITICAL",
+                    "figure_id": fid,
+                    "metric": mk,
+                    "expected_cmap": locked_div[mk],
+                    "observed_cmap": ck,
+                    "detail": f"{fid}: metric {mk!r} switched diverging colormap from {locked_div[mk]!r} to {ck!r}",
+                })
+            if ck in used_ramps and used_ramps[ck] != mk:
+                findings.append({
+                    "rule_code": "LEXICON_DIVERGING_SCALE_CONFLICT",
+                    "severity": "CRITICAL",
+                    "figure_id": fid,
+                    "metric": mk,
+                    "observed_cmap": ck,
+                    "detail": f"{fid}: distinct diverging metrics {used_ramps[ck]!r} and {mk!r} collide on the same ramp {ck!r}",
+                })
+            else:
+                used_ramps[ck] = mk
+
+    return {
+        "schema_version": "danqing.visual_lexicon_audit.v1.0",
+        "manuscript_id": str(lexicon.get("manuscript_id") or "manuscript"),
+        "figures_checked": len(figure_usages),
+        "entities_checked": checked_entities,
+        "diverging_metrics_checked": checked_metrics,
+        "finding_count": len(findings),
+        "passed": len(findings) == 0,
+        "findings": findings,
     }

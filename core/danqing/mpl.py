@@ -1371,6 +1371,9 @@ def extract_figure_canvas_manifest(
                 # 2D scalar matrix (heatmap / correlation matrix / scalar field) is exempt
                 continue
             if img_arr.ndim == 3 and img_arr.shape[2] in (3, 4):
+                # 1D marginal cluster/annotation color strips (e.g. (N, 1, 3) or (1, N, 3)) are NOT raster plot screenshots!
+                if min(int(img_arr.shape[0]), int(img_arr.shape[1])) <= 2:
+                    continue
                 arr_f = img_arr.astype(np.float64)
                 if arr_f.size > 0 and float(np.nanmax(arr_f)) > 1.5:
                     arr_f = arr_f / 255.0
@@ -1980,14 +1983,25 @@ def extract_figure_canvas_manifest(
                     raw_s = arr_fn_s()
                     if raw_s is None:
                         continue
-                    # Check masked array or 2D float NaNs
+                    # Check masked array or 2D float NaNs (handling intentional symmetric triangular matrices!)
                     if np.ma.isMaskedArray(raw_s):
                         total_cells = int(raw_s.size)
-                        if total_cells >= 6 and raw_s.ndim >= 2:
+                        if total_cells >= 6 and raw_s.ndim == 2:
                             mask_arr = np.ma.getmaskarray(raw_s)
                             data_arr = np.asarray(raw_s.data, dtype=float)
-                            blank_n = int(np.sum(mask_arr | ~np.isfinite(data_arr)))
-                            blank_frac = blank_n / float(total_cells)
+                            blank_mask = mask_arr | ~np.isfinite(data_arr)
+                            blank_n = int(np.sum(blank_mask))
+                            # Detect intentional square triangular half-matrix masking (e.g. SNF/Hi-C/correlation triangles)
+                            active_total = total_cells
+                            if raw_s.shape[0] == raw_s.shape[1] and raw_s.shape[0] >= 4 and blank_n > 0:
+                                _nn = raw_s.shape[0]
+                                _rr, _cc = np.indices((_nn, _nn))
+                                for _tri in (_rr < _cc, _rr > _cc, (_rr + _cc) < (_nn - 1), (_rr + _cc) > (_nn - 1)):
+                                    if int(np.sum(blank_mask & _tri)) >= 0.98 * int(np.sum(_tri)) and int(np.sum(blank_mask & _tri)) >= 0.95 * blank_n:
+                                        blank_n = int(np.sum(blank_mask & (~_tri)))
+                                        active_total = int(np.sum(~_tri))
+                                        break
+                            blank_frac = blank_n / float(max(1, active_total))
                             if blank_frac > 0.40:
                                 stat_graphics_hits.append(
                                     {
@@ -1996,16 +2010,26 @@ def extract_figure_canvas_manifest(
                                         "ax_index": ax_index,
                                         "blank_fraction": round(blank_frac, 4),
                                         "detail": (
-                                            f"Axes[{ax_index}] matrix panel has {blank_n}/{total_cells} "
+                                            f"Axes[{ax_index}] matrix panel has {blank_n}/{active_total} "
                                             f"({blank_frac * 100:.1f}% > 40%) blank/NaN cells; demote to Extended Data Table."
                                         ),
                                     }
                                 )
                     else:
                         arr_f = np.asarray(raw_s, dtype=float)
-                        if arr_f.ndim >= 2 and arr_f.size >= 6:
-                            blank_n = int(np.sum(~np.isfinite(arr_f)))
-                            blank_frac = blank_n / float(arr_f.size)
+                        if arr_f.ndim == 2 and arr_f.size >= 6:
+                            blank_mask = ~np.isfinite(arr_f)
+                            blank_n = int(np.sum(blank_mask))
+                            active_total = int(arr_f.size)
+                            if arr_f.shape[0] == arr_f.shape[1] and arr_f.shape[0] >= 4 and blank_n > 0:
+                                _nn = arr_f.shape[0]
+                                _rr, _cc = np.indices((_nn, _nn))
+                                for _tri in (_rr < _cc, _rr > _cc, (_rr + _cc) < (_nn - 1), (_rr + _cc) > (_nn - 1)):
+                                    if int(np.sum(blank_mask & _tri)) >= 0.98 * int(np.sum(_tri)) and int(np.sum(blank_mask & _tri)) >= 0.95 * blank_n:
+                                        blank_n = int(np.sum(blank_mask & (~_tri)))
+                                        active_total = int(np.sum(~_tri))
+                                        break
+                            blank_frac = blank_n / float(max(1, active_total))
                             if blank_frac > 0.40:
                                 stat_graphics_hits.append(
                                     {
@@ -2014,7 +2038,7 @@ def extract_figure_canvas_manifest(
                                         "ax_index": ax_index,
                                         "blank_fraction": round(blank_frac, 4),
                                         "detail": (
-                                            f"Axes[{ax_index}] matrix panel has {blank_n}/{arr_f.size} "
+                                            f"Axes[{ax_index}] matrix panel has {blank_n}/{active_total} "
                                             f"({blank_frac * 100:.1f}% > 40%) blank/NaN cells; demote to Extended Data Table."
                                         ),
                                     }
@@ -2640,16 +2664,19 @@ def extract_figure_canvas_manifest(
                 if near_tl:
                     ax_panel_tag = m_ex.group(1)
                     break
-        main_axes_records.append(
-            {
-                "ax_index": ax_index,
-                "x0": float(ax_pos.x0),
-                "y0": float(ax_pos.y0),
-                "x1": float(ax_pos.x1),
-                "y1": float(ax_pos.y1),
-                "tag": ax_panel_tag,
-            }
-        )
+        # Exclude thin auxiliary 1D marginal annotation strips (e.g. cluster color sidebars with axis("off"))
+        is_aux_strip = (not getattr(ax, "axison", True)) and min(float(ax_pos.width), float(ax_pos.height)) < 0.032
+        if not is_aux_strip:
+            main_axes_records.append(
+                {
+                    "ax_index": ax_index,
+                    "x0": float(ax_pos.x0),
+                    "y0": float(ax_pos.y0),
+                    "x1": float(ax_pos.x1),
+                    "y1": float(ax_pos.y1),
+                    "tag": ax_panel_tag,
+                }
+            )
 
         # v3.3.0: Serialize structured legend metadata (bbox_px, labels, handle_colors) for cross-modal parity
         ax_legends_meta: list[dict[str, Any]] = []
@@ -3199,8 +3226,8 @@ def savefig_verified(
     out_path: str | Path,
     *,
     target_width_in: float = 9.2,
-    min_eff_pt: float = 7.0,
-    min_median_eff_pt: float = 7.6,
+    min_eff_pt: float | None = None,
+    min_median_eff_pt: float | None = None,
     max_bold_ratio: float = 0.75,
     min_pad_px: float = 2.0,
     auto_repair: bool = False,
@@ -3211,9 +3238,24 @@ def savefig_verified(
     glossary: dict[str, str] | str | Path | None = None,
     allow_axis_clipping: bool = False,
     allow_p10_warnings: bool = False,
+    typography_mode: str = "standard",
     **savefig_kwargs: Any,
 ) -> dict[str, Any]:
-    """Audit live Matplotlib canvas before saving; optionally auto-repair layout & emit `<out>.canvas.json`."""
+    """Audit live Matplotlib canvas before saving; optionally auto-repair layout & emit `<out>.canvas.json`.
+
+    ``typography_mode`` supports ``"standard"`` (default: 7.0 pt min / 7.6 pt median) and
+    ``"print_dense_cell"`` (5.5 pt min / 6.0 pt median for dense full-page 174 mm Cell plates,
+    mirroring ``svg_canvas_forensics.inspect_svg_canvas``).
+    """
+    mode_key = str(typography_mode or "standard").strip().lower()
+    if mode_key == "print_dense_cell":
+        eff_min_pt = 5.5 if min_eff_pt is None else float(min_eff_pt)
+        eff_med_pt = 6.0 if min_median_eff_pt is None else float(min_median_eff_pt)
+    else:
+        eff_min_pt = 7.0 if min_eff_pt is None else float(min_eff_pt)
+        eff_med_pt = 7.6 if min_median_eff_pt is None else float(min_median_eff_pt)
+    min_eff_pt = eff_min_pt
+    min_median_eff_pt = eff_med_pt
     out_p = Path(out_path)
     repair_report: dict[str, Any] | None = None
     orig_dpi = float(fig.dpi)
@@ -3331,6 +3373,7 @@ def savefig_verified(
             if high_nom:
                 blocking_errors.append(f"Nomenclature defect ({high_nom[0]['rule_code']}): {high_nom[0]['detail']}")
 
+    manifest["typography_mode"] = mode_key
     manifest["strict_passed"] = len(blocking_errors) == 0
     manifest["blocking_errors"] = blocking_errors
     manifest["manifest_sha256"] = _canonical_manifest_sha256(manifest)
