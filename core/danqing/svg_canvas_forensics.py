@@ -1058,8 +1058,14 @@ def inspect_svg_canvas(
     )
 
     from .anti_toy_gates import audit_svg_hollow_containers
+    from .visual_forensics_v321 import audit_canvas_footnote_and_inference_labels
 
     hollow_report = audit_svg_hollow_containers(p)
+    advisory_warnings = audit_canvas_footnote_and_inference_labels(
+        text_records,
+        max_h_pt=max_h_pt,
+        file_name=p.name,
+    )
 
     blocking: list[str] = []
     if t_mode == "print_dense_cell" and float(target_width_in) > 7.25 + 1e-6:
@@ -1119,6 +1125,7 @@ def inspect_svg_canvas(
         },
         "hollow_container_report": hollow_report,
         "nomenclature_report": nomenclature_report,
+        "advisory_warnings": advisory_warnings,
         "strict_passed": len(blocking) == 0,
         "blocking_errors": blocking,
     }

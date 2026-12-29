@@ -98,7 +98,7 @@ from .style_engine import (
 from .image_forensics import render_1080p_slide_frame
 from .table_gates import run_table_gates
 
-__version__ = "4.0.9"
+__version__ = "4.0.10"
 
 __all__ = [
     "AESTHETIC_DIMENSIONS",

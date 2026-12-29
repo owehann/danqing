@@ -88,10 +88,10 @@ def _draw_test_plate(w: int = 600, h: int = 312, bg=(255, 255, 255), extra_bar: 
 
 
 def test_v362_version_metadata_synced():
-    assert danqing.__version__ == "4.0.9"
-    assert json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "4.0.9"
-    assert 'version = "4.0.9"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version: "4.0.9"' in (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
+    assert danqing.__version__ == "4.0.10"
+    assert json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "4.0.10"
+    assert 'version = "4.0.10"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version: "4.0.10"' in (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
 
 
 # 1 & 4. [P0/FP] verify_pptx_media_sync unified contract + Google Slides 200-DPI pixel-resampling fallback

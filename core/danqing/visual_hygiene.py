@@ -5491,7 +5491,36 @@ def audit_visual_bundle(
                         }
                     )
 
-    passed = len(all_findings) == 0
+    # v4.0.10: Non-blocking WARNING canvas checks (UNDEFINED_FOOTNOTE_GLYPH & MIXED_INFERENCE_LEVEL_CI_VS_P)
+    advisory_warnings_all: list[dict[str, Any]] = []
+    if _fdirs_audit:
+        from .visual_forensics_v321 import audit_canvas_footnote_and_inference_labels
+
+        cj_warn_paths = sorted({cp for fd in _fdirs_audit if fd.is_dir() for cp in fd.rglob("*.canvas.json")})
+        for cj_p in cj_warn_paths:
+            if not cj_p.is_file():
+                continue
+            try:
+                cj_data_w = json.loads(cj_p.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
+            if not isinstance(cj_data_w, dict):
+                continue
+            entries_w = cj_data_w.get("text_entries") or cj_data_w.get("canvas_strings") or []
+            fig_h_in = cj_data_w.get("fig_height_in")
+            max_h_pt_w = float(fig_h_in) * 72.0 if isinstance(fig_h_in, (int, float)) and float(fig_h_in) > 0 else None
+            w_hits = audit_canvas_footnote_and_inference_labels(
+                entries_w,
+                max_h_pt=max_h_pt_w,
+                file_name=str(cj_data_w.get("output_file") or cj_p.name),
+            )
+            advisory_warnings_all.extend(w_hits)
+            all_findings.extend(w_hits)
+
+    blocking_findings = [
+        f for f in all_findings if str(f.get("severity") or "HIGH").upper() != "WARNING"
+    ]
+    passed = len(blocking_findings) == 0
     out: dict[str, Any] = {
         "verdict": "VISUAL-CLEAN" if passed else "VISUAL-REJECTED",
         "passed": passed,
@@ -5502,6 +5531,8 @@ def audit_visual_bundle(
         "raster_margin_checks": margin_reports,
         "danqing_recipe_whitelist": recipe_wl,
         "panel_alignment_audits": alignment_reports,
+        "warning_count": len(advisory_warnings_all),
+        "advisory_warnings": advisory_warnings_all,
         "total_findings": len(all_findings),
         "findings": all_findings,
     }

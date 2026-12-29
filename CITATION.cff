@@ -12,7 +12,7 @@ authors:
   - family-names: "Han"
     given-names: "Xinyin"
     alias: "owehann"
-version: "4.0.9"
+version: "4.0.10"
 date-released: "2026-12-29"
 license: "Apache-2.0"
 repository-code: "https://github.com/owehann/danqing"

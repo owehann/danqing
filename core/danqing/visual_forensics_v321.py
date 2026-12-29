@@ -1876,3 +1876,160 @@ def audit_cross_script_cutpoint_switches(scripts: Sequence[str | Path]) -> list[
             }
         ]
     return []
+
+
+# ---------------------------------------------------------------------------
+# v4.0.10 Cycle-7 Visual Forensics Rules (WARNING, TIER2_CONTEXTUAL_CANDIDATE_FOR_PRO_SEAT)
+# ---------------------------------------------------------------------------
+_FOOTNOTE_GLYPHS_V410: tuple[str, ...] = ("†", "‡", "§")
+_FOOTNOTE_HEADER_DEF_RE = re.compile(
+    r"(?i)^\s*(?:note|notes|footnote|footnotes|caption|legend|source|summary|注)\s*[:：]"
+)
+_FOOTNOTE_KW_DEF_RE = re.compile(
+    r"(?i)(?:[:=]|note|source|adjusted|excluded|exploratory|descriptive|stratified|missing|see\b|ci\b|fdr\b|model|cohort|subset)"
+)
+_RATIO_CI_BRACKET_RE = re.compile(
+    r"\[\s*(\d+(?:\.\d+)?)\s*(?:[-–—−,]|to)\s*(\d+(?:\.\d+)?)\s*\]",
+    re.IGNORECASE,
+)
+_NON_SIG_P_LABEL_RE = re.compile(
+    r"(?<![A-Za-z_])p\s*[=:]\s*(0?\.\d+|1(?:\.0+)?)\b",
+    re.IGNORECASE,
+)
+_EXPLICIT_RATIO_CUE_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9_])(?:a?HR|a?OR|mOR|RR|IRR|SIR|hazard\s+ratio|odds\s+ratio|risk\s+ratio|rate\s+ratio|ratio|fold[- ]?change|FC)(?![A-Za-z0-9_])"
+)
+_NON_RATIO_METRIC_EXCLUDE_RE = re.compile(
+    r"(?i)(?:(?<![A-Za-z0-9_])(?:auroc|auc|c[- ]?index|r2|icc|spearman|pearson|cohen|hedges|beta|diff|mean\s+diff|pct)(?![A-Za-z0-9_])|R²|ρ|Δ|β|%)"
+)
+_INFERENCE_LEVEL_CAVEAT_RE = re.compile(
+    r"(?i)(?:clone[- ]?(?:level|vs)|patient[- ]?(?:level|vs)|donor[- ]?(?:level|vs)|cluster[- ]?(?:level|vs)|"
+    r"cell[- ]?(?:level|vs)|unit[- ]?of[- ]?inference|bootstrap|permutation|descriptive|"
+    r"mixed[- ]?effect|paired[- ]?test|subject[- ]?level|vs\.?\s*(?:patient|clone|donor|cell))"
+)
+
+
+def audit_canvas_footnote_and_inference_labels(
+    text_entries: Sequence[dict[str, Any] | str],
+    *,
+    max_h_pt: float | None = None,
+    file_name: str = "",
+) -> list[dict[str, Any]]:
+    """Detect undefined footnote glyphs (†/‡/§) and mixed ratio-CI vs non-significant P labels.
+
+    Emits non-blocking ``WARNING`` advisories tagged ``TIER2_CONTEXTUAL_CANDIDATE_FOR_PRO_SEAT``.
+    """
+    findings: list[dict[str, Any]] = []
+    norm_entries: list[tuple[str, tuple[float, float, float, float] | None]] = []
+    for item in text_entries or ():
+        if isinstance(item, dict):
+            txt = str(item.get("text") or "")
+            raw_bb = item.get("bbox_pt")
+            bb: tuple[float, float, float, float] | None = None
+            if isinstance(raw_bb, (list, tuple)) and len(raw_bb) == 4:
+                try:
+                    bb = (float(raw_bb[0]), float(raw_bb[1]), float(raw_bb[2]), float(raw_bb[3]))
+                except (TypeError, ValueError):
+                    bb = None
+        else:
+            txt = str(item or "")
+            bb = None
+        if txt.strip():
+            norm_entries.append((txt, bb))
+
+    if not norm_entries:
+        return findings
+
+    # 1. UNDEFINED_FOOTNOTE_GLYPH
+    refs_by_glyph: dict[str, list[str]] = {g: [] for g in _FOOTNOTE_GLYPHS_V410}
+    defs_seen: set[str] = set()
+    for txt, bb in norm_entries:
+        in_bottom_band = bool(max_h_pt and max_h_pt > 0 and bb is not None and bb[1] >= 0.80 * max_h_pt)
+        for raw_ln in txt.splitlines():
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            stripped_lead = ln.lstrip(" \t-•*")
+            for g in _FOOTNOTE_GLYPHS_V410:
+                if g not in ln:
+                    continue
+                is_def = False
+                if stripped_lead.startswith(g) and len(stripped_lead.replace(g, "", 1).strip(" :=-–—")) >= 3:
+                    is_def = True
+                elif _FOOTNOTE_HEADER_DEF_RE.match(ln):
+                    is_def = True
+                elif in_bottom_band and (len(ln) >= 18 or _FOOTNOTE_KW_DEF_RE.search(ln)):
+                    is_def = True
+                if is_def:
+                    defs_seen.add(g)
+                    continue
+                # Non-definition occurrence attached to a row/panel label
+                if re.search(rf"\S\s*{re.escape(g)}", ln) or ln.rstrip().endswith(g):
+                    refs_by_glyph[g].append(ln[:100])
+
+    for g in _FOOTNOTE_GLYPHS_V410:
+        if refs_by_glyph[g] and g not in defs_seen:
+            samples = refs_by_glyph[g][:3]
+            findings.append(
+                {
+                    "rule_code": "UNDEFINED_FOOTNOTE_GLYPH",
+                    "severity": "WARNING",
+                    "evidence_tier": "TIER2_CONTEXTUAL_CANDIDATE_FOR_PRO_SEAT",
+                    "line": 1,
+                    "file": file_name,
+                    "glyph": g,
+                    "sample_labels": samples,
+                    "detail": (
+                        f"Footnote glyph '{g}' is attached to label(s) {samples!r} "
+                        "but has no corresponding footnote/footer/caption/summary-box definition on the same slide."
+                    ),
+                }
+            )
+
+    # 2. MIXED_INFERENCE_LEVEL_CI_VS_P
+    seen_mixed: set[str] = set()
+    for txt, _bb in norm_entries:
+        for raw_ln in txt.splitlines():
+            ln = " ".join(raw_ln.split()).strip()
+            if not ln or ln in seen_mixed:
+                continue
+            m_ci = _RATIO_CI_BRACKET_RE.search(ln)
+            m_p = _NON_SIG_P_LABEL_RE.search(ln)
+            if not (m_ci and m_p):
+                continue
+            if _INFERENCE_LEVEL_CAVEAT_RE.search(ln):
+                continue
+            has_ratio_cue = bool(_EXPLICIT_RATIO_CUE_RE.search(ln))
+            if not has_ratio_cue and _NON_RATIO_METRIC_EXCLUDE_RE.search(ln):
+                continue
+            try:
+                lo = float(m_ci.group(1))
+                hi = float(m_ci.group(2))
+                pval = float(m_p.group(1))
+            except ValueError:
+                continue
+            if lo <= 0.0 or hi <= lo:
+                continue
+            if not (lo > 1.05 or hi < 0.95):
+                continue
+            if not (0.10 <= pval <= 1.0):
+                continue
+            seen_mixed.add(ln)
+            findings.append(
+                {
+                    "rule_code": "MIXED_INFERENCE_LEVEL_CI_VS_P",
+                    "severity": "WARNING",
+                    "evidence_tier": "TIER2_CONTEXTUAL_CANDIDATE_FOR_PRO_SEAT",
+                    "line": 1,
+                    "file": file_name,
+                    "ci_bounds": [lo, hi],
+                    "p_value": pval,
+                    "detail": (
+                        f"Label {ln[:120]!r} combines a ratio CI excluding 1.0 ([{lo:g}–{hi:g}]) "
+                        f"with a non-significant P={pval:g} without an explicit clone-vs-patient "
+                        "or inference-level caveat."
+                    ),
+                }
+            )
+
+    return findings
