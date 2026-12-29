@@ -58,10 +58,13 @@ from .bio_primitives import (
     transformer_slab_stack_svg,
 )
 from .certificate import build_fidelity_certificate, verify_fidelity_certificate
+from .color_science import audit_oklch_ramp_uniformity
 from .figure_spec import compile_figure_spec, validate_figure_spec
 from .image_forensics import verify_pptx_media_sync, verify_slides_sync
 from .manuscript_matcher import build_visual_lexicon, validate_visual_lexicon
 from .math_svg import MathSvgBank, visual_equation_strip
+from .panel_alignment_v4 import audit_panel_alignment, extract_matplotlib_panel_boxes
+from .pdf_collision_forensics_v4 import audit_pdf_collisions, extract_pdf_text_untruncated
 from .render_probes_v350 import (
     build_live_sweep_contact_sheets,
     export_figure_spec_to_drawio,
@@ -94,7 +97,7 @@ from .style_engine import (
 )
 from .table_gates import run_table_gates
 
-__version__ = "3.7.0"
+__version__ = "4.0.0"
 
 __all__ = [
     "AESTHETIC_DIMENSIONS",
@@ -111,6 +114,9 @@ __all__ = [
     "__version__",
     "apply_style_to_solve_result",
     "audit_anti_toy_slop",
+    "audit_oklch_ramp_uniformity",
+    "audit_panel_alignment",
+    "audit_pdf_collisions",
     "audit_svg_hollow_containers",
     "basal_cell_svg",
     "build_fidelity_certificate",
@@ -134,6 +140,8 @@ __all__ = [
     "export_styled_figure",
     "extract_artwork_aesthetic_dna",
     "extract_canvas_oklch_metrics",
+    "extract_matplotlib_panel_boxes",
+    "extract_pdf_text_untruncated",
     "extract_reference_style_dna",
     "extract_render_truth_probes",
     "extract_style_profile",

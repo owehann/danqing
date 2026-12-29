@@ -1,19 +1,18 @@
-"""Danqing v3.5.0 Render-Time Truth Probes, Per-Call Anti-Bypass AST, Live Pixel Sentinels & Draw.io Export.
+"""Danqing v4.0.0 Render-Time Truth Probes, Per-Call Anti-Bypass AST, Live Pixel Sentinels & Draw.io Export.
 
-Closes real-world visual/provenance gaps exposed in MASLD-HCC R26-R31, scRNA_TCR R73-R80,
-EPHB4 R20-R23, and ProteoSkill R3:
+Closes real-world visual/provenance gaps across spatial, single-cell, perturbation, and proteomics pipelines:
   1. Per-call AST `BARE_SAVEFIG_WITHOUT_VERIFIED` (blocks mixed pdf-verified / png-bare bypass)
   2. `CLIPPING_GATE_DISABLED` (blocks allow_axis_clipping=True / allow_p10_warnings=True opt-outs)
   3. `UNVERIFIED_MAGIC_ESCAPE_COMMENT` (requires rationale >= 8 chars on inline opt-out tags)
-  4. `HARDCODED_STAT_LITERAL_IN_PLOT` (flags entity-bound static stat literals in data-driven plotters)
+  4. `HARDCODED_STAT_LITERAL_IN_PLOT` (flags entity-bound static stat literals loaded dynamically from domain packs)
   5. Live Matplotlib Render-Time Truth Probes embedded in `.canvas.json`:
-     - `BLANK_DATA_PANEL_DETECTED` (Main2 S052 blank panel / EX1 S036 0 scatter dots)
-     - `PLOTTED_N_VS_LABEL_MISMATCH` (EPHB4 S05: 9 plotted paired lines labeled n=8)
-     - `UNLABELED_NAN_CELLS_ON_DIVERGING_HEATMAP` (EPHB4 S10 unlabeled grey NaN cells)
-     - `SCALEBAR_TEXT_CLIPPED_OUTSIDE_AXES` (MASLD-HCC EX1 S029 '25 um' clipped to '5 um')
-     - `HOLLOW_CLAIM_BINDING` (EPHB4 73/73 all-null bind_claim handles)
-  6. Live-slide pixel sentinels (`EDGE_CLIP`, `HOLLOW_SLIDE`) + 2x2 contact sheet builder (`r29` sweep)
-  7. Editable `.drawio` (mxGraph XML) export from `danqing.figure_spec.v1.0` (absorbed from topconf-figure1-architect).
+     - `BLANK_DATA_PANEL_DETECTED`
+     - `PLOTTED_N_VS_LABEL_MISMATCH`
+     - `UNLABELED_NAN_CELLS_ON_DIVERGING_HEATMAP`
+     - `SCALEBAR_TEXT_CLIPPED_OUTSIDE_AXES`
+     - `HOLLOW_CLAIM_BINDING`
+  6. Live-slide pixel sentinels (`EDGE_CLIP`, `HOLLOW_SLIDE`) + 2x2 contact sheet builder
+  7. Editable `.drawio` (mxGraph XML) export from `danqing.figure_spec.v1.0`.
 """
 from __future__ import annotations
 
@@ -26,6 +25,8 @@ from typing import Any, Sequence
 
 import numpy as np
 
+from .triad_contract import load_merged_domain_pack_lists
+
 _DIVERGING_CMAP_PREFIXES = (
     "rdbu", "coolwarm", "bwr", "seismic", "piyg", "prgn", "brbg", "vlag", "icefire",
 )
@@ -36,16 +37,30 @@ _ND_LABEL_RE = re.compile(r"(?i)\b(?:nd|na|n/a|missing|unmeasured)\b")
 _DANQING_ESCAPE_RE = re.compile(
     r"#\s*(DANQING_INTERNAL_ONLY|DIVERGING_NORM_VERIFIED|MIXED_UNIT_AXIS_VERIFIED)\b([^\n]*)"
 )
-_HARDCODED_ENTITY_STAT_RE = re.compile(
-    r"(?:[A-Z][A-Z0-9_-]{1,10}\s*\([^)]*(?:\+|-)?\d+\.\d+[^)]*\b(?:NS|q\s*[<=>≥≤]\s*0\.\d+|p\s*[<=>≥≤]\s*0\.\d+)\b|"
-    r"\b(?:100%|99\.\d+%)\s+recall\b|"
-    r"\b(?:IFN-?TAM|CAD|PAK4|EPHB4|DDX49)\s+(?:[+-]\d+\.\d+|NS)\b|"
-    r"\bq\s*(?:All|all|global)?\s*[=≥≤<>]\s*0\.\d+|"
-    r"\bR²\s*=\s*0?\.\d+|"
-    r"\bR\^2\s*=\s*0?\.\d+|"
-    r"\b\d{1,3}\.\d+%\s+(?:Durv|Pembro|Atezo|Nivo|Ipi|SBRT|ICB|ORR|DCR|OS|PFS|EFS)\b|"
-    r"\b(?:TNBC|HCC|NSCLC|PDAC|CRC|RCC)\s+P\s*[=<>≤≥]\s*0\.\d+)"
-)
+def _build_hardcoded_entity_stat_re() -> re.Pattern[str]:
+    dp_lists = load_merged_domain_pack_lists()
+    raw_terms = list(dp_lists.get("entity_aliases") or ()) + list(dp_lists.get("domain_terms_legacy_migrated") or ())
+    esc_terms = sorted(
+        {re.escape(t) for t in raw_terms if isinstance(t, str) and len(t) >= 3 and re.match(r"^[A-Za-z][A-Za-z0-9_-]+$", t)},
+        key=len,
+        reverse=True,
+    )
+    # Include IFN-?TAM flexibility while keeping terms loaded from domain packs (zero inline project hardcoding)
+    norm_alts = [a.replace(r"IFN\-TAM", r"IFN\-?TAM") for a in esc_terms]
+    entity_branch = (rf"\b(?:{'|'.join(norm_alts)})\s+(?:[+-]\d+\.\d+|NS)\b|" if norm_alts else "")
+    return re.compile(
+        r"(?:[A-Z][A-Z0-9_-]{1,10}\s*\([^)]*(?:\+|-)?\d+\.\d+[^)]*\b(?:NS|q\s*[<=>≥≤]\s*0\.\d+|p\s*[<=>≥≤]\s*0\.\d+)\b|"
+        r"\b(?:100%|99\.\d+%)\s+recall\b|"
+        + entity_branch
+        + r"\bq\s*(?:All|all|global)?\s*[=≥≤<>]\s*0\.\d+|"
+        r"\bR²\s*=\s*0?\.\d+|"
+        r"\bR\^2\s*=\s*0?\.\d+|"
+        r"\b\d{1,3}\.\d+%\s+(?:Durv|Pembro|Atezo|Nivo|Ipi|SBRT|ICB|ORR|DCR|OS|PFS|EFS)\b|"
+        r"\b(?:TNBC|HCC|NSCLC|PDAC|CRC|RCC)\s+P\s*[=<>≤≥]\s*0\.\d+)"
+    )
+
+
+_HARDCODED_ENTITY_STAT_RE = _build_hardcoded_entity_stat_re()
 _DATA_LOADER_RE = re.compile(
     r"\b(?:read_csv|read_table|read_parquet|read_excel|DictReader|tsv|csv)\b"
 )
@@ -220,7 +235,7 @@ def extract_render_truth_probes(fig: Any, manifest: dict[str, Any]) -> dict[str,
                 offs = c.get_offsets()
                 if offs is not None and len(offs) > 0:
                     n_points += int(len(offs))
-            except Exception:
+            except (AttributeError, TypeError, ValueError):
                 pass
 
         ax_texts = [t for t in ax.texts if t.get_visible() and str(t.get_text() or "").strip()]
@@ -265,7 +280,7 @@ def extract_render_truth_probes(fig: Any, manifest: dict[str, Any]) -> dict[str,
                         # Ignore horizontal or vertical reference lines
                         if abs(float(xd[1]) - float(xd[0])) > 1e-9 and abs(float(yd[1]) - float(yd[0])) > 1e-9:
                             paired_2pt_lines += 1
-                except Exception:
+                except (AttributeError, TypeError, ValueError):
                     continue
             if 2 <= paired_2pt_lines <= 60 and claimed_n >= 2 and paired_2pt_lines != claimed_n:
                 hits.append(
@@ -298,7 +313,7 @@ def extract_render_truth_probes(fig: Any, manifest: dict[str, Any]) -> dict[str,
                 else:
                     raw_a = np.asarray(arr, dtype=float)
                     n_nan = int(np.sum(np.isnan(raw_a)))
-            except Exception:
+            except (AttributeError, TypeError, ValueError):
                 n_nan = 0
             if n_nan > 0 and not has_nd_text:
                 hits.append(
@@ -336,7 +351,7 @@ def extract_render_truth_probes(fig: Any, manifest: dict[str, Any]) -> dict[str,
                             }
                         )
                         break
-            except Exception:
+            except (AttributeError, TypeError, ValueError):
                 pass
 
         # Probe 2F (v3.6.2): ZERO_SAMPLE_PLOTTED_CATEGORY (0-height labeled bar series OR % stacked bar dropping a class)
@@ -399,7 +414,7 @@ def extract_render_truth_probes(fig: Any, manifest: dict[str, Any]) -> dict[str,
                                 ),
                             }
                         )
-        except Exception:
+        except (ImportError, AttributeError, TypeError, ValueError):
             pass
 
         axes_summary.append(

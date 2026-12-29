@@ -1,0 +1,45 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://triad.local/schemas/triad.multiview_manifest.v2.schema.json",
+  "title": "Triad 4-View Multi-Modal Surface Index Manifest (v2.0)",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "project_dir",
+    "total_files",
+    "total_chunks",
+    "files",
+    "chunks",
+    "views",
+    "manifest_sha256"
+  ],
+  "properties": {
+    "schema_version": { "const": "triad.multiview_manifest.v2" },
+    "project_dir": { "type": "string" },
+    "chunk_lines": { "type": "integer", "minimum": 1 },
+    "token_budget_per_wave": { "type": "integer", "minimum": 1000 },
+    "total_files": { "type": "integer", "minimum": 0 },
+    "total_chunks": { "type": "integer", "minimum": 0 },
+    "total_estimated_tokens": { "type": "integer", "minimum": 0 },
+    "category_counts": { "type": "object" },
+    "active_claim_ids": { "type": "array", "items": { "type": "string" } },
+    "views": {
+      "type": "object",
+      "required": [
+        "view_a_code_lineage",
+        "view_b_triangle_bundles",
+        "view_c_cross_wave_formulas",
+        "view_d_claim_table_spine"
+      ],
+      "properties": {
+        "view_a_code_lineage": { "type": "array" },
+        "view_b_triangle_bundles": { "type": "object" },
+        "view_c_cross_wave_formulas": { "type": "array" },
+        "view_d_claim_table_spine": { "type": "array" }
+      }
+    },
+    "files": { "type": "array", "items": { "type": "object" } },
+    "chunks": { "type": "array", "items": { "type": "object" } },
+    "manifest_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}

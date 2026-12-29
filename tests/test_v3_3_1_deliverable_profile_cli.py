@@ -11,7 +11,7 @@ from danqing.mcp_server import execute_tool
 def test_danqing_subcommands_locked_at_13_and_no_plot_profile_collision() -> None:
     parser = _build_parser()
     sub_actions = [a for a in parser._actions if getattr(a, "choices", None) and isinstance(a.choices, dict)]
-    assert len(sub_actions[0].choices) == 14
+    assert len(sub_actions[0].choices) == 17
     # plot --profile nature must still parse alongside --deliverable-profile P3
     ns = parser.parse_args(["plot", "data.csv", "--profile", "nature", "--deliverable-profile", "P3"])
     assert ns.profile == "nature"

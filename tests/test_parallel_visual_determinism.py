@@ -139,9 +139,11 @@ def test_verify_slides_sync_parallel_equals_serial_verbatim(tmp_path: Path) -> N
     assert any(f["rule_code"] == "STALE_LIVE_SLIDE_IMAGE" for f in rep_par["findings"])
 
     out_s = tmp_path / "sync_ser.json"
-    rc = danqing_main(["verify-slides-sync", "--slides-dir", str(sdir), "--plates-dir", str(pdir), "--serial", "-o", str(out_s)])
-    assert rc == 0
+    rc_def = danqing_main(["verify-slides-sync", "--slides-dir", str(sdir), "--plates-dir", str(pdir), "--serial", "-o", str(out_s)])
+    assert rc_def == 1
     assert json.loads(out_s.read_text(encoding="utf-8")) == rep_par
+    rc_nf = danqing_main(["verify-slides-sync", "--slides-dir", str(sdir), "--plates-dir", str(pdir), "--serial", "--no-fail-on-anomaly", "-o", str(out_s)])
+    assert rc_nf == 0
 
 
 def test_danqing_doc_budgets() -> None:

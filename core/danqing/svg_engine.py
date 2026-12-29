@@ -1126,7 +1126,7 @@ def parse_svg_scene(
                                     current_stops_hex=list(orig_stops),
                                 )
                                 return
-                    except Exception:
+                    except (ValueError, TypeError, KeyError, ZeroDivisionError):
                         pass
                 evidence_regions.append(
                     EvidenceRegion(

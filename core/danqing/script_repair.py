@@ -142,20 +142,77 @@ def plan_figure_encoding(
         src_name = bp.name
 
     claims = list(bundle.get("claims") or [])
-    n_units = bundle.get("n_units") or bundle.get("sample_size") or bundle.get("experimental_units")
-    if isinstance(n_units, dict):
-        n_units_val = int(max([v for v in n_units.values() if isinstance(v, (int, float))] or [0]))
-    elif isinstance(n_units, (int, float)):
-        n_units_val = int(n_units)
-    else:
-        n_units_val = 0
+    dc_block = bundle.get("design_constraints") if isinstance(bundle.get("design_constraints"), dict) else {}
 
-    unit_of_inf = str(bundle.get("unit_of_inference") or "biological_replicate").strip()
-    null_findings = [
-        c for c in claims
-        if isinstance(c, dict) and (c.get("mandatory_disclosure") or str(c.get("direction", "")).lower() in ("null", "ns", "non_significant"))
-    ]
-    null_findings.extend(list(bundle.get("mandatory_disclosures") or []))
+    def _extract_numeric_unit_count(raw_val: Any) -> int:
+        if isinstance(raw_val, bool) or raw_val is None:
+            return 0
+        if isinstance(raw_val, (int, float)):
+            return int(raw_val) if raw_val > 0 else 0
+        if isinstance(raw_val, dict):
+            nums = [float(v) for v in raw_val.values() if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0]
+            if nums:
+                return int(max(nums))
+        if isinstance(raw_val, list):
+            return len([x for x in raw_val if x is not None])
+        if isinstance(raw_val, str):
+            m_n = re.search(r"\b(?:n\s*=\s*)?(\d+)\b", raw_val, re.I)
+            if m_n:
+                return int(m_n.group(1))
+        return 0
+
+    n_units_val = 0
+    for cand_n in (
+        bundle.get("n_units"),
+        bundle.get("n_total"),
+        bundle.get("sample_size"),
+        bundle.get("sample_counts"),
+        bundle.get("experimental_units"),
+        bundle.get("experimental_unit"),
+        bundle.get("cohort_size"),
+        dc_block.get("n_units"),
+        dc_block.get("n_total"),
+        dc_block.get("sample_size"),
+        dc_block.get("sample_counts"),
+        dc_block.get("experimental_units"),
+    ):
+        extracted = _extract_numeric_unit_count(cand_n)
+        if extracted > 0:
+            n_units_val = extracted
+            break
+    if n_units_val == 0:
+        for c in claims:
+            if not isinstance(c, dict):
+                continue
+            for ck in ("n_total", "n_units", "sample_size", "n", "sample_counts", "experimental_unit"):
+                extracted = _extract_numeric_unit_count(c.get(ck))
+                if extracted > n_units_val:
+                    n_units_val = extracted
+            if n_units_val > 0:
+                break
+
+    unit_of_inf = str(
+        bundle.get("unit_of_inference")
+        or dc_block.get("unit_of_inference")
+        or bundle.get("experimental_unit")
+        or dc_block.get("experimental_unit")
+        or "biological_replicate"
+    ).strip()
+
+    def _is_null_claim(c_obj: dict[str, Any]) -> bool:
+        status_tok = str(c_obj.get("claim_status") or c_obj.get("status") or "").strip().lower()
+        dir_tok = str(c_obj.get("direction") or "").strip().lower()
+        return bool(
+            c_obj.get("mandatory_disclosure")
+            or dir_tok in ("null", "ns", "non_significant", "non-significant", "inconclusive")
+            or status_tok in ("null", "ns", "not_supported", "refuted", "null_finding", "descriptive_only")
+        )
+
+    null_findings: list[Any] = [c for c in claims if isinstance(c, dict) and _is_null_claim(c)]
+    for nf_key in ("negative_and_null_findings", "null_findings", "mandatory_disclosures"):
+        raw_nf = bundle.get(nf_key)
+        if isinstance(raw_nf, list):
+            null_findings.extend(raw_nf)
 
     # Collect entities & query keywords
     entities_mentioned: set[str] = set()
@@ -165,7 +222,7 @@ def plan_figure_encoding(
         if not isinstance(c, dict):
             continue
         cid = str(c.get("claim_id") or f"CLM_{idx:03d}")
-        stmt = str(c.get("statement") or c.get("summary") or c.get("description") or "").strip()
+        stmt = str(c.get("statement") or c.get("text") or c.get("summary") or c.get("description") or "").strip()
         query_terms.append(stmt)
         for ent in c.get("entities") or []:
             entities_mentioned.add(str(ent))
@@ -173,9 +230,9 @@ def plan_figure_encoding(
             "panel_id": f"Panel_{chr(ord('A') + min(idx - 1, 25))}",
             "claim_id": cid,
             "claim_placeholder": f"{{{{CLAIM:{cid}}}}}",
-            "unit_of_inference": str(c.get("unit_of_inference") or unit_of_inf),
+            "unit_of_inference": str(c.get("unit_of_inference") or c.get("experimental_unit") or unit_of_inf),
             "is_null_or_descriptive": bool(
-                c.get("mandatory_disclosure") or str(c.get("direction", "")).lower() in ("null", "ns", "descriptive")
+                _is_null_claim(c) or str(c.get("direction", "")).lower() == "descriptive"
             ),
         })
 

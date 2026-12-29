@@ -44,6 +44,7 @@ from .solver import (
 )
 from .svg_engine import export_recolored_svg, parse_svg_scene
 from .table_gates import audit_source_free_published_table
+from .triad_contract import load_merged_domain_pack_lists
 
 _TXT_OP_RE = re.compile(
     rb"(?:\b(q|Q|BT|ET)\b"
@@ -345,6 +346,7 @@ def audit_manuscript_bundle(
                 scenes_by_id[fid] = (vp, "svg", sc)
 
         # Pass M1: Cross-Figure Semantic Homology
+        short_label_exemptions = frozenset(load_merged_domain_pack_lists().get("canvas_short_label_exemptions") or ())
         label_occ: dict[str, list[tuple[str, str]]] = {}
         for fid, (_, _, sc) in scenes_by_id.items():
             for ent in sc.entities.values():
@@ -352,6 +354,8 @@ def audit_manuscript_bundle(
                     continue
                 lbl = ent.label.strip().lower()
                 if len(lbl) < 2 or " group " in lbl or re.fullmatch(r"[\d.\-+]+", lbl):
+                    continue
+                if lbl in short_label_exemptions:
                     continue
                 label_occ.setdefault(lbl, []).append((fid, ent.original_hex.upper()))
 
@@ -503,6 +507,7 @@ def audit_manuscript_bundle(
                     "kind": kind,
                     "entities_n": len(sc.entities),
                     "apca_min_lc": float(use_diag["g3_apca_min_lc"]),
+                    "g3_apca_skipped_light_surfaces": list(use_diag.get("g3_apca_skipped_light_surfaces") or []),
                     "fiber_bundle_5axis_pass": fb_ok,
                     "min_de_csf": float(use_diag["min_de2000_retinal_csf"]),
                     "g0_locked_rasters": len(sc.evidence_regions),
@@ -534,7 +539,7 @@ def audit_manuscript_bundle(
                 "findings": [],
             }
         )
-        if int(img_audit["n_findings"]) > 0:
+        if int(img_audit["n_findings"]) > 0 or img_audit.get("status") == "UNVERIFIED_ENV":
             all_figs_pass = False
 
         # Pass M4: Tables & Prose Forensics
@@ -585,7 +590,7 @@ def audit_manuscript_bundle(
                     pr["body"],
                     pr["caption_text"],
                 )
-            except Exception:
+            except (OSError, ValueError, KeyError, RuntimeError):
                 continue
             cm_contradictions += int(cres["n_contradictions"])
             cm_results.append(

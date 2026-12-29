@@ -9,7 +9,7 @@ from danqing.visual_hygiene import audit_plotting_script, audit_visual_bundle
 
 
 def test_version_3_2_1() -> None:
-    assert danqing.__version__ == "3.7.0"
+    assert danqing.__version__ == "4.0.0"
 
 
 def test_tsv_aware_opposite_polarity_harking_sparse_and_small_n(tmp_path: Path) -> None:
@@ -193,17 +193,16 @@ def test_nested_design_constraints_scope_and_svg_cert_manifest_resolution(tmp_pa
         json.dumps({"canvas_strings": ["Tail <-0.95 (DISC8)"], "cutpoint_records": []}),
         encoding="utf-8",
     )
-    (plates / "Main_Fig5.cert.json").write_text(
-        json.dumps({
-            "output_sha256": plate_sha,
-            "passed": True,
-            "inputs": [
-                {"role": "input", "path": "../panels/fig5/fig5a.svg"},
-                {"role": "input", "path": "../panels/fig5/fig5b.svg"},
-            ],
-        }),
-        encoding="utf-8",
+    from danqing.certificate import build_fidelity_certificate
+
+    cert_obj = build_fidelity_certificate(
+        "layout",
+        inputs=[panels / "fig5a.svg", panels / "fig5b.svg"],
+        outputs=[plate_png],
+        gates={"g1": True},
+        base_dir=plates,
     )
+    (plates / "Main_Fig5.cert.json").write_text(json.dumps(cert_obj), encoding="utf-8")
     prov = verify_figure_provenance_bundle(plates)
     assert prov["child_canvas_manifests_verified"] == 2
     assert "UNDISCLOSED_CROSS_PANEL_CUTPOINT_SWITCH" in {f["rule_code"] for f in prov["findings"]}

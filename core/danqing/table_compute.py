@@ -1060,7 +1060,7 @@ def _is_skewed_distribution(arr: np.ndarray) -> bool:
             _, p_shap = stats.shapiro(arr)
             if float(p_shap) < 0.005:
                 return True
-        except Exception:
+        except (ValueError, TypeError, RuntimeError):
             pass
     return False
 

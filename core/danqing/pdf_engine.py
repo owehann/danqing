@@ -343,7 +343,7 @@ def _resolve_cs_obj(cs_obj: Any) -> ColorSpaceInfo:
                     spot_rgb = (1.0, 0.95, 0.0)
                 elif spot_name in ("black", "all"):
                     spot_rgb = (0.0, 0.0, 0.0)
-            except Exception:
+            except (AttributeError, TypeError, ValueError, IndexError, KeyError, pikepdf.PdfError):
                 pass
             return ColorSpaceInfo(head, "separation", 1, spot_rgb01=spot_rgb)
         if head == "/DeviceN" and len(cs_obj) >= 4:
@@ -679,7 +679,7 @@ def parse_pdf_scene(
                             out_f.add(str(k_f).encode("latin1"))
                         else:
                             out_f.discard(str(k_f).encode("latin1"))
-                    except Exception:
+                    except (AttributeError, TypeError, ValueError, UnicodeEncodeError, pikepdf.PdfError):
                         pass
             return out_f
 

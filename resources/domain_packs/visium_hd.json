@@ -1,0 +1,22 @@
+{
+  "schema_version": "triad.domain_pack.v1",
+  "pack_id": "visium_hd",
+  "display_name": "Visium HD & Spatial Transcriptomics (2/8/16 um)",
+  "unit_of_inference_defaults": ["Mouse_ID", "Patient_ID", "Sample_ID", "Tissue_Island_ID"],
+  "entity_aliases": ["Hepatocyte", "Cholangiocyte", "Fibroblast", "HSC", "Endothelial", "Macrophage", "Neutrophil", "CD8_T", "Treg", "MASLD", "HCC"],
+  "forbidden_proxy_terms": ["unscaled_spatial_pixel_as_micron", "harmony_on_slide_eq_treatment", "lattice_percolation_0.5927"],
+  "assay_physics_checks": [
+    "unscaled_spatial_pixel_as_micron",
+    "probe_transgene_mismatch_guard",
+    "slide_treatment_collinearity",
+    "tissue_island_block_diagonalization",
+    "dual_coordinate_mirror_rotation_guard",
+    "legacy_reference_bridge_ban"
+  ],
+  "marker_rules": {
+    "mouse_title_case": ["Tigit", "Havcr2", "Pdcd1", "Ctla4", "Spp1", "Trem2", "Col1a1", "Acta2", "Alb", "Afp", "Glul", "Cyp2e1", "Ass1", "Hal"],
+    "ifn_inducible_hkg_ban": ["B2M", "B2m", "Isg15"]
+  },
+  "canvas_short_label_exemptions": ["a1", "b1", "c1", "d1", "r1", "r2", "roi1", "roi2", "s01", "s02"],
+  "domain_terms_legacy_migrated": ["MASLD", "MASLD-HCC", "gstm", "thrb", "05f-v2", "V10", "Combo_2"]
+}

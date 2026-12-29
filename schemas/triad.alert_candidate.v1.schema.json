@@ -1,0 +1,47 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://triad.local/schemas/triad.alert_candidate.v1.schema.json",
+  "title": "Triad 3-Tier Evidence-Graded Alert Candidate Contract (v1.0)",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "candidate_id",
+    "producer",
+    "rule_code",
+    "evidence_tier",
+    "severity",
+    "file_line",
+    "line_sha8",
+    "summary",
+    "ast_scope",
+    "falsification_question"
+  ],
+  "properties": {
+    "schema_version": { "const": "triad.alert_candidate.v1" },
+    "candidate_id": { "type": "string" },
+    "producer": { "type": "string", "enum": ["gewu", "danqing", "wenshu"] },
+    "rule_code": { "type": "string" },
+    "evidence_tier": {
+      "type": "string",
+      "enum": [
+        "TIER1_HARD_BLOCK_PROVEN",
+        "TIER2_CONTEXTUAL_CANDIDATE_FOR_PRO_SEAT",
+        "TIER3_VERIFIED_EXEMPTION"
+      ]
+    },
+    "severity": { "type": "string", "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"] },
+    "file_line": { "type": "string" },
+    "line_sha8": { "type": "string", "pattern": "^[0-9a-f]{8}$" },
+    "summary": { "type": "string" },
+    "ast_scope": { "type": "string" },
+    "context_snippet": { "type": "string" },
+    "falsification_question": { "type": "string" },
+    "target_seat": { "type": "string" },
+    "exemption_ref": { "type": "string" },
+    "reviewer_fp": { "type": "string" },
+    "seat_verdict": {
+      "type": "string",
+      "enum": ["PENDING", "CONFIRMED_DEFECT", "VERIFIED_EXEMPTION"]
+    }
+  }
+}

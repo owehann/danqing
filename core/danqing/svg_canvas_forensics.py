@@ -942,7 +942,7 @@ def inspect_svg_canvas(
                     for s in m_strings
                 ]
                 glyph_source = "r_meta_json_fallback"
-        except Exception:
+        except (OSError, json.JSONDecodeError, ValueError, KeyError, TypeError):
             pass
 
     collisions: list[dict[str, Any]] = []
@@ -1041,7 +1041,7 @@ def inspect_svg_canvas(
                 bf = phys.get("bold_text_fraction")
                 if bf is not None and int(phys.get("text_chars_stream") or phys.get("total_text_chars") or 0) > 0:
                     bold_obs = round(float(bf), 4)
-            except Exception:
+            except (OSError, ValueError, TypeError, KeyError):
                 pass
     cjk_leaks = [
         {"role": "svg_text", "text": s, "char": m.group(0)}

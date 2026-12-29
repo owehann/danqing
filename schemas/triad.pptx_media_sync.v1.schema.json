@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://triad.local/schemas/triad.pptx_media_sync.v1.schema.json",
+  "title": "Danqing Authoritative PPTX & Live-Slide Media Sync Contract (v1.0)",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "producer",
+    "status",
+    "passed",
+    "findings"
+  ],
+  "properties": {
+    "schema_version": { "const": "triad.pptx_media_sync.v1" },
+    "producer": { "const": "danqing" },
+    "status": {
+      "type": "string",
+      "enum": ["SLIDES-SYNCED", "SLIDES-OUT-OF-SYNC", "SYNC-ERROR", "UNVERIFIED_ENV"]
+    },
+    "passed": { "type": "boolean" },
+    "pptx_path": { "type": "string" },
+    "slides_dir": { "type": "string" },
+    "plates_dir": { "type": "string" },
+    "slide_count": { "type": "integer", "minimum": 0 },
+    "media_count": { "type": "integer", "minimum": 0 },
+    "plate_embedded_widths": { "type": "object" },
+    "slide_comparisons": { "type": "array", "items": { "type": "object" } },
+    "pptx_checks": { "type": "array", "items": { "type": "object" } },
+    "findings": { "type": "array", "items": { "type": "object" } }
+  }
+}

@@ -1,0 +1,52 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://triad.local/schemas/triad.ship_gate_and_canvas.v2.schema.json",
+  "title": "Triad v4.0.0 Unified Ship-Gate, Canvas Manifest, Fidelity Certificate & Bundle Interop Contract",
+  "type": "object",
+  "properties": {
+    "contract_version": { "const": "4.0.0" },
+    "supported_evidence_bundle_schemas": {
+      "const": ["gewu.evidence_bundle.v1.0", "gewu.evidence_bundle.v1.1", "gewu.evidence_bundle.v2.0"]
+    },
+    "supported_compile_manifest_schemas": {
+      "const": ["wenshu.compile_manifest.v1.0", "wenshu.compile_manifest.v2.0"]
+    },
+    "canvas_manifest_required_hit_arrays": {
+      "const": [
+        "label_omission_hits",
+        "raster_bypass_hits",
+        "stat_graphics_hits",
+        "quiver_hits",
+        "panel_order_hits",
+        "semantic_polarity_hits",
+        "render_probe_hits",
+        "anti_toy_hits",
+        "colorbar_truncation_hits",
+        "aspect_ratio_hits"
+      ]
+    },
+    "fidelity_certificate_schema": {
+      "type": "object",
+      "required": ["schema_version", "certificate_sha256", "all_gates_passed", "outputs"],
+      "properties": {
+        "schema_version": { "const": "danqing.fidelity_certificate.v1.0" },
+        "certificate_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+        "all_gates_passed": { "type": "boolean" },
+        "outputs": { "type": "array" }
+      }
+    },
+    "ship_gate_receipt_schema": {
+      "type": "object",
+      "required": ["schema_version", "passed", "stages_all_passed", "critical_count", "high_count", "report_sha256"],
+      "properties": {
+        "schema_version": { "const": "wenshu.ship_gate.v1.0" },
+        "passed": { "type": "boolean" },
+        "stages_all_passed": { "type": "boolean" },
+        "release_seal_eligible": { "type": "boolean" },
+        "critical_count": { "type": "integer", "minimum": 0 },
+        "high_count": { "type": "integer", "minimum": 0 },
+        "report_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+      }
+    }
+  }
+}

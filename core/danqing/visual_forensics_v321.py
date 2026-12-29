@@ -941,7 +941,7 @@ def audit_script_v321_semantics(
                         comp_cm = json.loads(all_canvas_by_stem[stem_k].read_text(encoding="utf-8"))
                         comp_name = all_canvas_by_stem[stem_k].name
                         break
-                    except Exception:
+                    except (OSError, json.JSONDecodeError, ValueError):
                         pass
             if comp_cm is not None:
                 occluded = False
@@ -1315,6 +1315,19 @@ def audit_script_v321_semantics(
                     any_guarded_lines.update(range(s_b, e_b + 1))
 
     if loaded_tables:
+        # v4.0.0 Phase 3: Strict Python AST variable-to-table binding (skipping `#` comment headers)
+        # instead of scope-substring Cartesian cross-product matching.
+        sc_df_var_tables: dict[str, tuple[Path, list[str], list[dict[str, str]]]] = {}
+        for nd_a in ast.walk(tree):
+            if isinstance(nd_a, ast.Assign) and len(nd_a.targets) == 1 and isinstance(nd_a.targets[0], ast.Name):
+                lhs_a = nd_a.targets[0].id
+                rhs_a = ast.unparse(nd_a.value) if hasattr(ast, "unparse") else ""
+                if any(tok in rhs_a for tok in ("read_csv", "read_table", "read_excel", "read_parquet", "DictReader")):
+                    for rel_k, t_tuple in loaded_tables.items():
+                        if t_tuple[0].name in rhs_a or rel_k in rhs_a:
+                            sc_df_var_tables[lhs_a] = t_tuple
+                            break
+
         seen_fdr_lbl: set[tuple[str, str]] = set()
         for sc_name, sc_node, s_ln, e_ln, sc_txt in scopes:
             sc_fdr_hits = [
@@ -1327,11 +1340,31 @@ def audit_script_v321_semantics(
             ]
             if not sc_fdr_hits:
                 continue
-            sc_tables = [
-                (fp_t, flds_t, rws_t)
-                for rel_k, (fp_t, flds_t, rws_t) in loaded_tables.items()
-                if fp_t.name in sc_txt or rel_k in sc_txt
-            ]
+            # Strip Python comments before checking literal filenames
+            sc_code_only = "\n".join(ln_r.split("#", 1)[0] for ln_r in sc_txt.splitlines())
+            bound_sc_tables: list[tuple[Path, list[str], list[dict[str, str]]]] = []
+            # 1. Tables explicitly referenced via AST Name nodes bound by read_*()
+            if sc_df_var_tables:
+                used_vars = {n.id for n in ast.walk(sc_node) if isinstance(n, ast.Name)}
+                for vn in sorted(used_vars):
+                    if vn in sc_df_var_tables:
+                        bound_sc_tables.append(sc_df_var_tables[vn])
+            # 2. Tables loaded directly via string-constant call inside this scope (excluding comments)
+            for nd_s in ast.walk(sc_node):
+                if isinstance(nd_s, ast.Call):
+                    cs_txt = ast.unparse(nd_s) if hasattr(ast, "unparse") else ""
+                    if any(tok in cs_txt for tok in ("read_csv", "read_table", "read_excel", "read_parquet", "open(")):
+                        for rel_k, t_tuple in loaded_tables.items():
+                            if t_tuple[0].name in cs_txt or rel_k in cs_txt:
+                                bound_sc_tables.append(t_tuple)
+            # 3. Fallback strictly for code-only (comment-stripped) literal references when no AST var bound
+            if not bound_sc_tables:
+                bound_sc_tables = [
+                    (fp_t, flds_t, rws_t)
+                    for rel_k, (fp_t, flds_t, rws_t) in loaded_tables.items()
+                    if fp_t.name in sc_code_only or rel_k in sc_code_only
+                ]
+            sc_tables = bound_sc_tables
             if not sc_tables:
                 continue
             # Deduplicate by path & evaluate UNION of tables read in this scope
@@ -1746,6 +1779,12 @@ def _audit_v370_marker_and_taxonomy_blindspots(
 
 def audit_cross_script_cutpoint_switches(scripts: Sequence[str | Path]) -> list[dict[str, Any]]:
     """Detect undisclosed patient-stratification cutpoint switches across scripts/panels in a bundle."""
+    from .triad_contract import load_merged_domain_pack_lists
+
+    dp_legacy = [t for t in (load_merged_domain_pack_lists().get("domain_terms_legacy_migrated") or ()) if re.match(r"^[A-Z]{3,}\d+$", t)]
+    dp_tail_alt = ("|" + "|".join(re.escape(t) for t in sorted(set(dp_legacy)))) if dp_legacy else ""
+    tail_rx = re.compile(rf"(?i)(?:Coupling_Group|DISC8{dp_tail_alt}|thr_x\s*=\s*-0\.95|Tail\s*<\s*-0\.95)")
+
     regimes_by_panel: list[tuple[str, str, int, str]] = []  # (file, scope, line, regime)
     for sp in scripts:
         p = Path(sp)
@@ -1764,7 +1803,7 @@ def audit_cross_script_cutpoint_switches(scripts: Sequence[str | Path]) -> list[
             continue
         for sc_name, _, s_ln, _, sc_txt in _extract_scopes(tree, lines):
             has_med = bool(re.search(r"(?i)(?:Med_TwoHit_Tier|Med\s*[×x]\s*Med|Prespecified_Median_x_Median)", sc_txt))
-            has_tail = bool(re.search(r"(?i)(?:Coupling_Group|COUP18|DISC8|thr_x\s*=\s*-0\.95|Tail\s*<\s*-0\.95)", sc_txt))
+            has_tail = bool(tail_rx.search(sc_txt))
             if has_med and not has_tail:
                 regimes_by_panel.append((p.name, sc_name, s_ln, "MedxMed"))
             elif has_tail and not has_med:

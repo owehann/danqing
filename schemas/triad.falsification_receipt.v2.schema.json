@@ -1,0 +1,49 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://triad.local/schemas/triad.falsification_receipt.v2.schema.json",
+  "title": "Triad Stage 1.5 Clean-Room Falsification Receipt (v2.0)",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "run_id",
+    "project_dir",
+    "generated_at_utc",
+    "total_targets",
+    "confirmed_count",
+    "refuted_count",
+    "inconclusive_count",
+    "results",
+    "receipt_sha256"
+  ],
+  "properties": {
+    "schema_version": { "const": "triad.falsification_receipt.v2" },
+    "run_id": { "type": "string" },
+    "project_dir": { "type": "string" },
+    "generated_at_utc": { "type": "string" },
+    "total_targets": { "type": "integer", "minimum": 0 },
+    "confirmed_count": { "type": "integer", "minimum": 0 },
+    "refuted_count": { "type": "integer", "minimum": 0 },
+    "inconclusive_count": { "type": "integer", "minimum": 0 },
+    "unverified_env_count": { "type": "integer", "minimum": 0 },
+    "buckets_covered": { "type": "array", "items": { "type": "string" } },
+    "results": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["cluster_key", "bucket", "verdict", "probe_engine", "detail"],
+        "properties": {
+          "cluster_key": { "type": "string" },
+          "bucket": { "type": "string", "enum": ["CONSENSUS", "CONFLICT", "SINGLETON_OUTLIER"] },
+          "verdict": {
+            "type": "string",
+            "enum": ["MACHINE_CONFIRMED", "MACHINE_REFUTED", "REQUIRES_PRO_ARBITER", "UNVERIFIED_ENV"]
+          },
+          "probe_engine": { "type": "string" },
+          "detail": { "type": "string" },
+          "evidence": { "type": "object" }
+        }
+      }
+    },
+    "receipt_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "schema_version": "triad.domain_pack.v1",
+  "pack_id": "clinical_cohort",
+  "display_name": "Clinical Trial, Translational Cohort & Survival/Biomarker",
+  "unit_of_inference_defaults": ["Patient_ID", "Subject_ID", "Study_ID", "Cohort_ID"],
+  "entity_aliases": ["OS", "PFS", "DFS", "RFS", "EFS", "HR", "OR", "RR", "CIF", "SOC", "ORR", "DCR"],
+  "forbidden_proxy_terms": ["tumor_shrinkage_without_recist", "survival_event_na_filled_zero", "uncensored_survival_median"],
+  "assay_physics_checks": [
+    "competing_risk_ipcw_asymmetry",
+    "unbounded_discrete_cif",
+    "uncentered_oof_cox_lp",
+    "finegray_missing_cluster_id",
+    "ph_assumption_diagnostic_p_not_promoted",
+    "meta_k_le3_wald_without_knha",
+    "chronological_tube_date_anomaly",
+    "unparsed_excel_comments_clinical_data_loss"
+  ],
+  "diagnostic_pvalue_columns": ["ph_p", "zph_p", "q_p", "het_p", "shapiro_p", "levene_p", "schoenfeld_p"],
+  "canvas_short_label_exemptions": ["hr", "or", "ci", "os", "pfs", "cr", "pr", "sd", "pd", "soc"],
+  "domain_terms_legacy_migrated": ["COUP18", "META", "PH_P", "I2_"]
+}

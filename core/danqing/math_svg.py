@@ -90,7 +90,7 @@ class MathSvgBank:
                 x1, y1 = float(xs.max()), float(ys.max())
                 bw = max(1.0, x1 - x0)
                 bh = max(1.0, y1 - y0)
-        except Exception:
+        except (AttributeError, TypeError, ValueError, IndexError):
             pass
 
         idefs = "\n".join(re.findall(r"<defs>(.*?)</defs>", raw, flags=re.S))

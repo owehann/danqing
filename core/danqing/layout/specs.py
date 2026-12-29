@@ -480,7 +480,7 @@ def _resolve_ttf_path(font_family: str, bold: bool) -> str | None:
             fb = ttf_dir / ("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf")
         if fb.is_file():
             return str(fb)
-    except Exception:
+    except (OSError, ImportError, AttributeError, ValueError):
         pass
     return None
 
@@ -522,7 +522,7 @@ def measure_text_mm(text: str, font_pt: float, bold: bool = False, font_family: 
             px_w = float(tt.getlength(text))
             width_pt = (px_w / 100.0) * font_pt
             return (pt_to_mm(width_pt), pt_to_mm(cap_height_pt))
-        except Exception:
+        except (OSError, ImportError, AttributeError, ValueError, TypeError):
             pass
 
     if not text:

@@ -8,6 +8,8 @@ from pathlib import Path
 import re
 from typing import Any
 
+from .triad_contract import SUPPORTED_EVIDENCE_BUNDLE_SCHEMAS
+
 VISUAL_INSIGHT_CATALOG: tuple[dict[str, Any], ...] = (
     {
         "problem_id": "VP_TRUNCATED_BASELINE_SMALL_DELTA",
@@ -354,7 +356,7 @@ def load_domain_knowledge_context(path: str | Path) -> dict[str, Any]:
     errors: list[str] = []
     ctx: dict[str, Any] | None = None
 
-    if schema in ("gewu.evidence_bundle.v1.0", "gewu.evidence_bundle.v1.1"):
+    if schema in SUPPORTED_EVIDENCE_BUNDLE_SCHEMAS:
         b_sha = str(raw.get("bundle_sha256") or "").strip().lower()
         if not b_sha or _canonical_sha256_excluding(raw, "bundle_sha256") != b_sha:
             errors.append("evidence_bundle.json failed canonical bundle_sha256 verification")

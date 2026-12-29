@@ -932,19 +932,79 @@ def evaluate_gates(
                     )
 
     white = np.ones(3, dtype=np.float64)
+    # Identify light card/background fill surfaces (distinct from foreground marks/dots/lines)
+    # so light panels/cards (#F8FAFC, #F1F5F9, #EEF2FF, #FFFFFF) never produce spurious apca_min_lc=0.0.
+    light_card_boxes: list[tuple[str, tuple[float, float, float, float], np.ndarray, str]] = []
+    light_surface_eids: set[str] = set()
+    if color_groups:
+        def _box_contains(outer: tuple[float, float, float, float], inner: tuple[float, float, float, float]) -> bool:
+            ow, oh = outer[2] - outer[0], outer[3] - outer[1]
+            iw, ih = inner[2] - inner[0], inner[3] - inner[1]
+            if ow <= 1.0 or oh <= 1.0 or iw <= 0.0 or ih <= 0.0:
+                return False
+            if iw >= ow and ih >= oh:
+                return False
+            return (
+                inner[0] >= outer[0] - 1.5
+                and inner[1] >= outer[1] - 1.5
+                and inner[2] <= outer[2] + 1.5
+                and inner[3] <= outer[3] + 1.5
+            )
+
+        all_cgs = list(color_groups.values())
+        for e in ent_list:
+            m_cgs = [color_groups[g] for g in e.member_group_ids if g in color_groups]
+            if not m_cgs:
+                continue
+            if not all(cg.role == "fill" and cg.mark_kind == "area" and not cg.is_continuous_member for cg in m_cgs):
+                continue
+            hx_e = entity_hex[e.entity_id]
+            L_e, C_e, _ = hex_to_oklch(hx_e)
+            if L_e < 0.91 or C_e > 0.045:
+                continue
+            tot_area = sum(float(cg.total_area_pt2) for cg in m_cgs)
+            encloses_child = any(
+                other.group_id not in e.member_group_ids
+                and other.panel_id == cg.panel_id
+                and _box_contains(cg.sample_bbox, other.sample_bbox)
+                for cg in m_cgs
+                for other in all_cgs
+            )
+            if encloses_child or (L_e >= 0.93 and C_e <= 0.035 and tot_area >= 1500.0):
+                light_surface_eids.add(e.entity_id)
+                rgb_e = hex_to_srgb01(hx_e)
+                for cg in m_cgs:
+                    light_card_boxes.append((cg.panel_id, cg.sample_bbox, rgb_e, e.entity_id))
+
     min_apca_vs_white = 106.0
     comfort_scores: list[float] = []
     fg_srgbs: list[np.ndarray] = []
     fg_alphas: list[float] = []
     fg_indices: list[int] = []
     for idx, e in enumerate(ent_list):
-        if normalize_role(e.tier) != "background":
+        if normalize_role(e.tier) != "background" and e.entity_id not in light_surface_eids:
             hx = entity_hex[e.entity_id]
             rgb = hex_to_srgb01(hx)
             fg_srgbs.append(rgb)
             fg_alphas.append(float(e.alpha if e.alpha is not None else e.original_alpha))
             fg_indices.append(idx)
-            lc = abs(apca_contrast(rgb, white))
+            # If enclosed inside a light card fill surface, compute APCA against that enclosing fill luminance
+            bg_rgb = white
+            if color_groups and light_card_boxes:
+                best_area = float("inf")
+                for gid in e.member_group_ids:
+                    cg_fg = color_groups.get(gid)
+                    if cg_fg is None:
+                        continue
+                    fb = cg_fg.sample_bbox
+                    for l_pid, l_bb, l_rgb, l_eid in light_card_boxes:
+                        if l_eid == e.entity_id or l_pid != cg_fg.panel_id:
+                            continue
+                        la = (l_bb[2] - l_bb[0]) * (l_bb[3] - l_bb[1])
+                        if la < best_area and fb[0] >= l_bb[0] - 1.5 and fb[1] >= l_bb[1] - 1.5 and fb[2] <= l_bb[2] + 1.5 and fb[3] <= l_bb[3] + 1.5:
+                            best_area = la
+                            bg_rgb = l_rgb
+            lc = abs(apca_contrast(rgb, bg_rgb))
             min_apca_vs_white = min(min_apca_vs_white, lc)
             L_val, C_val, _ = hex_to_oklch(hx)
             pen = (
@@ -985,16 +1045,22 @@ def evaluate_gates(
     apca_out = round(min_apca_vs_white if min_apca_vs_white < 105 else 62.0, 1)
 
     dark_is_more_all = True
+    oklch_ramp_audits: dict[str, dict[str, Any]] = {}
     if scale_stops:
-        for stops in scale_stops.values():
+        from .color_science import audit_oklch_ramp_uniformity
+
+        for sc_id_k, stops in scale_stops.items():
             if len(stops) >= 2:
+                is_div = len(stops) >= 3 and hex_to_oklch(stops[len(stops) // 2])[0] > max(hex_to_oklch(stops[0])[0], hex_to_oklch(stops[-1])[0]) + 0.08
                 pol = evaluate_figure_ground_polarity(
                     np.stack([hex_to_srgb01(h) for h in stops], axis=0),
                     bg_lstar=100.0,
-                    is_diverging=(len(stops) >= 3 and hex_to_oklch(stops[len(stops) // 2])[0] > max(hex_to_oklch(stops[0])[0], hex_to_oklch(stops[-1])[0]) + 0.08),
+                    is_diverging=is_div,
                 )
                 if pol["applicable"] and not pol["aligned"]:
                     dark_is_more_all = False
+                if len(stops) >= 3:
+                    oklch_ramp_audits[str(sc_id_k)] = audit_oklch_ramp_uniformity(stops)
 
     return {
         "g1_separability_pass": bool(intra_panel_violations == 0 and de_norm_out >= 12.0),
@@ -1010,10 +1076,12 @@ def evaluate_gates(
         "min_de2000_grayscale": de_gray_out,
         "min_de2000_cmyk_print": de_cmyk_out,
         "g3_apca_min_lc": apca_out,
+        "g3_apca_skipped_light_surfaces": sorted(light_surface_eids),
         "fiber_bundle_5axis_pass": bool(apca_out >= 45.0 and fiber_5axis_violations == 0),
         "alpha_min_apca_lc": alpha_eval["min_alpha_apca_lc"],
         "alpha_illusion_count": alpha_eval["n_false_category_illusions"],
         "dark_is_more_aligned": dark_is_more_all,
+        "oklch_ramp_uniformity": oklch_ramp_audits,
         "visual_comfort_index": visual_comfort_index,
         "scale_vs_category_min_de": scale_vs_cat_min_de,
         "g4_intra_panel_collisions": intra_panel_violations,

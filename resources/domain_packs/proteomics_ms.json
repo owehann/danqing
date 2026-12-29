@@ -1,0 +1,21 @@
+{
+  "schema_version": "triad.domain_pack.v1",
+  "pack_id": "proteomics_ms",
+  "display_name": "DIA/TMT Mass-Spectrometry Proteomics & PTM",
+  "unit_of_inference_defaults": ["Sample_ID", "Patient_ID", "Subject_ID", "Plex_ID"],
+  "entity_aliases": ["LFQ", "DIA", "TMT", "iBAQ", "Peptide", "ProteinGroup", "Precursor", "Phosphosite", "MS2"],
+  "forbidden_proxy_terms": ["mnar_filled_zero_as_fold_change", "tmt_ratio_compression_ignored"],
+  "non_pvalue_numeric_headers": ["ppm_value", "protein_value", "peptide_value", "tpm_value", "fpkm_value", "rpkm_value", "cp_value", "intensity_value", "lfq_value", "tmt_value", "rt_value", "mz_value"],
+  "assay_physics_checks": [
+    "mnar_imputation_floor_disclosure",
+    "tmt_bridge_channel_check",
+    "mass_accuracy_ppm_unit_check",
+    "razor_vs_unique_peptide_guard",
+    "de_batch_collinearity_guard"
+  ],
+  "marker_rules": {
+    "uniprot_accession_re": "^(?:[OPQ][0-9][A-Z0-9]{3}[0-9]|[A-NR-Z][0-9](?:[A-Z][A-Z0-9]{2}[0-9]){1,2})(?:-\\d+)?$"
+  },
+  "canvas_short_label_exemptions": ["ms1", "ms2", "cv", "rt", "mz", "ppm", "lfq", "dia", "tmt", "f1", "f2"],
+  "domain_terms_legacy_migrated": ["APT", "ProteoSkill", "ppm_value", "protein_value", "tpm_value"]
+}

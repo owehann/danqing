@@ -1,0 +1,65 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://triad.local/schemas/triad.seat_receipt.v2.schema.json",
+  "title": "Triad Unified Seat Receipt Contract (v2.0)",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "seat_id",
+    "plugin",
+    "chamber",
+    "model_tier",
+    "chunk_attestations",
+    "tool_checks_executed",
+    "findings"
+  ],
+  "properties": {
+    "schema_version": { "const": "triad.seat_receipt.v2" },
+    "seat_id": { "type": "string", "pattern": "^(V[1-9]|V10|F[1-9]|F10|SWEEP_.*)$" },
+    "plugin": { "type": "string", "enum": ["gewu", "danqing", "wenshu"] },
+    "chamber": { "type": "string", "enum": ["forensic", "frontier"] },
+    "model_tier": { "type": "string" },
+    "chunk_attestations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["chunk_id", "status", "anchor_type", "anchor_proof"],
+        "properties": {
+          "chunk_id": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["VERIFIED_CLEAN", "DEFECT_FOUND", "NOT_APPLICABLE_WITH_REASON"]
+          },
+          "anchor_type": {
+            "type": "string",
+            "enum": ["text_tail_anchor", "visual_pixel_anchor", "bib_claim_anchor"]
+          },
+          "anchor_proof": { "type": "string" },
+          "observed_sha256_prefix": { "type": "string" },
+          "measured_features": { "type": "object" },
+          "bib_key": { "type": "string" },
+          "claim_id": { "type": "string" }
+        }
+      }
+    },
+    "tool_checks_executed": { "type": "array", "items": { "type": "string" } },
+    "recomputations": { "type": "array", "items": { "type": "object" } },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["severity", "file_line", "summary", "evidence_quote", "falsification_test"],
+        "properties": {
+          "severity": { "type": "string", "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW"] },
+          "rule_code": { "type": "string" },
+          "entity": { "type": "string" },
+          "polarity": { "type": "string" },
+          "file_line": { "type": "string" },
+          "summary": { "type": "string" },
+          "evidence_quote": { "type": "string" },
+          "falsification_test": { "type": "string" }
+        }
+      }
+    }
+  }
+}

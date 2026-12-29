@@ -1,0 +1,24 @@
+{
+  "schema_version": "triad.domain_pack.v1",
+  "pack_id": "scrna_tcr",
+  "display_name": "Single-Cell RNA + Paired TCR/V(D)J Repertoire",
+  "unit_of_inference_defaults": ["Patient_ID", "Sample_ID", "Donor_ID"],
+  "entity_aliases": ["CD8_T", "CD4_T", "Treg", "NK", "Macrophage", "IFN-TAM", "cDC1", "cDC2", "pDC", "Monocyte", "Clonotype", "TRB_CDR3"],
+  "forbidden_proxy_terms": ["clonotype_size_as_causal_killing", "cell_count_pseudoreplication"],
+  "gene_symbols_case_rules": { "human": "UPPER", "mouse": "Title" },
+  "assay_physics_checks": [
+    "single_subject_dominated_clone",
+    "low_stratum_cell_collapse",
+    "trans_ligand_same_cell_misinterpretation",
+    "unnormalized_anndata_raw_mean",
+    "small_background_pool_aucell",
+    "compartment_routing_contamination"
+  ],
+  "marker_rules": {
+    "t_cell_lineage": ["CD3D", "CD3E", "TRAC", "CD8A", "CD4", "FOXP3"],
+    "myeloid_lineage": ["LYZ", "CD68", "C1QA", "SPP1", "TREM2", "FCGR3A"],
+    "ifn_inducible_hkg_ban": ["B2M", "IFITM3", "ISG15"]
+  },
+  "canvas_short_label_exemptions": ["d3", "d7", "p1", "p2", "s1", "s2", "r1", "r2", "c1", "c2", "ex1", "ex2", "repin1"],
+  "domain_terms_legacy_migrated": ["IFN-TAM", "COUP18", "EX1", "EX2", "LILRB2", "TNFSF10_minus_CSF1", "Delta_Uncouple_CD16"]
+}

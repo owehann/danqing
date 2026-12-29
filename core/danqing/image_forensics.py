@@ -453,10 +453,10 @@ def _extract_subtiles(gray01: np.ndarray, *, min_dim: int = 32, min_std: float =
     return tiles
 
 
-def _cv2_orb_score(a: np.ndarray, b: np.ndarray) -> int:
-    """Optional cv2.ORB keypoint match boost; returns 0 if cv2 is unavailable."""
+def _cv2_orb_score(a: np.ndarray, b: np.ndarray) -> int | None:
+    """Optional cv2.ORB keypoint match boost; returns None when cv2 is unavailable (UNVERIFIED_ENV)."""
     if _CV2 is None:
-        return 0
+        return None
     try:
         ua = np.clip(np.rint(a * 255.0), 0, 255).astype(np.uint8)
         ub = np.clip(np.rint(b * 255.0), 0, 255).astype(np.uint8)
@@ -468,7 +468,7 @@ def _cv2_orb_score(a: np.ndarray, b: np.ndarray) -> int:
         bf = _CV2.BFMatcher(_CV2.NORM_HAMMING, crossCheck=True)
         matches = bf.match(da, db)
         return sum(1 for m in matches if m.distance <= 38)
-    except Exception:
+    except (ValueError, TypeError, RuntimeError):
         return 0
 
 
@@ -503,6 +503,7 @@ def _check_full_pair(
     zncc_threshold: float,
     phash_max_hamming: int,
     allow_direct_scan: bool,
+    orb_env_stats: dict[str, int] | None = None,
 ) -> dict[str, Any] | None:
     ga = item_a["gray01"]
     gb = item_b["gray01"]
@@ -525,7 +526,12 @@ def _check_full_pair(
 
         hd = hamming_distance_64(ph_a_id, item_b["phashes"][tr])
         if not allow_direct_scan and hd > phash_max_hamming:
-            if _cv2_orb_score(ga, gb_t) < 8:
+            orb_sc = _cv2_orb_score(ga, gb_t)
+            if orb_sc is None:
+                if orb_env_stats is not None:
+                    orb_env_stats["orb_skipped_pairs"] = orb_env_stats.get("orb_skipped_pairs", 0) + 1
+                continue
+            if orb_sc < 8:
                 continue
 
         # Normalize to comparable resolution (cap max dimension at 256 px for fast high-precision ZNCC)
@@ -764,6 +770,7 @@ def audit_image_duplications(
     page_index: int = 0,
     zncc_threshold: float = 0.92,
     phash_max_hamming: int = 14,
+    require_orb: bool = False,
 ) -> dict[str, Any]:
     """Audit a PDF (single/all pages), raster image, directory, or list of raster paths for duplications."""
     raw_occurrences: list[dict[str, Any]] = []
@@ -829,6 +836,7 @@ def audit_image_duplications(
     allow_fft_scan = n_el <= 24
 
     findings: list[dict[str, Any]] = []
+    orb_env_stats: dict[str, int] = {"orb_skipped_pairs": 0}
     for i in range(n_el):
         for j in range(i + 1, n_el):
             ia, ib = eligible[i], eligible[j]
@@ -846,6 +854,7 @@ def audit_image_duplications(
                 zncc_threshold=zncc_threshold,
                 phash_max_hamming=phash_max_hamming,
                 allow_direct_scan=allow_direct_scan,
+                orb_env_stats=orb_env_stats,
             )
             if full_hit is not None:
                 findings.append(full_hit)
@@ -861,10 +870,29 @@ def audit_image_duplications(
             if part_hit is not None:
                 findings.append(part_hit)
 
-    status = "NO_ELIGIBLE_RASTERS" if n_el == 0 else ("ANOMALIES_DETECTED" if findings else "CLEAN")
+    orb_skipped = int(orb_env_stats.get("orb_skipped_pairs", 0))
+    orb_unverified = bool(_CV2 is None and n_el > 0 and (require_orb or orb_skipped > 0))
+    unverified_env_count = max(1 if orb_unverified else 0, orb_skipped)
+    if _CV2 is not None:
+        orb_status = "AVAILABLE"
+    elif orb_unverified:
+        orb_status = "UNVERIFIED_ENV"
+    else:
+        orb_status = "NOT_NEEDED_DIRECT_SCAN"
+
+    if n_el == 0:
+        status = "NO_ELIGIBLE_RASTERS"
+    elif findings:
+        status = "ANOMALIES_DETECTED"
+    elif orb_unverified:
+        status = "UNVERIFIED_ENV"
+    else:
+        status = "CLEAN"
     return {
         "status": status,
-        "clean": len(findings) == 0,
+        "clean": (len(findings) == 0 and not orb_unverified),
+        "orb_status": orb_status,
+        "unverified_env_count": unverified_env_count,
         "rasters_scanned": len(raw_occurrences),
         "rasters_eligible": n_el,
         "rasters_filtered_out": filtered_out,
@@ -1129,7 +1157,7 @@ def verify_pptx_media_sync(
                     ar = float(im.width) / max(1.0, float(im.height))
                     th = np.asarray(im.convert("L").resize((48, 28), Image.Resampling.BILINEAR), dtype=np.float32)
                 idx_list.append((lp, ar, th))
-            except Exception:
+            except (OSError, ValueError, SyntaxError, Image.UnidentifiedImageError):
                 continue
         _thumb_index = idx_list
         return _thumb_index
@@ -1187,7 +1215,7 @@ def verify_pptx_media_sync(
                     best_name = lp.name
                 if td <= int(max_resample_ink_diff_px):
                     return lp.name, td
-            except Exception:
+            except (OSError, ValueError, SyntaxError, Image.UnidentifiedImageError):
                 continue
         return None, (best_diff if best_name is not None else -1)
 

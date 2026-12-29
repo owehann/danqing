@@ -112,7 +112,7 @@ def _resolve_gcp_project() -> str:
             proj = resp.read().decode("utf-8", errors="replace").strip()
             if proj:
                 return proj
-    except Exception:
+    except (OSError, urllib.error.URLError, TimeoutError, ValueError):
         pass
     for gc_bin in _GCLOUD_CANDIDATES:
         if gc_bin != "gcloud" and not Path(gc_bin).exists():
@@ -127,7 +127,7 @@ def _resolve_gcp_project() -> str:
             proj = proc.stdout.strip()
             if proc.returncode == 0 and proj and proj != "(unset)":
                 return proj
-        except Exception:
+        except (OSError, subprocess.SubprocessError, ValueError):
             continue
     return ""
 
@@ -146,7 +146,7 @@ def _resolve_vertex_access_token() -> str:
             data = json.loads(resp.read().decode("utf-8"))
             if data.get("access_token"):
                 return str(data["access_token"]).strip()
-    except Exception:
+    except (OSError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError, KeyError):
         pass
     for gc_bin in _GCLOUD_CANDIDATES:
         if gc_bin != "gcloud" and not Path(gc_bin).exists():
@@ -160,7 +160,7 @@ def _resolve_vertex_access_token() -> str:
             )
             if proc.returncode == 0 and proc.stdout.strip():
                 return proc.stdout.strip()
-        except Exception:
+        except (OSError, subprocess.SubprocessError, ValueError):
             continue
     return ""
 
@@ -175,7 +175,7 @@ def _extract_json_block(text: str) -> dict[str, Any]:
         parsed = json.loads(raw)
         if isinstance(parsed, dict):
             return parsed
-    except Exception:
+    except (json.JSONDecodeError, ValueError, TypeError):
         pass
     m = re.search(r"\{[\s\S]*\}", raw)
     if m:
@@ -183,7 +183,7 @@ def _extract_json_block(text: str) -> dict[str, Any]:
             parsed = json.loads(m.group(0))
             if isinstance(parsed, dict):
                 return parsed
-        except Exception:
+        except (json.JSONDecodeError, ValueError, TypeError):
             pass
     return {"issues": [], "parse_error": "unparseable_json_response", "raw_excerpt": raw[:300]}
 
@@ -383,7 +383,7 @@ class DualTransportVisionClient:
                         resized.save(buf, format="PNG", optimize=True)
                         raw_bytes = buf.getvalue()
                         mime = "image/png"
-            except Exception:
+            except (OSError, ValueError, TypeError, ImportError):
                 pass
             b64 = base64.b64encode(raw_bytes).decode("ascii")
             parts.append({"inlineData": {"mimeType": mime, "data": b64}})

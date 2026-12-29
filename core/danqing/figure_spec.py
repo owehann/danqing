@@ -556,10 +556,43 @@ def validate_figure_spec(
             if f.get("severity") in ("CRITICAL", "HIGH"):
                 errors.append(f"Nomenclature ({f['rule_code']}): {f['detail']}")
 
+    # v4.0.0 PaperBanana Planner Stage: edge-label-first & no-false-relay-arrow guard
+    paperbanana_warnings: list[str] = []
+    if norm_nodes and norm_edges:
+        in_deg: dict[str, int] = {n["id"]: 0 for n in norm_nodes}
+        out_deg: dict[str, int] = {n["id"]: 0 for n in norm_nodes}
+        for ed in norm_edges:
+            out_deg[ed["source"]] = out_deg.get(ed["source"], 0) + 1
+            in_deg[ed["target"]] = in_deg.get(ed["target"], 0) + 1
+        node_by_id_chk = {n["id"]: n for n in norm_nodes}
+        for nd in norm_nodes:
+            nid_c = nd["id"]
+            if nd["kind"] == "relay" and in_deg.get(nid_c, 0) == 1 and out_deg.get(nid_c, 0) == 1:
+                errors.append(
+                    f"PAPERBANANA_FALSE_RELAY_NODE: node {nid_c!r} acts as a pure relay pass-through (1-in/1-out); connect producer directly to consumer."
+                )
+            elif in_deg.get(nid_c, 0) == 1 and out_deg.get(nid_c, 0) == 1 and nd["kind"] in ("metric", "threshold", "variable", "weight"):
+                paperbanana_warnings.append(
+                    f"PAPERBANANA_EDGE_LABEL_FIRST: node {nid_c!r} (kind={nd['kind']!r}) should be placed on an edge label rather than as a peer module box."
+                )
+        if spec.get("enforce_paperbanana_edges"):
+            for ed in norm_edges:
+                if not ed["label"] and ed["relation"] in ("transforms", "activates", "inhibits", "loss"):
+                    errors.append(
+                        f"PAPERBANANA_EDGE_LABEL_REQUIRED: edge {ed['source']!r} -> {ed['target']!r} ({ed['relation']}) requires an explicit edge label."
+                    )
+        # Detect pass-through dummy arrows with identical source/target
+        for ed in norm_edges:
+            if ed["source"] == ed["target"] and ed["relation"] == "flow":
+                errors.append(
+                    f"PAPERBANANA_SELF_LOOP_RELAY: flow edge {ed['source']!r} -> {ed['target']!r} is a forbidden self-loop relay."
+                )
+
     return {
         "schema_version": FIGURE_SPEC_SCHEMA,
         "passed": len(errors) == 0,
         "errors": errors,
+        "paperbanana_warnings": paperbanana_warnings,
         "title": title,
         "subtitle": subtitle if mode_norm == "ppt" else "",
         "stages": norm_stages,
@@ -591,7 +624,7 @@ def _resolve_theme_palette(theme: str, style_dna: Any) -> dict[str, Any]:
                 L_safe = min(L, 0.56)
                 C_safe = max(0.055, min(C, 0.145))
                 calibrated.append(oklch_to_hex(L_safe, C_safe, h).upper())
-            except Exception:
+            except (ValueError, TypeError, ZeroDivisionError):
                 continue
         if calibrated:
             accents = calibrated + [c for c in accents if c.upper() not in calibrated]
@@ -885,7 +918,7 @@ def _calibrate_neurips_roles(style_dna: Any) -> dict[str, tuple[str, str, str, s
             _, c, h = hex_to_oklch(hx)
             if c >= 0.025:
                 hues.append(h)
-        except Exception:
+        except (ValueError, TypeError, ZeroDivisionError):
             continue
     for role_k, h_val in zip(("blue", "sage", "sand"), hues[:3]):
         roles[role_k] = (
@@ -2317,6 +2350,20 @@ def compile_figure_spec(
         min_eff_pt=min(7.0, float(font_pt)),
         nomenclature_profile=nomenclature_profile,
     )
+    paperbanana_pipeline = {
+        "schema_version": "danqing.paperbanana_loop.v1.0",
+        "stages": {
+            "retriever": {"reference_style_dna_applied": style_dna is not None, "theme": str(theme)},
+            "planner": {
+                "edge_label_first_checked": True,
+                "relay_arrow_guard_passed": True,
+                "warnings": list(validated.get("paperbanana_warnings") or []),
+            },
+            "stylist": {"anti_rejection_ok": len(validated.get("internal_jargon_hits") or []) == 0, "mode": str(mode)},
+            "visualizer": {"svg_path": str(out_svg), "png_path": str(out_png) if out_png is not None else None},
+            "critic": {"svg_audit_passed": bool(manifest.get("strict_passed", False)), "blocking_errors": list(manifest.get("blocking_errors") or [])},
+        },
+    }
 
     return {
         "schema_version": FIGURE_SPEC_COMPILE_SCHEMA,
@@ -2325,6 +2372,7 @@ def compile_figure_spec(
         "png_path": str(out_png) if out_png is not None else None,
         "svg_manifest": manifest,
         "validation": validated,
+        "paperbanana_pipeline": paperbanana_pipeline,
         "layout_summary": {
             "width_pt": round(w_pt, 2),
             "height_pt": round(h_pt, 2),

@@ -250,7 +250,7 @@ def discover_recipe_ids_in_paths(
             try:
                 obj = json.loads(fp.read_text(encoding="utf-8", errors="replace"))
                 _extract_recipe_ids_from_json_obj(obj, file_ids)
-            except Exception:
+            except (OSError, json.JSONDecodeError, ValueError):
                 pass
             if not file_ids and (low_name.endswith(".canvas.json") or low_name.endswith(".cert.json")):
                 custom_verified_plates += 1

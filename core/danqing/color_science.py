@@ -468,7 +468,7 @@ def _load_cmyk_transforms() -> tuple[Any, Any, str]:
                 t_fwd = ImageCms.buildTransform(srgb_p, path, "RGB", "CMYK")
                 t_inv = ImageCms.buildTransform(path, srgb_p, "CMYK", "RGB")
                 return t_fwd, t_inv, f"littlecms_icc:{os.path.basename(path)}"
-            except Exception:
+            except (OSError, ValueError, RuntimeError):
                 continue
     return None, None, "coated_press_subtractive_model"
 
@@ -1459,3 +1459,95 @@ def compute_semantic_color_affinity(label: str, cand_srgb: np.ndarray) -> np.nda
         h_dist = np.abs(((h - 168.0 + 180.0) % 360.0) - 180.0) / 180.0
         return np.clip(1.0 - 0.85 * h_dist, 0.0, 1.0)
     return np.zeros(n, dtype=np.float64)
+
+
+def audit_oklch_ramp_uniformity(
+    hex_stops: Sequence[str],
+    *,
+    max_step_cv: float = 0.35,
+    min_chroma_for_semantic: float = 0.015,
+    allow_neutral_scale: bool = False,
+) -> dict[str, Any]:
+    """Audit perceptual OKLCH lightness-step uniformity and tinted-neutral discipline (v4.0.0).
+
+    Checks:
+      - Monotone perceived lightness progression (`ΔL` sign consistency, skipping diverging midpoints).
+      - Step-size coefficient of variation (`CV = sd(|ΔL|) / mean(|ΔL|) <= max_step_cv`).
+      - Dead pure-grey semantic ramp guard (flags stops with `max(C) < min_chroma_for_semantic`
+        unless `allow_neutral_scale=True`, encouraging tinted neutrals shifted 4°-10° toward primary hue).
+    """
+    clean_stops = [str(s).strip() for s in hex_stops if str(s).strip().startswith("#")]
+    if len(clean_stops) < 3:
+        return {
+            "passed": True,
+            "applicable": False,
+            "stop_count": len(clean_stops),
+            "lightness_values": [],
+            "chroma_values": [],
+            "step_cv": 0.0,
+            "monotone": True,
+            "is_dead_pure_gray": False,
+            "findings": [],
+        }
+
+    lch = [hex_to_oklch(h) for h in clean_stops]
+    Ls = [float(x[0]) for x in lch]
+    Cs = [float(x[1]) for x in lch]
+    dLs = [Ls[i + 1] - Ls[i] for i in range(len(Ls) - 1)]
+    abs_dLs = [abs(d) for d in dLs]
+    mean_step = float(np.mean(abs_dLs)) if abs_dLs else 0.0
+    sd_step = float(np.std(abs_dLs)) if abs_dLs else 0.0
+    step_cv = (sd_step / mean_step) if mean_step > 1e-6 else 0.0
+    pos_steps = sum(1 for d in dLs if d > 1e-3)
+    neg_steps = sum(1 for d in dLs if d < -1e-3)
+    monotone = (pos_steps == 0) or (neg_steps == 0)
+
+    # Check dead pure grey (e.g. #808080 -> #E5E5E5)
+    is_dead_pure_gray = bool(max(Cs) < float(min_chroma_for_semantic))
+    findings: list[dict[str, Any]] = []
+
+    if is_dead_pure_gray and not allow_neutral_scale:
+        findings.append({
+            "rule_code": "DEAD_PURE_GRAY_SEMANTIC_RAMP",
+            "severity": "MEDIUM",
+            "detail": (
+                f"Ramp max OKLCH chroma ({max(Cs):.4f}) < {min_chroma_for_semantic:.4f}; "
+                "tint neutral ramps subtly toward the primary brand hue instead of dead pure grey."
+            ),
+        })
+    if mean_step > 1e-4 and step_cv > float(max_step_cv):
+        findings.append({
+            "rule_code": "OKLCH_LIGHTNESS_STEP_NON_UNIFORM",
+            "severity": "HIGH",
+            "step_cv": round(step_cv, 3),
+            "detail": (
+                f"OKLCH lightness step CV={step_cv:.3f} exceeds {max_step_cv:.2f}; "
+                "perceptual ramp steps are uneven and may distort quantitative gradients."
+            ),
+        })
+    # Flag non-monotone only when it's NOT a clean single-peak diverging ramp
+    if not monotone:
+        mid_idx = int(np.argmax(Ls))
+        is_diverging_peak = 0 < mid_idx < len(Ls) - 1 and all(
+            Ls[i] <= Ls[i + 1] + 1e-3 for i in range(mid_idx)
+        ) and all(
+            Ls[i] >= Ls[i + 1] - 1e-3 for i in range(mid_idx, len(Ls) - 1)
+        )
+        if not is_diverging_peak:
+            findings.append({
+                "rule_code": "OKLCH_LIGHTNESS_NON_MONOTONE",
+                "severity": "HIGH",
+                "detail": f"OKLCH lightness values {[round(v, 3) for v in Ls]} are neither monotone nor cleanly diverging.",
+            })
+
+    return {
+        "passed": len(findings) == 0,
+        "applicable": True,
+        "stop_count": len(clean_stops),
+        "lightness_values": [round(v, 4) for v in Ls],
+        "chroma_values": [round(v, 4) for v in Cs],
+        "step_cv": round(step_cv, 4),
+        "monotone": monotone,
+        "is_dead_pure_gray": is_dead_pure_gray,
+        "findings": findings,
+    }

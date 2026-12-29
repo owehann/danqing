@@ -771,7 +771,7 @@ def _inspect_referenced_csv_stats(src: str, base_dir: Path) -> dict[str, Any]:
                             c_vals.append(fv)
                     if not has_neg and len(c_vals) >= 2:
                         col_pos_vals.append((rel, col_k, c_vals))
-        except Exception:
+        except (TypeError, ValueError, KeyError, IndexError):
             continue
 
     return {
@@ -801,7 +801,7 @@ def measure_vector_bold_ratio(path: str | Path) -> dict[str, Any]:
             n_ch = int(phys.get("total_text_chars") or phys.get("text_chars_stream") or 0)
             if bf is not None and n_ch > 0:
                 return {"bold_ratio": round(float(bf), 4), "source": "pdf_vector", "total_text_chars": n_ch}
-        except Exception:
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
             pass
         return {"bold_ratio": None, "source": "pdf_vector_empty", "total_text_chars": 0}
 
@@ -814,7 +814,7 @@ def measure_vector_bold_ratio(path: str | Path) -> dict[str, Any]:
             n_t = int(man.get("text_artist_count") or 0)
             if br is not None and n_t > 0:
                 return {"bold_ratio": round(float(br), 4), "source": "svg_vector", "total_text_chars": n_t}
-        except Exception:
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError):
             pass
         sib_pdf = p.with_suffix(".pdf")
         if sib_pdf.is_file():
@@ -846,7 +846,7 @@ def measure_vector_bold_ratio(path: str | Path) -> dict[str, Any]:
                         "source": "canvas_manifest",
                         "total_text_chars": int(obj.get("text_artist_count") or 0),
                     }
-        except Exception:
+        except (OSError, json.JSONDecodeError, ValueError, TypeError):
             pass
         return {"bold_ratio": None, "source": "manifest_empty", "total_text_chars": 0}
 
@@ -1534,7 +1534,7 @@ def audit_plotting_script(
             if h_node is not None:
                 try:
                     st["bar_exprs"].append(ast.unparse(h_node))
-                except Exception:
+                except (TypeError, ValueError, AttributeError):
                     pass
                 seq = _eval_num_seq(h_node)
                 if seq is not None:
@@ -1551,7 +1551,7 @@ def audit_plotting_script(
             if w_node is not None:
                 try:
                     st["bar_exprs"].append(ast.unparse(w_node))
-                except Exception:
+                except (TypeError, ValueError, AttributeError):
                     pass
                 seq = _eval_num_seq(w_node)
                 if seq is not None:
@@ -2585,6 +2585,37 @@ def audit_plotting_script(
                     }
                 )
 
+    # v4.0.0 B08: Static AST parity check for print_dense_cell on wide slide/figure (> 7.25 in)
+    for call_n in ast.walk(tree):
+        if not isinstance(call_n, ast.Call):
+            continue
+        is_print_dense = False
+        explicit_tw: float | None = None
+        for kw in call_n.keywords:
+            if kw.arg == "typography_mode" and isinstance(kw.value, ast.Constant) and str(kw.value.value).strip().lower() == "print_dense_cell":
+                is_print_dense = True
+            elif kw.arg == "target_width_in" and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, (int, float)) and not isinstance(kw.value.value, bool):
+                explicit_tw = float(kw.value.value)
+        if not is_print_dense:
+            continue
+        eff_w_chk = explicit_tw if explicit_tw is not None else (fig_widths[0][1] if fig_widths else target_w)
+        if eff_w_chk > 7.25 + 1e-6:
+            ln_pd = getattr(call_n, "lineno", 1)
+            findings.append(
+                {
+                    "rule_code": "PRINT_DENSE_MODE_ON_WIDE_SLIDE_FORBIDDEN",
+                    "severity": "CRITICAL",
+                    "line": ln_pd,
+                    "file": p.name,
+                    "target_width_in": round(eff_w_chk, 3),
+                    "detail": (
+                        f"Line {ln_pd} uses typography_mode='print_dense_cell' with width {eff_w_chk:.2f} in (> 7.25 in); "
+                        "print_dense_cell is restricted to journal print plates <= 7.25 in wide."
+                    ),
+                }
+            )
+            break
+
     # v3.3.0: BLIND_LABEL_SLICE_TRUNCATION (HIGH) on legend/tick/text labels (e.g. [:6] -> "Th1/Th", "NK3 Ad")
     if "# SLICE_TRUNCATION_INTENTIONAL:" not in src:
         _hash_id_var_rx = re.compile(r"(?i)(?:sha|hash|hex|md5|uuid|digest|commit|date|iso|utc|time|ts|ver)")
@@ -3304,14 +3335,14 @@ def _patch_full_display_bbox(patch: Any, renderer: Any) -> tuple[float, float, f
         wb = _bbox_tuple(patch.get_window_extent(renderer))
         if all(np.isfinite(wb)):
             boxes.append(wb)
-    except Exception:
+    except (AttributeError, TypeError, ValueError, RuntimeError):
         pass
     try:
         ext = patch.get_path().transformed(patch.get_transform()).get_extents()
         pb = _bbox_tuple(ext)
         if all(np.isfinite(pb)):
             boxes.append(pb)
-    except Exception:
+    except (AttributeError, TypeError, ValueError, RuntimeError):
         pass
     if not boxes:
         return None
@@ -3479,7 +3510,7 @@ def _check_canvas_overflow_artists(
             try:
                 lbb = _bbox_tuple(leg.get_window_extent(renderer))
                 _inspect_bb(None, f"fig.legend[{idx}]", lbb)
-            except Exception:
+            except (AttributeError, TypeError, ValueError, RuntimeError):
                 pass
 
     # Axes-level titles, axis labels, in-bounds tick labels, texts, legends, and colorbars
@@ -3492,7 +3523,7 @@ def _check_canvas_overflow_artists(
                 raw_cbb = ax.get_tightbbox(renderer) or ax.get_window_extent(renderer)
                 if raw_cbb is not None:
                     _inspect_bb(ax_idx, f"colorbar[{ax_idx}]", _bbox_tuple(raw_cbb))
-            except Exception:
+            except (AttributeError, TypeError, ValueError, RuntimeError):
                 pass
             continue
 
@@ -3541,7 +3572,7 @@ def _check_canvas_overflow_artists(
             try:
                 lbb = _bbox_tuple(leg.get_window_extent(renderer))
                 _inspect_bb(ax_idx, f"ax[{ax_idx}].legend", lbb)
-            except Exception:
+            except (AttributeError, TypeError, ValueError, RuntimeError):
                 pass
 
     tight_w = max(1e-6, union[2] - union[0])
@@ -3812,7 +3843,7 @@ def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]
                         p_end = (0.5 * (tbb_own[0] + tbb_own[2]), 0.5 * (tbb_own[1] + tbb_own[3]))
                         if float(np.hypot(p_end[0] - float(p_start[0]), p_end[1] - float(p_start[1]))) >= 8.0:
                             leader_segs.append((f"ax[{ax_idx}].arrow[{t_idx}]", (float(p_start[0]), float(p_start[1])), p_end, ax, tbb_own))
-                except Exception:
+                except (AttributeError, TypeError, ValueError, IndexError, RuntimeError):
                     pass
         if leader_segs:
             for l_nm, lp0, lp1, l_ax, own_bb in leader_segs:
@@ -4033,7 +4064,7 @@ def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]
                     continue
                 try:
                     offs = np.asarray(col.get_offsets(), dtype=float)
-                except Exception:
+                except (AttributeError, TypeError, ValueError):
                     continue
                 if offs.ndim != 2 or offs.shape[0] == 0 or offs.shape[1] < 2:
                     continue
@@ -4129,7 +4160,7 @@ def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]
             try:
                 offs = np.asarray(col.get_offsets(), dtype=float)
                 sizes = np.asarray(col.get_sizes(), dtype=float)
-            except Exception:
+            except (AttributeError, TypeError, ValueError):
                 continue
             if offs.ndim != 2 or offs.shape[0] == 0 or offs.shape[1] < 2 or len(sizes) == 0:
                 continue
@@ -4508,16 +4539,15 @@ def check_uncropped_multipanel_raster(
     }
 
 
-_PROVENANCE_HIT_KEYS = (
-    "label_omission_hits",
-    "raster_bypass_hits",
-    "stat_graphics_hits",
-    "quiver_hits",
-    "panel_order_hits",
-    "semantic_polarity_hits",
-    "colorbar_truncation_hits",
-    "aspect_ratio_hits",
+from .triad_contract import (
+    CANVAS_HIT_ARRAY_KEYS,
+    CanvasManifestV2,
+    ContractViolationError,
+    FidelityCertificateV1,
+    sha256_file as _tc_sha256_file,
 )
+
+_PROVENANCE_HIT_KEYS = CANVAS_HIT_ARRAY_KEYS
 
 
 def _verify_single_png_manifest_worker(args_tuple: tuple[str, bool]) -> dict[str, Any]:
@@ -4549,7 +4579,7 @@ def _verify_single_png_manifest_worker(args_tuple: tuple[str, bool]) -> dict[str
 
     try:
         mdata = json.loads(m_path.read_text(encoding="utf-8"))
-    except Exception as exc:
+    except (OSError, json.JSONDecodeError, ValueError) as exc:
         out_findings.append(
             {
                 "rule_code": "MALFORMED_CANVAS_MANIFEST",
@@ -4562,56 +4592,10 @@ def _verify_single_png_manifest_worker(args_tuple: tuple[str, bool]) -> dict[str
         return {"png_name": png.name, "png_ok": False, "findings": out_findings, "row_hash": "", "cutpoints": [], "child_paths": [], "self_canvas": None}
 
     png_ok = True
-    expected_sha = str(mdata.get("output_sha256") or "").strip().lower()
-    if expected_sha:
-        actual_sha = hashlib.sha256(png.read_bytes()).hexdigest().lower()
-        if actual_sha != expected_sha:
-            png_ok = False
-            out_findings.append(
-                {
-                    "rule_code": "CANVAS_PNG_TAMPERED_OR_PIL_PASTE_BYPASS",
-                    "severity": "CRITICAL",
-                    "line": 1,
-                    "file": png.name,
-                    "detail": (
-                        f"PNG bytes SHA-256 ({actual_sha[:12]}) do not match .canvas.json output_sha256 "
-                        f"({expected_sha[:12]}); image was overwritten or altered after Danqing export (e.g. PIL.paste)."
-                    ),
-                }
-            )
-
-    if mdata.get("strict_passed") is False or mdata.get("passed") is False:
-        png_ok = False
-        out_findings.append(
-            {
-                "rule_code": "CANVAS_MANIFEST_FAILED",
-                "severity": "CRITICAL",
-                "line": 1,
-                "file": m_path.name,
-                "detail": f"Canvas manifest recorded failed verification: {mdata.get('blocking_errors') or []}",
-            }
-        )
-    for hk in _PROVENANCE_HIT_KEYS:
-        hits = mdata.get(hk) or []
-        if isinstance(hits, list) and hits:
-            png_ok = False
-            first_h = hits[0]
-            sev = str(first_h.get("severity", "CRITICAL")) if isinstance(first_h, dict) else "CRITICAL"
-            out_findings.append(
-                {
-                    "rule_code": str(first_h.get("rule_code", hk.upper())) if isinstance(first_h, dict) else hk.upper(),
-                    "severity": sev,
-                    "line": 1,
-                    "file": png.name,
-                    "detail": f"Canvas manifest contains {len(hits)} live hit(s) in {hk}",
-                }
-            )
-
-    rh = str(mdata.get("row_labels_sha256") or "").strip()
-    cutpoints = [{**cp_rec, "file": png.name} for cp_rec in (mdata.get("cutpoint_records") or []) if isinstance(cp_rec, dict)]
+    is_cert = m_path.name.endswith(".cert.json")
+    actual_png_sha = _tc_sha256_file(png).lower()
     child_paths: list[str] = []
-    self_canvas: tuple[str, dict[str, Any]] | None = None
-    if m_path.name.endswith(".cert.json") and isinstance(mdata.get("inputs"), list):
+    if is_cert and isinstance(mdata.get("inputs"), list):
         for inp in mdata["inputs"]:
             cand_rel = inp.get("canvas_manifest") or inp.get("manifest") or inp.get("path") if isinstance(inp, dict) else (str(inp) if isinstance(inp, str) else "")
             if not cand_rel:
@@ -4630,7 +4614,122 @@ def _verify_single_png_manifest_worker(args_tuple: tuple[str, bool]) -> dict[str
                         break
             if cp_p.is_file() and cp_p.name.endswith(".canvas.json"):
                 child_paths.append(str(cp_p))
-    elif m_path.name.endswith(".canvas.json"):
+    if is_cert:
+        try:
+            cert_obj = FidelityCertificateV1.from_dict(mdata, verify_signature=True)
+        except ContractViolationError as exc:
+            out_findings.append(
+                {
+                    "rule_code": "CERT_SIGNATURE_OR_SCHEMA_INVALID",
+                    "severity": "CRITICAL",
+                    "line": 1,
+                    "file": m_path.name,
+                    "detail": f"Fidelity certificate validation failed: {exc}",
+                }
+            )
+            return {"png_name": png.name, "png_ok": False, "findings": out_findings, "row_hash": "", "cutpoints": [], "child_paths": child_paths, "self_canvas": None}
+        if not cert_obj.all_gates_passed:
+            png_ok = False
+            out_findings.append(
+                {
+                    "rule_code": "CERT_GATES_FAILED",
+                    "severity": "CRITICAL",
+                    "line": 1,
+                    "file": m_path.name,
+                    "detail": f"Fidelity certificate '{m_path.name}' recorded all_gates_passed=False.",
+                }
+            )
+        matched_out = [
+            o for o in cert_obj.outputs
+            if Path(str(o.get("path") or "")).name == png.name or str(o.get("path") or "") == str(png)
+        ]
+        if not matched_out:
+            png_ok = False
+            out_findings.append(
+                {
+                    "rule_code": "CERT_OUTPUT_ENTRY_MISSING",
+                    "severity": "CRITICAL",
+                    "line": 1,
+                    "file": m_path.name,
+                    "detail": f"Fidelity certificate '{m_path.name}' outputs[] has no entry matching '{png.name}'.",
+                }
+            )
+        else:
+            exp_cert_sha = str(matched_out[0].get("sha256") or "").strip().lower()
+            if exp_cert_sha != actual_png_sha:
+                png_ok = False
+                out_findings.append(
+                    {
+                        "rule_code": "CANVAS_PNG_TAMPERED_OR_PIL_PASTE_BYPASS",
+                        "severity": "CRITICAL",
+                        "line": 1,
+                        "file": png.name,
+                        "detail": (
+                            f"PNG bytes SHA-256 ({actual_png_sha[:12]}) do not match .cert.json outputs[].sha256 "
+                            f"({exp_cert_sha[:12]}); image was altered after certification."
+                        ),
+                    }
+                )
+    else:
+        try:
+            cm_obj = CanvasManifestV2.from_dict(mdata)
+        except ContractViolationError as exc:
+            out_findings.append(
+                {
+                    "rule_code": "MALFORMED_CANVAS_MANIFEST",
+                    "severity": "CRITICAL",
+                    "line": 1,
+                    "file": m_path.name,
+                    "detail": f"Canvas manifest schema violation: {exc}",
+                }
+            )
+            return {"png_name": png.name, "png_ok": False, "findings": out_findings, "row_hash": "", "cutpoints": [], "child_paths": [], "self_canvas": None}
+        expected_sha = cm_obj.output_sha256
+        if expected_sha and actual_png_sha != expected_sha:
+            png_ok = False
+            out_findings.append(
+                {
+                    "rule_code": "CANVAS_PNG_TAMPERED_OR_PIL_PASTE_BYPASS",
+                    "severity": "CRITICAL",
+                    "line": 1,
+                    "file": png.name,
+                    "detail": (
+                        f"PNG bytes SHA-256 ({actual_png_sha[:12]}) do not match .canvas.json output_sha256 "
+                        f"({expected_sha[:12]}); image was overwritten or altered after Danqing export (e.g. PIL.paste)."
+                    ),
+                }
+            )
+        if not cm_obj.strict_passed:
+            png_ok = False
+            out_findings.append(
+                {
+                    "rule_code": "CANVAS_MANIFEST_FAILED",
+                    "severity": "CRITICAL",
+                    "line": 1,
+                    "file": m_path.name,
+                    "detail": f"Canvas manifest recorded failed verification: {mdata.get('blocking_errors') or []}",
+                }
+            )
+        for hk in _PROVENANCE_HIT_KEYS:
+            hits = cm_obj.hit_arrays.get(hk) or []
+            if hits:
+                png_ok = False
+                first_h = hits[0]
+                sev = str(first_h.get("severity", "CRITICAL")) if isinstance(first_h, dict) else "CRITICAL"
+                out_findings.append(
+                    {
+                        "rule_code": str(first_h.get("rule_code", hk.upper())) if isinstance(first_h, dict) else hk.upper(),
+                        "severity": sev,
+                        "line": 1,
+                        "file": png.name,
+                        "detail": f"Canvas manifest contains {len(hits)} live hit(s) in {hk}",
+                    }
+                )
+
+    rh = str(mdata.get("row_labels_sha256") or "").strip()
+    cutpoints = [{**cp_rec, "file": png.name} for cp_rec in (mdata.get("cutpoint_records") or []) if isinstance(cp_rec, dict)]
+    self_canvas: tuple[str, dict[str, Any]] | None = None
+    if not is_cert and m_path.name.endswith(".canvas.json"):
         self_canvas = (str(m_path.resolve()), mdata)
 
     return {
@@ -4778,7 +4877,7 @@ def verify_figure_provenance_bundle(
                         for cp_rec in cm_obj.get("cutpoint_records") or []:
                             if isinstance(cp_rec, dict):
                                 all_bundle_cutpoints.append({**cp_rec, "file": cp_p.name})
-                except Exception:
+                except (OSError, json.JSONDecodeError, ValueError, TypeError):
                     pass
         if pr["self_canvas"] is not None:
             sc_path_str, sc_obj = pr["self_canvas"]
@@ -5019,7 +5118,7 @@ def audit_visual_bundle(
                     raw_scope = eb_obj.get("allowed_claim_scope") or dc_obj.get("allowed_claim_scope")
                     if raw_scope:
                         allowed_scope = str(raw_scope).strip()
-            except Exception:
+            except (OSError, json.JSONDecodeError, ValueError):
                 pass
 
     def _audit_one_script(sp: str | Path) -> dict[str, Any]:
@@ -5169,7 +5268,7 @@ def audit_visual_bundle(
                 continue
             try:
                 cj_obj = json.loads(cj_p.read_text(encoding="utf-8"))
-            except Exception:
+            except (OSError, json.JSONDecodeError, ValueError):
                 continue
             if not isinstance(cj_obj, dict):
                 continue
@@ -5246,6 +5345,32 @@ def audit_visual_bundle(
                         )
                         break
 
+    # v4.0.0: Multi-panel 1.5 pt alignment audit across multi-axes `.canvas.json` manifests
+    alignment_reports: list[dict[str, Any]] = []
+    if _fdirs_audit:
+        from .panel_alignment_v4 import audit_panel_alignment
+
+        for cj_p in sorted({cp for fd in _fdirs_audit if fd.is_dir() for cp in fd.rglob("*.canvas.json")}):
+            try:
+                cj_data = json.loads(cj_p.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, ValueError):
+                continue
+            if not isinstance(cj_data, dict) or len(cj_data.get("axes_geometries") or []) < 2:
+                continue
+            al_rep = audit_panel_alignment(cj_data, tolerance_pt=1.5)
+            if al_rep.get("status") != "NOT AUDITABLE":
+                alignment_reports.append({"file": cj_p.name, **al_rep})
+                for af in al_rep.get("findings") or []:
+                    all_findings.append(
+                        {
+                            "rule_code": str(af.get("rule_code") or "PANEL_ALIGNMENT"),
+                            "severity": str(af.get("severity") or "HIGH"),
+                            "line": 1,
+                            "file": str(cj_data.get("output_file") or cj_p.name),
+                            "detail": str(af.get("detail") or ""),
+                        }
+                    )
+
     passed = len(all_findings) == 0
     out: dict[str, Any] = {
         "verdict": "VISUAL-CLEAN" if passed else "VISUAL-REJECTED",
@@ -5256,6 +5381,7 @@ def audit_visual_bundle(
         "microscopy_luminance": lum_report,
         "raster_margin_checks": margin_reports,
         "danqing_recipe_whitelist": recipe_wl,
+        "panel_alignment_audits": alignment_reports,
         "total_findings": len(all_findings),
         "findings": all_findings,
     }

@@ -29,6 +29,36 @@ from lxml import etree
 
 from .pdf_engine import _extract_text_items, parse_pdf_scene
 from .svg_engine import _local_shape_bbox, _mat_mul2d, _parse_svg_transform, _xform_bbox, parse_svg_scene
+from .triad_contract import load_merged_domain_pack_lists
+
+_PVAL_TOKEN_RE = re.compile(
+    r"(?:^|[\s_\-/(\[])(?:p(?:[-_\s]?val(?:ue)?|[-_\s]?adj)?|padj|adj[-_\s]?p|adjusted[-_\s]?p|fdr|bh[-_\s]?fdr|fdr[-_\s]?bh|q[-_\s]?val(?:ue)?|pvalue)(?:$|[\s_\-/)\]:])",
+    re.IGNORECASE,
+)
+_NON_PVAL_HEADERS_FALLBACK = frozenset(
+    {
+        "ppm_value", "protein_value", "peptide_value", "tpm_value", "fpkm_value",
+        "rpkm_value", "cp_value", "intensity_value", "lfq_value", "tmt_value",
+        "rt_value", "mz_value",
+    }
+)
+
+
+def _is_pvalue_header(header_lower: str) -> bool:
+    """Strict token-boundary P-value header classifier excluding proteomics/omics value columns."""
+    hl = (header_lower or "").strip().lower()
+    if not hl:
+        return False
+    norm_us = re.sub(r"[\s\-]+", "_", hl)
+    domain_non_p = set(load_merged_domain_pack_lists().get("non_pvalue_numeric_headers") or ()) | _NON_PVAL_HEADERS_FALLBACK
+    if hl in domain_non_p or norm_us in domain_non_p:
+        return False
+    if re.search(
+        r"(?:^|_)(?:ppm|protein|peptide|tpm|fpkm|rpkm|cp|intensity|lfq|tmt|rt|mz|ibaq|log2fc|fc|fold|auc|ic50|score|count|mean|median|sd|se)(?:_?value|_?val)?(?:$|_)",
+        norm_us,
+    ) and not re.search(r"(?:^|_)(?:p_?val|p_?value|p_?adj|padj|adj_?p|fdr|q_?val|q_?value)(?:$|_)", norm_us):
+        return False
+    return bool(_PVAL_TOKEN_RE.search(hl))
 
 _NUM_TICK_RE = re.compile(r"^[-+\u2212]?\d+(?:,\d{3})*(?:\.\d+)?(?:[eE][-+]?\d+)?$")
 _STAR_SIG_RE = re.compile(r"^([*\u2217]{1,4}|n\.?s\.?)$", re.IGNORECASE)
@@ -535,7 +565,7 @@ def _extract_table_group_specs(
             continue
         if hl in ("n", "no.", "sample size", "replicates", "dots"):
             n_col_idx = ci
-        elif "p" in hl and ("val" in hl or hl in ("p", "p-value", "pval", "fdr", "padj", "adjusted p")):
+        elif _is_pvalue_header(hl):
             p_col_idxs.append(ci)
         elif any(k in hl for k in ("mean", "value", "level", "expr", "conc", "score", "rate", "height", "magnitude")) or ("±" in hl):
             mean_col_idxs.append(ci)
@@ -2243,7 +2273,7 @@ def audit_pdf_fallback_fonts(pdf_path: str | Path) -> list[dict[str, Any]]:
             if obj_id in visited:
                 return
             visited.add(obj_id)
-        except Exception:
+        except (TypeError, ValueError):
             pass
         fdict = res.get("/Font")
         if fdict and hasattr(fdict, "items"):
@@ -2258,7 +2288,7 @@ def audit_pdf_fallback_fonts(pdf_path: str | Path) -> list[dict[str, Any]]:
                             dbf = str(df.get("/BaseFont", ""))
                             if dbf and _CJK_FALLBACK_FONT_RE.search(dbf):
                                 bad_fonts.add(dbf.lstrip("/"))
-                except Exception:
+                except (AttributeError, KeyError, TypeError, ValueError, pikepdf.PdfError):
                     continue
         xdict = res.get("/XObject")
         if xdict and hasattr(xdict, "items"):
@@ -2266,7 +2296,7 @@ def audit_pdf_fallback_fonts(pdf_path: str | Path) -> list[dict[str, Any]]:
                 try:
                     if str(xobj.get("/Subtype", "")) == "/Form":
                         _walk_resources(xobj.get("/Resources"), visited)
-                except Exception:
+                except (AttributeError, KeyError, TypeError, ValueError, pikepdf.PdfError):
                     continue
 
     try:
@@ -2383,7 +2413,7 @@ def audit_vector_cell_text_overflow(
                     for obj in page.get_objects(max_depth=8):
                         try:
                             b = tuple(float(v) for v in obj.get_bounds())
-                        except Exception:
+                        except (AttributeError, TypeError, ValueError, RuntimeError):
                             continue
                         w, h = b[2] - b[0], b[3] - b[1]
                         if obj.type == 3 and w >= 18.0 and h >= 18.0:

@@ -1,4 +1,4 @@
-# Danqing Rules & Visual Red-Lines (v3.7.0)
+# Danqing Rules & Visual Red-Lines (v4.0.0)
 
 ## 1. Port Safety
 - **Never** run `lsof -ti :8765 | xargs kill -9`; use `./scripts/start_studio.sh --restart` or `lsof -tiTCP:8765 -sTCP:LISTEN | xargs kill -9 2>/dev/null || true`.

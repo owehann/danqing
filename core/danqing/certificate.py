@@ -113,7 +113,7 @@ def build_fidelity_certificate(
     metadata: dict[str, Any] | None = None,
     aesthetic_dna_manifest: dict[str, Any] | None = None,
     base_dir: str | Path | None = None,
-    danqing_version: str = "1.1.0",
+    danqing_version: str = "4.0.0",
 ) -> dict[str, Any]:
     """Build a self-verifying Danqing Fidelity Certificate across Figure, Layout, Table, or Bundle."""
     norm_inputs = _normalize_artifacts(inputs, default_role="input", base_dir=base_dir)
@@ -257,13 +257,13 @@ def _sanitize_relative_evidence_path(raw_path: str | Path, base_dir: str | Path 
             rel = os.path.relpath(p.expanduser().resolve(), Path(base_dir).expanduser().resolve())
             if not rel.startswith("..") and not os.path.isabs(rel):
                 return rel
-        except Exception:
+        except (OSError, ValueError):
             pass
     try:
         rel_cwd = os.path.relpath(p.expanduser().resolve(), Path.cwd().resolve())
         if not rel_cwd.startswith("..") and not os.path.isabs(rel_cwd):
             return rel_cwd
-    except Exception:
+    except (OSError, ValueError):
         pass
     return p.name or "artifact"
 

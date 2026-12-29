@@ -1,0 +1,20 @@
+{
+  "schema_version": "triad.domain_pack.v1",
+  "pack_id": "depmap_multiomics",
+  "display_name": "DepMap / PRISM / Perturbation Multi-Omics & Structural Targets",
+  "unit_of_inference_defaults": ["CellLine_ID", "DepMap_ID", "Model_ID", "Cohort_ID"],
+  "entity_aliases": ["CRISPR", "Chronos", "PRISM", "CCLE", "CNV", "LOH", "Dependency", "IC50", "AUC"],
+  "forbidden_proxy_terms": ["cell_line_as_patient_survival", "unadjusted_lineage_confounding"],
+  "assay_physics_checks": [
+    "lineage_confounding_check",
+    "copy_number_effect_adjustment",
+    "duplicate_equivalent_predictor_in_bh",
+    "train_test_leakage_scaler_fit",
+    "species_ortholog_mapping_check"
+  ],
+  "marker_rules": {
+    "target_axes_examples": ["EPHB4", "PAK4", "CAD", "DDX49"]
+  },
+  "canvas_short_label_exemptions": ["d3", "d7", "ko", "kd", "oe", "wt", "g1", "g2", "s1", "s2", "repin1"],
+  "domain_terms_legacy_migrated": ["EPHB4", "PAK4", "CAD", "DDX49", "gstm", "thrb"]
+}

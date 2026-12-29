@@ -1,0 +1,234 @@
+{
+  "schema_version": "triad.council_roster.v2.0",
+  "contract_version": "4.0.0",
+  "topology": "bicameral_10_forensic_10_frontier",
+  "forensic_topology": "4-3-3_all_pro",
+  "default_budgets": {
+    "T1": { "max_agents": 12, "wave_size": 5, "max_sweeps": 2, "max_tokens": 800000, "max_seconds": 900 },
+    "T2": { "max_agents": 28, "wave_size": 5, "max_sweeps": 3, "max_tokens": 1500000, "max_seconds": 1800 },
+    "T3": { "max_agents": 60, "wave_size": 5, "max_sweeps": 3, "max_tokens": 4000000, "max_seconds": 3600 }
+  },
+  "forensic_seats": [
+    {
+      "seat_id": "V1",
+      "plugin": "gewu",
+      "chamber": "forensic",
+      "model": "pro",
+      "role": "Preregistration, Gate Orthogonality & Assay Physics Prosecutor",
+      "categories": ["scripts", "governance", "tables"],
+      "dual_lens_priority": ["prereg", "gate", "probe", "assay"]
+    },
+    {
+      "seat_id": "V2",
+      "plugin": "gewu",
+      "chamber": "forensic",
+      "model": "pro",
+      "role": "Cross-Wave Formula Parity & Numeric Flow Prosecutor",
+      "categories": ["scripts", "tables", "ledger"],
+      "dual_lens_priority": ["formula", "pipeline", "score", "meta"]
+    },
+    {
+      "seat_id": "V3",
+      "plugin": "gewu",
+      "chamber": "forensic",
+      "model": "pro",
+      "role": "Biostatistics, FDR, Leakage & Reproducibility Prosecutor",
+      "categories": ["tables", "scripts", "ledger"],
+      "dual_lens_priority": ["stats", "fdr", "cox", "ml", "meta"]
+    },
+    {
+      "seat_id": "V4",
+      "plugin": "gewu",
+      "chamber": "forensic",
+      "model": "pro",
+      "role": "Freeze Provenance, Hash Integrity & Anti-Bypass Prosecutor",
+      "categories": ["governance", "scripts", "tables", "ledger"],
+      "dual_lens_priority": ["bundle", "manifest", "freeze", "seal", "ship"]
+    },
+    {
+      "seat_id": "V5",
+      "plugin": "danqing",
+      "chamber": "forensic",
+      "model": "pro",
+      "role": "Vector Geometry, Arrows, Panel Alignment & Colorbar Prosecutor",
+      "categories": ["figures", "scripts"],
+      "dual_lens_priority": ["plot", "fig", "render", "svg", "pdf"]
+    },
+    {
+      "seat_id": "V6",
+      "plugin": "danqing",
+      "chamber": "forensic",
+      "model": "pro",
+      "role": "Machado 3-CVD, OKLCH, APCA Contrast & Projected Typography Prosecutor",
+      "categories": ["figures", "scripts"],
+      "dual_lens_priority": ["plot", "slide", "plate", "svg", "png"]
+    },
+    {
+      "seat_id": "V7",
+      "plugin": "danqing",
+      "chamber": "forensic",
+      "model": "pro",
+      "role": "Legend-Marker Parity, Raster Duplication & Live 0-px Sync Prosecutor",
+      "categories": ["figures", "notes", "scripts"],
+      "dual_lens_priority": ["slide", "pptx", "sync", "png", "canvas"]
+    },
+    {
+      "seat_id": "V8",
+      "plugin": "wenshu",
+      "chamber": "forensic",
+      "model": "pro",
+      "role": "Canvas-Notes-Ledger Triangle Numeric & Polarity Prosecutor",
+      "categories": ["notes", "ledger", "tables"],
+      "dual_lens_priority": ["notes", "slide", "manuscript", "ledger"]
+    },
+    {
+      "seat_id": "V9",
+      "plugin": "wenshu",
+      "chamber": "forensic",
+      "model": "pro",
+      "role": "Public Voice, Meta-Prose, Glossary & Logic Transition Prosecutor",
+      "categories": ["notes", "governance", "citations"],
+      "dual_lens_priority": ["notes", "manuscript", "rebuttal", "deck"]
+    },
+    {
+      "seat_id": "V10",
+      "plugin": "wenshu",
+      "chamber": "forensic",
+      "model": "pro",
+      "role": "BibTeX Attribution, Retraction, Accession-DOI & Cross-Deck Prosecutor",
+      "categories": ["citations", "notes", "governance"],
+      "dual_lens_priority": ["bib", "citation", "references", "manuscript"]
+    }
+  ],
+  "frontier_seats": [
+    {
+      "seat_id": "F1",
+      "plugin": "gewu",
+      "chamber": "frontier",
+      "model": "pro",
+      "role": "Anomaly & Unexpected Mechanism Discovery Officer",
+      "views": ["view_c_cross_wave_formulas", "view_d_claim_table_spine"],
+      "expert_questions": [
+        "Which outlier or sign-reversal survives rigorous QC and could represent a hidden mechanism?"
+      ]
+    },
+    {
+      "seat_id": "F2",
+      "plugin": "gewu",
+      "chamber": "frontier",
+      "model": "pro",
+      "role": "Statistical & Mathematical Formulation Upgrade Officer",
+      "views": ["view_a_code_lineage", "view_c_cross_wave_formulas"],
+      "expert_questions": [
+        "Where would hierarchical/mixed, competing-risk, or compositional estimators beat current tests?"
+      ]
+    },
+    {
+      "seat_id": "F3",
+      "plugin": "gewu",
+      "chamber": "frontier",
+      "model": "pro",
+      "role": "Causal Identification & Unmeasured Confounding Officer",
+      "views": ["view_a_code_lineage", "view_d_claim_table_spine"],
+      "expert_questions": [
+        "Which DAG collider, mediator overadjustment, or batch-treatment collinearity threatens inference?"
+      ]
+    },
+    {
+      "seat_id": "F4",
+      "plugin": "wenshu",
+      "chamber": "frontier",
+      "model": "pro",
+      "role": "Clinical Standard-of-Care & Translational Utility Officer",
+      "views": ["view_d_claim_table_spine", "view_b_triangle_bundles"],
+      "expert_questions": [
+        "Does the reported effect add decision utility beyond established clinical SOC and risk scores?"
+      ]
+    },
+    {
+      "seat_id": "F5",
+      "plugin": "wenshu",
+      "chamber": "frontier",
+      "model": "pro",
+      "role": "Novelty Gate (P,M,D) Triplet & Literature Collision Officer",
+      "views": ["view_d_claim_table_spine", "view_b_triangle_bundles"],
+      "expert_questions": [
+        "Deconstruct (Problem, Method, Data) vs prior 36 months; classify Type A/B/C novelty and suggest 2 pivots."
+      ]
+    },
+    {
+      "seat_id": "F6",
+      "plugin": "gewu",
+      "chamber": "frontier",
+      "model": "pro",
+      "role": "Strongest Rival Hypothesis & Null-Model Breaker",
+      "views": ["view_c_cross_wave_formulas", "view_d_claim_table_spine"],
+      "expert_questions": [
+        "Construct the strongest non-biological or artifact alternative explaining the primary signal."
+      ]
+    },
+    {
+      "seat_id": "F7",
+      "plugin": "gewu",
+      "chamber": "frontier",
+      "model": "pro",
+      "role": "Assay Physics & External Conservation Proof Officer",
+      "views": ["view_a_code_lineage", "view_c_cross_wave_formulas"],
+      "expert_questions": [
+        "Audit 6 external physical conservation checks (mass/simplex/coordinate/probe/dynamic-range/unit)."
+      ]
+    },
+    {
+      "seat_id": "F8",
+      "plugin": "gewu",
+      "chamber": "frontier",
+      "model": "pro",
+      "role": "External Cohort & Orthogonal Wet-Lab Validation Ladder Officer",
+      "views": ["view_d_claim_table_spine", "view_b_triangle_bundles"],
+      "expert_questions": [
+        "What minimal decisive perturbation/orthogonal validation falsifies or confirms the core mechanism?"
+      ]
+    },
+    {
+      "seat_id": "F9",
+      "plugin": "danqing",
+      "chamber": "frontier",
+      "model": "pro",
+      "role": "Flagship Visual Storytelling & PaperBanana Figure Architecture Officer",
+      "views": ["view_b_triangle_bundles"],
+      "expert_questions": [
+        "Which single decisive visual restructures the claim spine without sacrificing honest null displays?"
+      ]
+    },
+    {
+      "seat_id": "F10",
+      "plugin": "gewu",
+      "chamber": "frontier",
+      "model": "pro",
+      "role": "Synthesis Arbiter & 3-Route Platt Strong-Inference Planner",
+      "views": ["view_a_code_lineage", "view_b_triangle_bundles", "view_c_cross_wave_formulas", "view_d_claim_table_spine"],
+      "expert_questions": [
+        "Synthesize 3 mutually informative Platt strong-inference experimental/computational routes."
+      ]
+    }
+  ],
+  "sweep_policy": {
+    "model": "pro",
+    "max_chunks_per_sweep_seat": 15,
+    "allow_flash_fallback": false
+  },
+  "external_bio_db_bridges": [
+    "ensembl-database",
+    "uniprot-database",
+    "clinvar-database",
+    "gtex-database",
+    "opentargets-database",
+    "human-protein-atlas-database",
+    "string-database",
+    "pubchem-database",
+    "chembl-database",
+    "clinical-trials-database",
+    "map-ncbi-taxonomy",
+    "map-uberon"
+  ]
+}

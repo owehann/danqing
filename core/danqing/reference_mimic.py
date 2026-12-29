@@ -120,7 +120,7 @@ def _sanitize_public_path(raw_path: Any, *, base_root: Path | None = None) -> tu
                 rel = Path(s).resolve().relative_to(base_root.resolve()).as_posix()
                 if rel and not _is_private_host_path(rel):
                     return rel, True
-            except Exception:
+            except (OSError, ValueError):
                 pass
         return "", True
     if _EMBEDDED_PRIVATE_HOST_PATH_RE.search(s):

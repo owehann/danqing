@@ -25,9 +25,32 @@ from .recipe_runner import (
 )
 from .table_gates import audit_source_free_published_table
 from .table_studio import parse_tabular_bytes
+from .triad_contract import (
+    TRIAD_PPTX_MEDIA_SYNC_SCHEMA,
+    TRIAD_SEAT_RECEIPT_V2_SCHEMA,
+    TRIAD_SEAT_RECEIPT_V3_SCHEMA,
+    build_envelope,
+    contract_version_payload,
+    write_contract_out,
+)
 from .visual_hygiene import audit_visual_bundle
 from .visual_kb import load_domain_knowledge_context
 from .vlm_forensics import audit_vlm_bundle
+
+DANQING_VERSION = "4.0.0"
+DANQING_SUPPORTED_SCHEMAS = (
+    "triad.envelope.v1",
+    "triad.finding.v1",
+    "triad.alert_candidate.v1",
+    "triad.seat_receipt.v2",
+    "triad.seat_receipt.v3",
+    "triad.pptx_media_sync.v1",
+    "danqing.fidelity_certificate.v1.0",
+    "danqing.canvas_manifest.v2.0",
+    "danqing.figure_spec.v1.0",
+    "danqing.panel_alignment.v1.0",
+    "danqing.pdf_collision_audit.v1.0",
+)
 
 
 def _maybe_emit_defect_tickets(
@@ -54,7 +77,14 @@ def _build_parser() -> argparse.ArgumentParser:
         prog="danqing",
         description="Danqing Scientific Visualization & Manuscript Gatekeeper CLI",
     )
-    sub = parser.add_subparsers(dest="command", required=True)
+    parser.add_argument("--version", action="version", version=DANQING_VERSION)
+    parser.add_argument(
+        "--contract-version",
+        action="store_true",
+        dest="contract_version",
+        help="Print Triad v4.0.0 contract handshake JSON and exit",
+    )
+    sub = parser.add_subparsers(dest="command", required=False)
 
     p_ver = sub.add_parser("verify-cert", help="Verify a Danqing Fidelity Certificate (.cert.json)")
     p_ver.add_argument("certificate", type=str, help="Path to *.cert.json certificate")
@@ -63,6 +93,7 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Verify certificate digest and gates without hashing input/output files on disk",
     )
+    p_ver.add_argument("--contract-out", default="", dest="contract_out", help="Write triad.envelope.v1 JSON output")
     p_ver.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
 
     p_insp = sub.add_parser("inspect", help="Inspect a vector PDF/SVG figure without mutating it")
@@ -158,6 +189,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_vis.add_argument("-o", "--output", default="", dest="output_path", help="Optional JSON report destination path")
     p_vis.add_argument("--emit-defect-tickets", default="", dest="emit_defect_tickets", help="Write Contract E suite.defect_ticket.v1.1 JSON")
     p_vis.add_argument("--emit-triad-findings", default="", dest="emit_triad_findings", help="Write unified triad.finding.v1 JSON")
+    p_vis.add_argument("--contract-out", default="", dest="contract_out", help="Write triad.envelope.v1 JSON output")
     p_vis.add_argument("--serial", action="store_true", help="Disable parallel plate/script auditing (debug mode)")
     p_vis.add_argument("--workers", type=int, default=0, help="Max parallel workers (0=auto)")
     p_vis.add_argument("--fail-on-anomaly", action="store_true", help="Exit non-zero when verdict is VISUAL-REJECTED")
@@ -237,15 +269,44 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--emit-defect-tickets", default="", dest="emit_defect_tickets", help="Write Contract E suite.defect_ticket.v1.1 JSON")
     p_sync.add_argument("--serial", action="store_true", help="Disable parallel slide sync comparison (debug mode)")
     p_sync.add_argument("--workers", type=int, default=0, help="Max parallel workers (0=auto)")
-    p_sync.add_argument("--fail-on-anomaly", action="store_true", help="Exit non-zero when any slide diverges from its local plate")
+    p_sync.add_argument("--fail-on-anomaly", action="store_true", help="Exit non-zero when any slide diverges (default in v4.0.0)")
+    p_sync.add_argument("--no-fail-on-anomaly", action="store_true", dest="no_fail_on_anomaly", help="Return exit 0 even when status != SLIDES-SYNCED")
+    p_sync.add_argument("--contract-out", default="", dest="contract_out", help="Write triad.envelope.v1 JSON output")
     p_sync.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
 
-    p_cvc = sub.add_parser("council-visual-check", help="Run V5-V7 visual checks and emit triad.seat_receipt.v2 JSON with visual_pixel_anchor")
+    p_pptx = sub.add_parser("verify-pptx-media", help="Authoritative PPTX OOXML media sync inspector (triad.pptx_media_sync.v1)")
+    p_pptx.add_argument("pptx_path", type=str, help="Path to .pptx deck")
+    p_pptx.add_argument("--plates-dir", default="", dest="plates_dir", help="Local plates directory (or comma-separated list)")
+    p_pptx.add_argument("--max-aspect-distortion", type=float, default=0.02, dest="max_aspect_distortion")
+    p_pptx.add_argument("--max-resample-ink-diff-px", type=int, default=0, dest="max_resample_ink_diff_px")
+    p_pptx.add_argument("-o", "--output", default="", dest="output_path")
+    p_pptx.add_argument("--contract-out", default="", dest="contract_out", help="Write triad.envelope.v1 JSON output")
+    p_pptx.add_argument("--no-fail-on-anomaly", action="store_true", dest="no_fail_on_anomaly")
+    p_pptx.add_argument("--json", action="store_true")
+
+    p_align = sub.add_parser("audit-alignment", help="Audit 1.5 pt physical multi-panel alignment (canvas.json or layout JSON)")
+    p_align.add_argument("layout_path", type=str, help="Path to layout JSON or Danqing .canvas.json")
+    p_align.add_argument("--tolerance-pt", type=float, default=1.5, dest="tolerance_pt")
+    p_align.add_argument("-o", "--output", default="", dest="output_path")
+    p_align.add_argument("--contract-out", default="", dest="contract_out")
+    p_align.add_argument("--fail-on-anomaly", action="store_true")
+
+    p_pcol = sub.add_parser("audit-pdf-collisions", help="Audit exported PDF text/box/leader-line collisions via PyMuPDF")
+    p_pcol.add_argument("pdf_path", type=str, help="Path to exported .pdf figure")
+    p_pcol.add_argument("--min-overlap-pt", type=float, default=0.8, dest="min_overlap_pt")
+    p_pcol.add_argument("--extract-text", action="store_true", dest="extract_text", help="Also run untruncated PDF text extraction cascade")
+    p_pcol.add_argument("-o", "--output", default="", dest="output_path")
+    p_pcol.add_argument("--contract-out", default="", dest="contract_out")
+    p_pcol.add_argument("--fail-on-anomaly", action="store_true")
+
+    p_cvc = sub.add_parser("council-visual-check", help="Run V5-V7 visual checks and emit triad.seat_receipt.v2/v3 JSON with visual_pixel_anchor")
     p_cvc.add_argument("--input", required=True, dest="input_path", help="SVG/PNG figure file to inspect")
     p_cvc.add_argument("--seat-id", default="V5", dest="seat_id", help="Triad seat ID (V5, V6, or V7)")
     p_cvc.add_argument("--chunk-id", default="", dest="chunk_id", help="Surface manifest chunk ID")
     p_cvc.add_argument("--bound-arrows-json", default="", dest="bound_arrows_json", help="Optional JSON list of bound arrow values for BS-08 audit")
-    p_cvc.add_argument("-o", "--output", default="", dest="output_path", help="Optional triad.seat_receipt.v2 output path")
+    p_cvc.add_argument("--author-session-fp", default="", dest="author_session_fp", help="Optional author session fingerprint (enables v3 receipt)")
+    p_cvc.add_argument("--reviewer-session-fp", default="", dest="reviewer_session_fp", help="Optional reviewer session fingerprint (enables v3 receipt)")
+    p_cvc.add_argument("-o", "--output", default="", dest="output_path", help="Optional triad.seat_receipt output path")
     p_cvc.add_argument("--json", action="store_true", help="Emit JSON output")
     return parser
 
@@ -254,11 +315,29 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     ns = parser.parse_args(argv)
 
+    if getattr(ns, "contract_version", False):
+        print(json.dumps(contract_version_payload("danqing", DANQING_VERSION, DANQING_SUPPORTED_SCHEMAS), ensure_ascii=False, indent=2))
+        return 0
+    if not ns.command:
+        parser.error("a subcommand is required unless --version or --contract-version is given")
+
     if ns.command == "verify-cert":
         report = verify_fidelity_certificate(
             Path(ns.certificate),
             check_files=not bool(ns.no_file_check),
         )
+        if getattr(ns, "contract_out", ""):
+            env = build_envelope(
+                producer="danqing",
+                producer_version=DANQING_VERSION,
+                command="verify-cert",
+                ok=bool(report.get("verified")),
+                status="VERIFIED" if report.get("verified") else "FAILED",
+                exit_reason="OK" if report.get("verified") else "CERT_VERIFICATION_FAILED",
+                payload=report,
+                errors=list(report.get("errors") or []),
+            )
+            write_contract_out(ns.contract_out, env)
         if ns.json:
             print(json.dumps(report, ensure_ascii=False, indent=2))
         else:
@@ -567,6 +646,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raw_findings=list(res.get("findings") or []),
                 source_report_path=str(ns.output_path or ev_src),
             )
+        if getattr(ns, "contract_out", ""):
+            env = build_envelope(
+                producer="danqing",
+                producer_version=DANQING_VERSION,
+                command="audit-visual",
+                ok=bool(res.get("passed", False)),
+                status=str(res.get("verdict") or ("VISUAL-CLEAN" if res.get("passed") else "VISUAL-REJECTED")),
+                payload=res,
+                findings=list(res.get("findings") or []),
+            )
+            write_contract_out(ns.contract_out, env)
         print(json.dumps(res, ensure_ascii=False, indent=2))
         if ns.fail_on_anomaly and not res.get("passed", False):
             return 1
@@ -597,9 +687,109 @@ def main(argv: Sequence[str] | None = None) -> int:
             report=res,
             evidence_path=ns.slides_dir,
         )
+        if getattr(ns, "contract_out", ""):
+            env = build_envelope(
+                producer="danqing",
+                producer_version=DANQING_VERSION,
+                command="verify-slides-sync",
+                ok=str(res.get("status") or "") == "SLIDES-SYNCED",
+                status=str(res.get("status") or "SLIDES-OUT-OF-SYNC"),
+                payload=res,
+                findings=list(res.get("findings") or []),
+            )
+            write_contract_out(ns.contract_out, env)
         print(json.dumps(res, ensure_ascii=False, indent=2))
-        if ns.fail_on_anomaly and not res.get("passed", False):
+        if str(res.get("status") or "") != "SLIDES-SYNCED" and not bool(getattr(ns, "no_fail_on_anomaly", False)):
             return 1
+        return 0
+
+    if ns.command == "verify-pptx-media":
+        from .image_forensics import verify_pptx_media_sync
+
+        plates_arg = ns.plates_dir.strip() if ns.plates_dir else ""
+        plates_val = [p.strip() for p in plates_arg.split(",") if p.strip()] if ("," in plates_arg and not Path(plates_arg).exists()) else (plates_arg or None)
+        raw_res = verify_pptx_media_sync(
+            ns.pptx_path,
+            plates_val,
+            max_aspect_distortion=float(ns.max_aspect_distortion),
+            max_resample_ink_diff_px=int(ns.max_resample_ink_diff_px),
+        )
+        synced = bool(raw_res.get("passed", False))
+        # Normalized Triad v4.0.0 schema payload (`triad.pptx_media_sync.v1`)
+        res = {
+            "schema_version": TRIAD_PPTX_MEDIA_SYNC_SCHEMA,
+            "slide_count": len(raw_res.get("slide_roi_by_num") or {}),
+            **raw_res,
+            "status": "SLIDES-SYNCED" if synced else str(raw_res.get("status") or "PPTX-MEDIA-OUT-OF-SYNC"),
+        }
+        if ns.output_path:
+            out_p = Path(ns.output_path).expanduser().resolve()
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if getattr(ns, "contract_out", ""):
+            env = build_envelope(
+                producer="danqing",
+                producer_version=DANQING_VERSION,
+                command="verify-pptx-media",
+                ok=synced,
+                status=res["status"],
+                payload=res,
+                findings=list(res.get("findings") or []),
+            )
+            write_contract_out(ns.contract_out, env)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        if not synced and not bool(getattr(ns, "no_fail_on_anomaly", False)):
+            return 1
+        return 0
+
+    if ns.command == "audit-alignment":
+        from .panel_alignment_v4 import audit_panel_alignment
+
+        res = audit_panel_alignment(ns.layout_path, tolerance_pt=float(ns.tolerance_pt))
+        if ns.output_path:
+            out_p = Path(ns.output_path).expanduser().resolve()
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if getattr(ns, "contract_out", ""):
+            env = build_envelope(
+                producer="danqing",
+                producer_version=DANQING_VERSION,
+                command="audit-alignment",
+                ok=bool(res.get("passed", False)),
+                status=str(res.get("status") or "NOT AUDITABLE"),
+                payload=res,
+                findings=list(res.get("findings") or []),
+            )
+            write_contract_out(ns.contract_out, env)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        if ns.fail_on_anomaly:
+            return int(res.get("exit_code", 1 if not res.get("passed") else 0))
+        return 0
+
+    if ns.command == "audit-pdf-collisions":
+        from .pdf_collision_forensics_v4 import audit_pdf_collisions, extract_pdf_text_untruncated
+
+        res = audit_pdf_collisions(ns.pdf_path, min_overlap_pt=float(ns.min_overlap_pt))
+        if getattr(ns, "extract_text", False):
+            res["text_extraction"] = extract_pdf_text_untruncated(ns.pdf_path)
+        if ns.output_path:
+            out_p = Path(ns.output_path).expanduser().resolve()
+            out_p.parent.mkdir(parents=True, exist_ok=True)
+            out_p.write_text(json.dumps(res, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if getattr(ns, "contract_out", ""):
+            env = build_envelope(
+                producer="danqing",
+                producer_version=DANQING_VERSION,
+                command="audit-pdf-collisions",
+                ok=bool(res.get("passed", False)),
+                status=str(res.get("status") or "UNVERIFIED_ENV"),
+                payload=res,
+                findings=list(res.get("findings") or []),
+            )
+            write_contract_out(ns.contract_out, env)
+        print(json.dumps(res, ensure_ascii=False, indent=2))
+        if ns.fail_on_anomaly:
+            return int(res.get("exit_code", 1 if not res.get("passed") else 0))
         return 0
 
     if ns.command == "council-visual-check":
@@ -655,6 +845,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     }
                 )
         cid = ns.chunk_id or f"{ip.name}#BIN"
+        afp = str(getattr(ns, "author_session_fp", "") or "").strip()
+        rfp = str(getattr(ns, "reviewer_session_fp", "") or "").strip()
+        rec_schema = TRIAD_SEAT_RECEIPT_V3_SCHEMA if (afp and rfp) else TRIAD_SEAT_RECEIPT_V2_SCHEMA
         rec = build_visual_seat_receipt(
             seat_id=ns.seat_id,
             chunk_attestations=[
@@ -668,6 +861,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 }
             ],
             findings=findings_vc,
+            author_session_fp=afp,
+            reviewer_session_fp=rfp,
+            schema_version=rec_schema,
         )
         if ns.output_path:
             op = Path(ns.output_path).expanduser().resolve()

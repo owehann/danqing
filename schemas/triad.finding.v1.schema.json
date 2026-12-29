@@ -1,0 +1,85 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://triad.local/schemas/triad.finding.v1.schema.json",
+  "title": "Triad Unified Finding Contract (v1.0 / v4.0.0 extensions)",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "producer",
+    "producer_version",
+    "command",
+    "generated_at_utc",
+    "total_findings",
+    "findings"
+  ],
+  "properties": {
+    "schema_version": { "const": "triad.finding.v1" },
+    "producer": { "type": "string", "enum": ["gewu", "danqing", "wenshu"] },
+    "producer_version": { "type": "string" },
+    "contract_version": { "type": "string" },
+    "command": { "type": "string" },
+    "generated_at_utc": { "type": "string" },
+    "source_report_path": { "type": "string" },
+    "total_findings": { "type": "integer", "minimum": 0 },
+    "severity_counts": {
+      "type": "object",
+      "properties": {
+        "CRITICAL": { "type": "integer", "minimum": 0 },
+        "HIGH": { "type": "integer", "minimum": 0 },
+        "MEDIUM": { "type": "integer", "minimum": 0 },
+        "LOW": { "type": "integer", "minimum": 0 },
+        "INFO": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "tier_counts": {
+      "type": "object",
+      "properties": {
+        "TIER1_HARD_BLOCK_PROVEN": { "type": "integer", "minimum": 0 },
+        "TIER2_CONTEXTUAL_CANDIDATE_FOR_PRO_SEAT": { "type": "integer", "minimum": 0 },
+        "TIER3_VERIFIED_EXEMPTION": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "finding_id",
+          "producer",
+          "rule_code",
+          "severity",
+          "file_line",
+          "summary",
+          "evidence_quote"
+        ],
+        "properties": {
+          "finding_id": { "type": "string" },
+          "producer": { "type": "string", "enum": ["gewu", "danqing", "wenshu"] },
+          "rule_code": { "type": "string" },
+          "severity": { "type": "string", "enum": ["CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"] },
+          "evidence_tier": {
+            "type": "string",
+            "enum": [
+              "TIER1_HARD_BLOCK_PROVEN",
+              "TIER2_CONTEXTUAL_CANDIDATE_FOR_PRO_SEAT",
+              "TIER3_VERIFIED_EXEMPTION"
+            ]
+          },
+          "layer": {
+            "type": "string",
+            "enum": ["L1_CODE_STATS", "L2_TABLES_LEDGER", "L3_FIGURES", "L4_NOTES_TEXT", "L5_SLIDES_SYNC", "GOVERNANCE"]
+          },
+          "entity": { "type": "string" },
+          "polarity": { "type": "string" },
+          "file_line": { "type": "string" },
+          "summary": { "type": "string" },
+          "evidence_quote": { "type": "string" },
+          "falsification_test": { "type": "string" },
+          "exemption_ref": { "type": "string" },
+          "context_card": { "type": "object" },
+          "metadata": { "type": "object" }
+        }
+      }
+    }
+  }
+}

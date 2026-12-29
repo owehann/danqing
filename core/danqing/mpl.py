@@ -399,14 +399,14 @@ def _artist_is_bold(artist: Any) -> bool:
                 fp_fam = " ".join(str(x) for x in (fp.get_family() or [])) if hasattr(fp, "get_family") else ""
                 if re.search(r"(?i)(?:bold|semibold|demibold|demi|heavy|black|[-_]bd\b)", f"{fp_name} {fp_file} {fp_fam}"):
                     return True
-        except Exception:
+        except (AttributeError, TypeError, ValueError):
             pass
     if hasattr(artist, "get_text"):
         try:
             txt_s = str(artist.get_text() or "")
             if any(tok in txt_s for tok in ("\\mathbf{", "\\textbf{", "\\boldsymbol{", "\\bf{")):
                 return True
-        except Exception:
+        except (AttributeError, TypeError, ValueError):
             pass
     return False
 
@@ -566,7 +566,7 @@ def _is_closed_axis_aligned_rect(verts: Any, codes: Any = None) -> bool:
             if len(c_arr) == len(pts):
                 # Drop Matplotlib Path.CLOSEPOLY (79) dummy closing vertex
                 pts = pts[c_arr != 79]
-        except Exception:
+        except (AttributeError, TypeError, ValueError):
             pass
     if len(pts) < 4 or not np.all(np.isfinite(pts)):
         return False
@@ -670,7 +670,7 @@ def extract_figure_canvas_manifest(
                 tbb_ft = artist.get_window_extent(renderer)
                 fig_h_px_ft = max(1.0, float(fig.bbox.height))
                 entry_rec["y_norm"] = round(0.5 * (float(tbb_ft.y0) + float(tbb_ft.y1)) / fig_h_px_ft, 4)
-            except Exception:
+            except (AttributeError, TypeError, ValueError, RuntimeError):
                 pass
         entries.append(entry_rec)
 
@@ -877,7 +877,7 @@ def extract_figure_canvas_manifest(
                         for seg in segs:
                             try:
                                 s_arr = np.asarray(seg, dtype=np.float64)
-                            except Exception:
+                            except (TypeError, ValueError):
                                 continue
                             if s_arr.ndim != 2 or len(s_arr) != 2 or s_arr.shape[1] < 2 or not np.all(np.isfinite(s_arr)):
                                 continue
@@ -991,7 +991,7 @@ def extract_figure_canvas_manifest(
                     c_fin = c_vals[np.isfinite(c_vals)]
                     if c_fin.size > 1 and len(np.unique(np.round(c_fin, 6))) > 1:
                         has_colormapped_scatter = True
-                except Exception:
+                except (AttributeError, TypeError, ValueError):
                     pass
             fcs = coll.get_facecolors()
             ecs = coll.get_edgecolors()
@@ -1155,7 +1155,7 @@ def extract_figure_canvas_manifest(
                     rcy = 0.5 * (float(rbb.y0) + float(rbb.y1))
                     if math.isfinite(rcx) and math.isfinite(rcy):
                         display_bar_scatter_artists.append((rcx, rcy, rect_fc))
-                except Exception:
+                except (AttributeError, TypeError, ValueError, RuntimeError):
                     pass
                 rx = float(rect.get_x())
                 ry = float(rect.get_y())
@@ -1925,7 +1925,7 @@ def extract_figure_canvas_manifest(
                         continue
                     try:
                         offs = np.asarray(offs_fn(), dtype=float)
-                    except Exception:
+                    except (AttributeError, TypeError, ValueError):
                         continue
                     if offs.ndim != 2 or offs.shape[0] == 0 or offs.shape[0] > 200:
                         continue
@@ -1961,7 +1961,7 @@ def extract_figure_canvas_manifest(
                                 lh_rgba = _to_rgba_tuple(raw_c)
                                 if lh_rgba is not None:
                                     break
-                            except Exception:
+                            except (AttributeError, TypeError, ValueError):
                                 pass
                     if lh_rgba is None:
                         continue
@@ -2058,7 +2058,7 @@ def extract_figure_canvas_manifest(
                                         ),
                                     }
                                 )
-                except Exception:
+                except (AttributeError, TypeError, ValueError):
                     pass
             # (b) Sparse categorical integer-lattice scatter/bubble directory matrix (>40% empty cells on >=12-cell grid)
             def _is_num_tick(lbl_s: str) -> bool:
@@ -2085,7 +2085,7 @@ def extract_figure_canvas_manifest(
                         try:
                             offs_g = np.asarray(offs_fn_g(), dtype=float)
                             sizes_g = np.asarray(getattr(coll_g, "get_sizes", lambda: [])(), dtype=float)
-                        except Exception:
+                        except (AttributeError, TypeError, ValueError):
                             continue
                         if offs_g.ndim != 2 or offs_g.shape[0] == 0:
                             continue
@@ -2155,7 +2155,7 @@ def extract_figure_canvas_manifest(
                                 try:
                                     _pos = _tx.get_position()
                                     na_text_centers.append((float(_pos[0]), float(_pos[1])))
-                                except Exception:
+                                except (AttributeError, TypeError, ValueError, IndexError):
                                     pass
                         blank_rcells = missing_rcells
                         for p_r, rx0, ry0, rw, rh in uniform_rects:
@@ -2243,7 +2243,7 @@ def extract_figure_canvas_manifest(
                 ty_px = 0.5 * (float(tbb.y0) + float(tbb.y1))
                 tw_px = max(1.0, float(tbb.width))
                 th_px = max(1.0, float(tbb.height))
-            except Exception:
+            except (AttributeError, TypeError, ValueError, RuntimeError):
                 continue
             if math.isfinite(tx_px) and math.isfinite(ty_px):
                 ax_text_records.append(
@@ -2355,7 +2355,7 @@ def extract_figure_canvas_manifest(
                         if abs(float(_yd[0]) - _fdr05_y) <= 0.03:
                             has_fdr05_ref = True
                             break
-                except Exception:
+                except (AttributeError, TypeError, ValueError):
                     pass
             if not has_fdr05_ref and any(re.search(r"(?i)(?:fdr|q)\s*[=<≤]\s*0\.05", s) for s in ax_strings):
                 has_fdr05_ref = True
@@ -2372,7 +2372,7 @@ def extract_figure_canvas_manifest(
                         try:
                             _offs = np.asarray(_sc_v.get_offsets(), dtype=float)
                             _fcs = _sc_v.get_facecolors()
-                        except Exception:
+                        except (AttributeError, TypeError, ValueError):
                             continue
                         if _offs.ndim != 2 or _offs.shape[0] == 0 or _fcs is None or len(_fcs) == 0:
                             continue
@@ -2856,7 +2856,7 @@ def extract_figure_canvas_manifest(
                         leg_handle_rgbs.append(rgb_round)
                         lbl_h = leg_labels_m[_lh_idx] if _lh_idx < len(leg_labels_m) else ""
                         leg_handle_pairs.append((lbl_h, rgb_round, h_kind))
-                    except Exception:
+                    except (AttributeError, TypeError, ValueError, IndexError):
                         pass
             ax_legends_meta.append(
                 {
@@ -3104,7 +3104,7 @@ def extract_figure_canvas_manifest(
                     ),
                 }
             )
-    except Exception:
+    except (AttributeError, TypeError, ValueError, IndexError):
         pass
 
     # P10-3c: ZERO_ROUNDED_PVALUE_TEXT across all rendered Text artists
@@ -3428,7 +3428,7 @@ def extract_figure_canvas_manifest(
                                 ),
                             }
                         )
-                except Exception:
+                except (AttributeError, TypeError, ValueError):
                     pass
             # 2. Extreme panel aspect-ratio check on primary data axes (exclude thin colorbars/strips & polar)
             if getattr(ax, "name", "") == "polar":
@@ -3463,7 +3463,7 @@ def extract_figure_canvas_manifest(
                             ),
                         }
                     )
-    except Exception:
+    except (AttributeError, TypeError, ValueError, RuntimeError):
         pass
 
     manifest: dict[str, Any] = {
@@ -3521,6 +3521,12 @@ def extract_figure_canvas_manifest(
     anti_toy_rep = audit_anti_toy_slop(fig)
     manifest["anti_toy_slop"] = anti_toy_rep
     manifest["anti_toy_hits"] = list(anti_toy_rep.get("findings") or [])
+    from .panel_alignment_v4 import extract_matplotlib_panel_boxes
+
+    try:
+        manifest["panel_alignment_boxes"] = extract_matplotlib_panel_boxes(fig, target_width_in=target_width_in)
+    except (AttributeError, TypeError, ValueError, RuntimeError):
+        manifest["panel_alignment_boxes"] = None
     manifest["manifest_sha256"] = _canonical_manifest_sha256(manifest)
     return manifest
 

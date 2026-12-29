@@ -142,7 +142,7 @@ def _collect_font_table(
                             desc = desc_arr[0]
                             desc_basefont = _strip_subset_prefix(str(desc.get("/BaseFont", "")))
                             desc_fd = desc.get("/FontDescriptor")
-                        except Exception:
+                        except (AttributeError, KeyError, TypeError, ValueError, pikepdf.PdfError):
                             pass
                 eff_fd = fd or desc_fd
                 font_name = _strip_subset_prefix(str(eff_fd.get("/FontName", ""))) if eff_fd else ""
@@ -171,7 +171,7 @@ def _collect_font_table(
                     "is_dejavu": is_dejavu,
                     "is_symbol": is_symbol,
                 }
-            except Exception:
+            except (AttributeError, KeyError, TypeError, ValueError, pikepdf.PdfError):
                 continue
     except Exception:
         return
@@ -308,44 +308,44 @@ def _analyze_single_pdf_page(
                 try:
                     m2 = tuple(float(x) for x in operands)
                     ctm = _mul_ctm(ctm, m2)  # type: ignore[arg-type]
-                except Exception:
+                except (TypeError, ValueError):
                     pass
             elif op == "w" and len(operands) >= 1:
                 try:
                     lw = max(0.0, float(operands[0]))
-                except Exception:
+                except (TypeError, ValueError, IndexError):
                     pass
             elif op == "rg" and len(operands) == 3:
                 try:
                     fill_rgb = tuple(max(0.0, min(1.0, float(x))) for x in operands)  # type: ignore[assignment]
-                except Exception:
+                except (TypeError, ValueError):
                     pass
             elif op == "RG" and len(operands) == 3:
                 try:
                     stroke_rgb = tuple(max(0.0, min(1.0, float(x))) for x in operands)  # type: ignore[assignment]
-                except Exception:
+                except (TypeError, ValueError):
                     pass
             elif op == "g" and len(operands) == 1:
                 try:
                     gv = max(0.0, min(1.0, float(operands[0])))
                     fill_rgb = (gv, gv, gv)
-                except Exception:
+                except (TypeError, ValueError, IndexError):
                     pass
             elif op == "G" and len(operands) == 1:
                 try:
                     gv = max(0.0, min(1.0, float(operands[0])))
                     stroke_rgb = (gv, gv, gv)
-                except Exception:
+                except (TypeError, ValueError, IndexError):
                     pass
             elif op == "k" and len(operands) == 4:
                 try:
                     fill_rgb = _cmyk_to_rgb01(*(float(x) for x in operands))
-                except Exception:
+                except (TypeError, ValueError):
                     pass
             elif op == "K" and len(operands) == 4:
                 try:
                     stroke_rgb = _cmyk_to_rgb01(*(float(x) for x in operands))
-                except Exception:
+                except (TypeError, ValueError):
                     pass
             elif op in ("sc", "scn"):
                 nums = [float(x) for x in operands if isinstance(x, (int, float, decimal.Decimal))]
@@ -361,17 +361,17 @@ def _analyze_single_pdf_page(
                     x, y, rw, rh = (float(v) for v in operands)
                     sc = _ctm_scale(ctm)
                     rect_areas.append(abs(rw * rh) * (sc * sc))
-                except Exception:
+                except (TypeError, ValueError):
                     pass
             elif op in ("m", "l") and len(operands) == 2:
                 try:
                     path_pts.append((float(operands[0]), float(operands[1])))
-                except Exception:
+                except (TypeError, ValueError, IndexError):
                     pass
             elif op == "c" and len(operands) == 6:
                 try:
                     path_pts.append((float(operands[4]), float(operands[5])))
-                except Exception:
+                except (TypeError, ValueError, IndexError):
                     pass
             elif op in ("S", "s", "B", "B*", "b", "b*", "f", "F", "f*"):
                 vector_ops += 1
@@ -446,7 +446,7 @@ def _analyze_single_pdf_page(
                         if fm and len(fm) == 6:
                             form_ctm = _mul_ctm(ctm, tuple(float(v) for v in fm))  # type: ignore[arg-type]
                         _walk_stream(xo, xo.get("/Resources") or resources, form_ctm, depth + 1)
-                except Exception:
+                except (AttributeError, KeyError, TypeError, ValueError, pikepdf.PdfError):
                     pass
 
     _walk_stream(page, page.obj.get("/Resources"), (1.0, 0.0, 0.0, 1.0, 0.0, 0.0), 0)
@@ -623,7 +623,7 @@ def load_journal_vector_prior(profile: str = "nature") -> dict[str, Any]:
     if p.exists():
         try:
             return json.loads(p.read_text(encoding="utf-8"))
-        except Exception:
+        except (OSError, json.JSONDecodeError, ValueError):
             pass
     return dict(_FALLBACK_PRIOR, profile=key)
 

@@ -57,8 +57,8 @@ def _build_pptx_with_plate(out_pptx: Path, png_bytes: bytes, *, x_in: float, y_i
 
 
 def test_version_and_agents_budget_v361() -> None:
-    assert danqing.__version__ == "3.7.0"
-    assert json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "3.7.0"
+    assert danqing.__version__ == "4.0.0"
+    assert json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "4.0.0"
     assert (REPO_ROOT / "rules" / "AGENTS.md").stat().st_size <= 3500
 
 
