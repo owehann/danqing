@@ -27,6 +27,7 @@ from .visual_hygiene import (
     check_figure_collisions,
     check_publication_nomenclature,
     check_species_symbol_coherence,
+    detect_leader_line_crossings,
 )
 from .visual_kb import load_entity_color_registry
 
@@ -690,6 +691,7 @@ def extract_figure_canvas_manifest(
     semantic_polarity_hits: list[dict[str, Any]] = []
     main_axes_records: list[dict[str, Any]] = []
     axes_color_meta: list[dict[str, Any]] = []
+    leader_line_segments: list[dict[str, Any]] = []
 
     # P11-8b: Figure-level patch border clipping
     fig_bg_patch = getattr(fig, "patch", None)
@@ -748,6 +750,54 @@ def extract_figure_canvas_manifest(
         is_zoom = bool(getattr(ax, "_danqing_zoom_inset", False))
         if not ax.get_visible() or is_cbar or is_zoom:
             continue
+
+        # v4.0.5: Record finite annotation arrow/leader-line segments (xy -> xytext in display px)
+        from matplotlib.text import Annotation as _MplAnnotation  # noqa: PLC0415
+
+        for t_idx, t_art in enumerate(getattr(ax, "texts", []) or []):
+            if not isinstance(t_art, _MplAnnotation) or not t_art.get_visible():
+                continue
+            if getattr(t_art, "arrowprops", None) is None:
+                continue
+            ap = getattr(t_art, "arrow_patch", None)
+            if ap is not None and not ap.get_visible():
+                continue
+            xy_disp: tuple[float, float] | None = None
+            xyt_disp: tuple[float, float] | None = None
+            try:
+                p_xy = t_art._get_xy(renderer, t_art.xy, t_art.xycoords)
+                p_xyt = t_art._get_xy(renderer, t_art.xyann, t_art.anncoords)
+                if p_xy is not None and p_xyt is not None:
+                    xy_disp = (float(p_xy[0]), float(p_xy[1]))
+                    xyt_disp = (float(p_xyt[0]), float(p_xyt[1]))
+            except (AttributeError, TypeError, ValueError, RuntimeError):
+                xy_disp = None
+                xyt_disp = None
+            if (xy_disp is None or xyt_disp is None) and ap is not None:
+                try:
+                    pos_ab = getattr(ap, "_posA_posB", None)
+                    if pos_ab is not None and len(pos_ab) == 2:
+                        xyt_disp = (float(pos_ab[0][0]), float(pos_ab[0][1]))
+                        xy_disp = (float(pos_ab[1][0]), float(pos_ab[1][1]))
+                except (AttributeError, TypeError, ValueError, IndexError):
+                    xy_disp = None
+                    xyt_disp = None
+            if (
+                xy_disp is not None
+                and xyt_disp is not None
+                and all(math.isfinite(v) for v in (*xy_disp, *xyt_disp))
+                and math.hypot(xyt_disp[0] - xy_disp[0], xyt_disp[1] - xy_disp[1]) >= 1.0
+            ):
+                ann_lbl = str(t_art.get_text() or "").strip().replace("\n", " ")[:32]
+                leader_line_segments.append(
+                    {
+                        "ax_index": ax_index,
+                        "artist_index": t_idx,
+                        "label": ann_lbl or f"ann[{t_idx}]",
+                        "xy_px": [round(xy_disp[0], 2), round(xy_disp[1], 2)],
+                        "xytext_px": [round(xyt_disp[0], 2), round(xyt_disp[1], 2)],
+                    }
+                )
 
         ax_strings: list[str] = []
         ax_header_legend_strings: list[str] = []
@@ -3278,6 +3328,7 @@ def extract_figure_canvas_manifest(
         combined_context=True,
     )
     collision_report = check_figure_collisions(fig, min_pad_px=min_pad_px)
+    leader_line_crossing_hits = detect_leader_line_crossings(leader_line_segments, endpoint_tol_px=3.0)
     nomenclature_report = (
         check_publication_nomenclature(
             canvas_strings,
@@ -3486,6 +3537,8 @@ def extract_figure_canvas_manifest(
         "internal_jargon_hits": internal_jargon_hits,
         "species_ortholog_hits": species_ortholog_hits,
         "collision_report": collision_report,
+        "leader_line_segments": leader_line_segments,
+        "leader_line_crossing_hits": leader_line_crossing_hits,
         "axes_geometries": axes_geometries,
         "panel_layout": panel_layout,
         "axes_centers": axes_centers,
@@ -3659,6 +3712,7 @@ def savefig_verified(
             "aspect_ratio_hits",
             "render_probe_hits",
             "anti_toy_hits",
+            "leader_line_crossing_hits",
         ):
             for p10_hit in manifest.get(hit_key) or []:
                 blocking_errors.append(

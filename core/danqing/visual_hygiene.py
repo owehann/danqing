@@ -3583,6 +3583,92 @@ def _check_canvas_overflow_artists(
     return hits, aspect_drift_pct
 
 
+def detect_leader_line_crossings(
+    segments: Sequence[dict[str, Any]],
+    *,
+    endpoint_tol_px: float = 3.0,
+) -> list[dict[str, Any]]:
+    """v4.0.5: Pure-geometry check for strictly interior annotation/leader-line crossings within the same Axes.
+
+    Ignores shared-origin fan-outs or meeting vertices within ``<= endpoint_tol_px`` at endpoints.
+    """
+    valid: list[tuple[int, str, tuple[float, float], tuple[float, float]]] = []
+    for idx, seg in enumerate(segments or ()):
+        if not isinstance(seg, dict):
+            continue
+        xy = seg.get("xy_px")
+        xyt = seg.get("xytext_px")
+        if not (isinstance(xy, (list, tuple)) and len(xy) == 2 and isinstance(xyt, (list, tuple)) and len(xyt) == 2):
+            continue
+        try:
+            p0 = (float(xy[0]), float(xy[1]))
+            p1 = (float(xyt[0]), float(xyt[1]))
+        except (TypeError, ValueError):
+            continue
+        if not (all(math.isfinite(v) for v in (*p0, *p1))):
+            continue
+        if math.hypot(p1[0] - p0[0], p1[1] - p0[1]) < 1.0:
+            continue
+        ax_idx = int(seg.get("ax_index", 0) or 0)
+        lbl = str(seg.get("label") or f"ann[{seg.get('artist_index', idx)}]").strip()
+        if not lbl:
+            lbl = f"ann[{seg.get('artist_index', idx)}]"
+        valid.append((ax_idx, f"ax[{ax_idx}].{lbl}", p0, p1))
+
+    tol = max(0.0, float(endpoint_tol_px))
+    findings: list[dict[str, Any]] = []
+    for i in range(len(valid)):
+        ax1, n1, p1, p2 = valid[i]
+        rx, ry = p2[0] - p1[0], p2[1] - p1[1]
+        for j in range(i + 1, len(valid)):
+            ax2, n2, q1, q2 = valid[j]
+            if ax1 != ax2:
+                continue
+            # Ignore shared-origin fan-outs or meeting vertices within endpoint tolerance
+            if (
+                math.hypot(p1[0] - q1[0], p1[1] - q1[1]) <= tol
+                or math.hypot(p1[0] - q2[0], p1[1] - q2[1]) <= tol
+                or math.hypot(p2[0] - q1[0], p2[1] - q1[1]) <= tol
+                or math.hypot(p2[0] - q2[0], p2[1] - q2[1]) <= tol
+            ):
+                continue
+            sx, sy = q2[0] - q1[0], q2[1] - q1[1]
+            denom = rx * sy - ry * sx
+            if abs(denom) <= 1e-9:
+                continue
+            qpx, qpy = q1[0] - p1[0], q1[1] - p1[1]
+            t = (qpx * sy - qpy * sx) / denom
+            u = (qpx * ry - qpy * rx) / denom
+            if not (0.0 < t < 1.0 and 0.0 < u < 1.0):
+                continue
+            ix = p1[0] + t * rx
+            iy = p1[1] + t * ry
+            if min(
+                math.hypot(ix - p1[0], iy - p1[1]),
+                math.hypot(ix - p2[0], iy - p2[1]),
+                math.hypot(ix - q1[0], iy - q1[1]),
+                math.hypot(ix - q2[0], iy - q2[1]),
+            ) <= tol:
+                continue
+            findings.append(
+                {
+                    "rule_code": "LEADER_LINE_CROSSING_DETECTED",
+                    "severity": "HIGH",
+                    "evidence_tier": "TIER2_CONTEXTUAL_CANDIDATE_FOR_PRO_SEAT",
+                    "ax_index": ax1,
+                    "line": 1,
+                    "a": n1,
+                    "b": n2,
+                    "intersection_px": [round(ix, 2), round(iy, 2)],
+                    "detail": (
+                        f"Axes[{ax1}] annotation leader lines {n1} and {n2} cross strictly "
+                        f"at display px ({ix:.1f}, {iy:.1f})."
+                    ),
+                }
+            )
+    return findings
+
+
 def check_figure_collisions(fig: Any, min_pad_px: float = 2.0) -> dict[str, Any]:
     """Deterministically detect artist overlaps, reference-line/bracket strikes, and patch border clips.
 
@@ -5345,7 +5431,7 @@ def audit_visual_bundle(
                         )
                         break
 
-    # v4.0.0: Multi-panel 1.5 pt alignment audit across multi-axes `.canvas.json` manifests
+    # v4.0.0: Multi-panel 1.5 pt alignment audit + v4.0.5 leader-line crossing audit across `.canvas.json` manifests
     alignment_reports: list[dict[str, Any]] = []
     if _fdirs_audit:
         from .panel_alignment_v4 import audit_panel_alignment
@@ -5355,7 +5441,23 @@ def audit_visual_bundle(
                 cj_data = json.loads(cj_p.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError, ValueError):
                 continue
-            if not isinstance(cj_data, dict) or len(cj_data.get("axes_geometries") or []) < 2:
+            if not isinstance(cj_data, dict):
+                continue
+            ll_segs = cj_data.get("leader_line_segments") or []
+            if ll_segs:
+                for lc_hit in detect_leader_line_crossings(ll_segs, endpoint_tol_px=3.0):
+                    all_findings.append(
+                        {
+                            "rule_code": lc_hit["rule_code"],
+                            "severity": lc_hit["severity"],
+                            "evidence_tier": lc_hit["evidence_tier"],
+                            "line": 1,
+                            "file": str(cj_data.get("output_file") or cj_p.name),
+                            "intersection_px": lc_hit["intersection_px"],
+                            "detail": lc_hit["detail"],
+                        }
+                    )
+            if len(cj_data.get("axes_geometries") or []) < 2:
                 continue
             al_rep = audit_panel_alignment(cj_data, tolerance_pt=1.5)
             if al_rep.get("status") != "NOT AUDITABLE":
