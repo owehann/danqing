@@ -53,10 +53,10 @@ def _make_reference_png_bytes(accent_rgb: tuple[int, int, int], second_rgb: tupl
 
 def test_p13_version_exports_rules_and_exact_13_cli_subcommands() -> None:
     repo_root = Path(__file__).resolve().parents[1]
-    assert danqing.__version__ == "4.0.3"
-    assert json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))["version"] == "4.0.3"
-    assert 'version = "4.0.3"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version: "4.0.3"' in (repo_root / "CITATION.cff").read_text(encoding="utf-8")
+    assert danqing.__version__ == "4.0.4"
+    assert json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))["version"] == "4.0.4"
+    assert 'version = "4.0.4"' in (repo_root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version: "4.0.4"' in (repo_root / "CITATION.cff").read_text(encoding="utf-8")
 
     # Re-exports on danqing and danqing.schematic_engine
     for sym in (

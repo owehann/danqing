@@ -972,6 +972,17 @@ def _strip_slide_footer_band(rgb: np.ndarray) -> np.ndarray:
     return rgb[: int(h * 0.925)]
 
 
+def _luminance_grad_mag(lum: np.ndarray) -> np.ndarray:
+    """Compute central-difference luminance gradient magnitude (in [0, 255] intensity units per px)."""
+    gy = np.zeros_like(lum, dtype=np.float64)
+    gx = np.zeros_like(lum, dtype=np.float64)
+    if lum.shape[0] >= 3:
+        gy[1:-1, :] = 0.5 * (lum[2:, :] - lum[:-2, :])
+    if lum.shape[1] >= 3:
+        gx[:, 1:-1] = 0.5 * (lum[:, 2:] - lum[:, :-2])
+    return np.hypot(gx, gy)
+
+
 def _shift_invariant_ink_diff(
     slide_rgb: np.ndarray,
     plate_rgb: np.ndarray,
@@ -979,6 +990,8 @@ def _shift_invariant_ink_diff(
     ink_thresh: float = 200.0,
     tol_thresh: float = 235.0,
     dilate_px: int = 3,
+    grad_thresh: float = 20.0,
+    grad_dilate_px: int = 2,
     skip_footer_strip: bool = False,
 ) -> dict[str, int]:
     """Compute shift-invariant morphological ink diff between a slide render and its local plate."""
@@ -1032,10 +1045,19 @@ def _shift_invariant_ink_diff(
 
     struct_only_s = int((s_ink & ~p_tol).sum())
     struct_only_p = int((p_ink & ~s_tol).sum())
-    # v4.0.3 chromatic-swap sentinel: tighten erosion to iterations=3 to strip server-side AA edge pixels
-    # (1600x900 Google Slides thumbnails), and keep chroma_swap_px cleanly separated from structural ink diff.
+    # v4.0.4 chromatic-swap sentinel: tighten erosion to iterations=3 AND exclude dilated
+    # high-luminance-gradient transition zones (|grad(Y)| > grad_thresh on EITHER plate or slide)
+    # so white/dark glyphs inside solid colored heatmap tiles or pills never trip AA chroma noise,
+    # while true flat solid-color interior hue/chroma swaps still fail closed.
     chroma_swap_px = 0
     shared_interior = binary_erosion(s_ink & p_ink, iterations=3)
+    if shared_interior.any() and float(grad_thresh) > 0.0:
+        g_p = _luminance_grad_mag(pg_c)
+        g_s = _luminance_grad_mag(sg_c)
+        aa_edge_zone = (g_p > float(grad_thresh)) | (g_s > float(grad_thresh))
+        if int(grad_dilate_px) > 0 and aa_edge_zone.any():
+            aa_edge_zone = binary_dilation(aa_edge_zone, iterations=int(grad_dilate_px))
+        shared_interior = shared_interior & ~aa_edge_zone
     if shared_interior.any():
         max_ch_diff = np.abs(sf - pres).max(axis=-1)
         chroma_swap_px = int((shared_interior & (max_ch_diff > 60.0)).sum())
@@ -1463,6 +1485,8 @@ def verify_slides_sync(
     tol_thresh: float = 235.0,
     max_ink_diff_px: int = 0,
     max_chroma_swap_px: int = 25,
+    grad_thresh: float = 20.0,
+    grad_dilate_px: int = 2,
     serial: bool = False,
     max_workers: int | None = None,
 ) -> dict[str, Any]:
@@ -1581,6 +1605,8 @@ def verify_slides_sync(
             ink_thresh=ink_thresh,
             tol_thresh=tol_thresh,
             dilate_px=dilate_px,
+            grad_thresh=grad_thresh,
+            grad_dilate_px=grad_dilate_px,
             skip_footer_strip=used_pptx_roi,
         )
         rec = {
@@ -1662,6 +1688,8 @@ def verify_slides_sync(
         "max_observed_ink_diff_px": max_obs_diff,
         "max_chroma_swap_px": int(max_chroma_swap_px),
         "max_observed_chroma_swap_px": max_obs_chroma,
+        "grad_thresh": float(grad_thresh),
+        "grad_dilate_px": int(grad_dilate_px),
         "comparisons": comparisons,
         "total_findings": len(findings),
         "findings": findings,
