@@ -128,8 +128,14 @@ def draw_ci_whisker(
     capsize_f = _require_finite(capsize, "capsize")
     capthick_f = _require_finite(capthick, "capthick")
     lw_f = _require_finite(lw, "lw")
+    if lw_f <= 0.0:
+        raise ValueError(f"draw_ci_whisker requires lw > 0, got {lw_f!r}.")
     ms_f = _require_finite(markersize, "markersize")
+    if ms_f <= 0.0:
+        raise ValueError(f"draw_ci_whisker requires markersize > 0, got {ms_f!r}.")
     mew_f = _require_finite(mew, "mew")
+    if mew_f < 0.0:
+        raise ValueError(f"draw_ci_whisker requires mew >= 0, got {mew_f!r}.")
     zorder_f = _require_finite(zorder, "zorder")
     if orient == "h":
         _check_log_axis_pos(ax, lo_f, pos_f, "draw_ci_whisker")
@@ -192,9 +198,14 @@ class _AdaptiveTransitionArrow(mpatches.FancyArrowPatch):
         base_mutation_scale: float = 8.0,
         **kwargs: Any,
     ) -> None:
-        self._base_shrink_a = float(base_shrink_a)
-        self._base_shrink_b = float(base_shrink_b)
-        self._base_mutation_scale = float(base_mutation_scale)
+        self._base_shrink_a = _require_finite(base_shrink_a, "base_shrink_a")
+        self._base_shrink_b = _require_finite(base_shrink_b, "base_shrink_b")
+        self._base_mutation_scale = _require_finite(base_mutation_scale, "base_mutation_scale")
+        if self._base_shrink_a < 0.0 or self._base_shrink_b < 0.0 or self._base_mutation_scale < 0.0:
+            raise ValueError(
+                f"Adaptive arrow geometry parameters must be >= 0 "
+                f"(shrinkA={self._base_shrink_a}, shrinkB={self._base_shrink_b}, mutation_scale={self._base_mutation_scale})."
+            )
         kwargs.setdefault("arrowstyle", "-|>,head_length=0.45,head_width=0.28")
         kwargs["shrinkA"] = self._base_shrink_a
         kwargs["shrinkB"] = self._base_shrink_b

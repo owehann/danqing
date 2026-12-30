@@ -1125,8 +1125,11 @@ def check_transition_arrow_inverted_or_collapsed(scene: Mapping[str, Any]) -> Li
                 continue
             if str(ar.get("role") or "") != "transition_arrow" and not str(ar.get("gid") or "").startswith("dq:transition_arrow"):
                 continue
-            if bool(ar.get("shaft_inverted_or_collapsed")) or bool(ar.get("shaft_check_error")):
+            missing_verif = ("shaft_inverted_or_collapsed" not in ar) or (ar.get("shaft_inverted_or_collapsed") is not False)
+            if missing_verif or bool(ar.get("shaft_check_error")):
                 err_txt = str(ar.get("shaft_check_error") or "").strip()
+                if not err_txt and "shaft_inverted_or_collapsed" not in ar:
+                    err_txt = "MISSING_SHAFT_VERIFICATION"
                 err_clause = f", shaft_check_error={err_txt!r}" if err_txt else ""
                 hit_obj: Dict[str, Any] = {
                     "rule_code": "TRANSITION_ARROW_INVERTED_OR_COLLAPSED",
@@ -1138,7 +1141,7 @@ def check_transition_arrow_inverted_or_collapsed(scene: Mapping[str, Any]) -> Li
                     "arrow_index": a_i,
                     "rendered_length_pt": ar.get("rendered_length_pt"),
                     "detail": (
-                        f"Axes[{ax_idx}] transition arrow[{a_i}] shaft collapsed or inverted "
+                        f"Axes[{ax_idx}] transition arrow[{a_i}] shaft collapsed, inverted, or unverified "
                         f"(rendered_length_pt={ar.get('rendered_length_pt')}{err_clause})."
                     ),
                 }

@@ -1550,9 +1550,15 @@ def extract_scene_graph_v1(
                     }
                 )
             if isinstance(p, (FancyArrowPatch, ConnectionPatch)):
+                p_gid = ""
+                p_role = ""
+                p_dq_role = ""
                 try:
-                    p_is_ldr, p_dq_role = _parse_dq_gid_role(p)
                     p_gid = str(p.get_gid() or "").strip()
+                    p_role = str(getattr(p, "_danqing_role", "") or "").strip()
+                    p_is_ldr, p_dq_role = _parse_dq_gid_role(p)
+                    if p_dq_role:
+                        p_role = p_dq_role
                     tr_p = p.get_transform()
                     if hasattr(p, "_posA_posB") and p._posA_posB is not None:
                         pA, pB = p._posA_posB
@@ -1565,74 +1571,139 @@ def extract_scene_graph_v1(
                             sp_disp = tr_p.transform(path_verts_p[0])
                             ep_disp = tr_p.transform(path_verts_p[-1])
                         else:
+                            if isinstance(p, FancyArrowPatch) and (p_role == "transition_arrow" or p_gid.startswith("dq:transition_arrow")):
+                                arrows.append({
+                                    "role": "transition_arrow",
+                                    "gid": p_gid,
+                                    "rendered_length_pt": None,
+                                    "shaft_cos": None,
+                                    "shaft_check_error": "EMPTY_DISPLAY_PATH",
+                                    "shaft_inverted_or_collapsed": True,
+                                })
                             continue
+                    sp_x, sp_y = float(sp_disp[0]), float(sp_disp[1])
+                    ep_x, ep_y = float(ep_disp[0]), float(ep_disp[1])
+                    disp_finite = math.isfinite(sp_x) and math.isfinite(sp_y) and math.isfinite(ep_x) and math.isfinite(ep_y)
                     a_col_p, a_ca_p = _rgba_to_hex(p.get_edgecolor())
                     eff_ap_p = _eff_artist_alpha(p, a_ca_p)
                     ar_entry: Dict[str, Any] = {
-                        "start_pt": [round(float(sp_disp[0]) * px_to_pt, 2), round(float(sp_disp[1]) * px_to_pt, 2)],
-                        "end_pt": [round(float(ep_disp[0]) * px_to_pt, 2), round(float(ep_disp[1]) * px_to_pt, 2)],
+                        "start_pt": [round(sp_x * px_to_pt, 2), round(sp_y * px_to_pt, 2)] if disp_finite else None,
+                        "end_pt": [round(ep_x * px_to_pt, 2), round(ep_y * px_to_pt, 2)] if disp_finite else None,
                         "label": lbl,
                         "color_hex": a_col_p,
                         "alpha": round(eff_ap_p, 3),
                         "zorder": round(float(p.get_zorder() or 0.0), 2),
                         "gid": p_gid,
-                        "role": p_dq_role or ("leader" if p_is_ldr else "arrow"),
+                        "role": p_role or ("leader" if p_is_ldr else "arrow"),
                         "is_leader": bool(p_is_ldr),
                     }
                     # Check shaft inversion / collapse for FancyArrowPatch transitions using rendered post-shrink path + shrink bounds
-                    if isinstance(p, FancyArrowPatch) and (p_dq_role == "transition_arrow" or p_gid.startswith("dq:transition_arrow")):
-                        ux = float(ep_disp[0]) - float(sp_disp[0])
-                        uy = float(ep_disp[1]) - float(sp_disp[1])
+                    if isinstance(p, FancyArrowPatch) and (p_role == "transition_arrow" or p_gid.startswith("dq:transition_arrow")):
+                        ux = ep_x - sp_x
+                        uy = ep_y - sp_y
                         fig_dpi = float(getattr(fig, "dpi", 72.0) or 72.0)
-                        raw_dist_pt = math.hypot(ux, uy) * (72.0 / max(fig_dpi, 1.0))
+                        raw_dist_pt = math.hypot(ux, uy) * (72.0 / max(fig_dpi, 1.0)) if disp_finite else float("nan")
                         shrink_sum_pt = float(getattr(p, "shrinkA", 0.0) or 0.0) + float(getattr(p, "shrinkB", 0.0) or 0.0)
-                        shrink_exceeds = (raw_dist_pt <= 1e-6) or (shrink_sum_pt >= 0.85 * raw_dist_pt)
-                        ar_entry["span_pt"] = round(raw_dist_pt, 3)
-                        ar_entry["shrink_sum_pt"] = round(shrink_sum_pt, 3)
-                        try:
-                            path_fn = getattr(p, "_get_path_in_displaycoord", None) or getattr(p, "get_path_in_displaycoord", None)
-                            if path_fn is None:
-                                raise AttributeError("FancyArrowPatch missing _get_path_in_displaycoord")
-                            res_disp = path_fn()
-                            dp_obj = res_disp[0] if isinstance(res_disp, tuple) else res_disp
-                            # Matplotlib 3.x returns (list[Path], list[bool]) where subpath[0] is the shaft.
-                            if isinstance(dp_obj, (list, tuple)):
-                                shaft_path = dp_obj[0] if dp_obj else None
-                            else:
-                                shaft_path = dp_obj
-                            dv = shaft_path.vertices if shaft_path is not None else None
-                            if dv is not None and len(dv) >= 2:
-                                rx = float(dv[-1][0]) - float(dv[0][0])
-                                ry = float(dv[-1][1]) - float(dv[0][1])
-                                r_len_pt = math.hypot(rx, ry) * px_to_pt
-                                dot = ux * rx + uy * ry
-                                u_norm = math.hypot(ux, uy)
-                                r_norm = math.hypot(rx, ry)
-                                cos_val = (dot / (u_norm * r_norm)) if (u_norm > 1e-9 and r_norm > 1e-9) else -1.0
-                                # Verify no intermediate Bezier segment reversal across all consecutive segments
-                                sub_inverted = False
-                                for k in range(len(dv) - 1):
-                                    skx = float(dv[k + 1][0]) - float(dv[k][0])
-                                    sky = float(dv[k + 1][1]) - float(dv[k][1])
-                                    if (ux * skx + uy * sky) < -1e-6:
-                                        sub_inverted = True
-                                        break
-                                ar_entry["rendered_length_pt"] = round(r_len_pt, 3)
-                                ar_entry["shaft_cos"] = round(cos_val, 4)
-                                ar_entry["shaft_inverted_or_collapsed"] = bool(
-                                    shrink_exceeds or sub_inverted or (r_len_pt < 0.5) or (dot < -1e-6)
-                                )
-                            else:
-                                ar_entry["shaft_check_error"] = "EMPTY_DISPLAY_PATH"
-                                ar_entry["shaft_inverted_or_collapsed"] = True
-                        except (AttributeError, TypeError, ValueError, RuntimeError) as exc_ar:
-                            ar_entry["shaft_check_error"] = str(exc_ar)
+                        if not (disp_finite and math.isfinite(raw_dist_pt) and math.isfinite(shrink_sum_pt)):
+                            ar_entry["span_pt"] = None
+                            ar_entry["shrink_sum_pt"] = None
+                            ar_entry["rendered_length_pt"] = None
+                            ar_entry["shaft_cos"] = None
+                            ar_entry["shaft_check_error"] = "NON_FINITE_COORDS"
                             ar_entry["shaft_inverted_or_collapsed"] = True
+                        else:
+                            shrink_exceeds = (raw_dist_pt <= 1e-6) or (shrink_sum_pt >= 0.85 * raw_dist_pt)
+                            ar_entry["span_pt"] = round(raw_dist_pt, 3)
+                            ar_entry["shrink_sum_pt"] = round(shrink_sum_pt, 3)
+                            try:
+                                path_fn = getattr(p, "_get_path_in_displaycoord", None) or getattr(p, "get_path_in_displaycoord", None)
+                                if path_fn is None:
+                                    raise AttributeError("FancyArrowPatch missing _get_path_in_displaycoord")
+                                res_disp = path_fn()
+                                dp_obj = res_disp[0] if isinstance(res_disp, tuple) else res_disp
+                                # Matplotlib 3.x returns (list[Path], list[bool]) where subpath[0] is the shaft.
+                                if isinstance(dp_obj, (list, tuple)):
+                                    shaft_path = dp_obj[0] if dp_obj else None
+                                else:
+                                    shaft_path = dp_obj
+                                dv = shaft_path.vertices if shaft_path is not None else None
+                                if dv is not None and len(dv) >= 2:
+                                    rx = float(dv[-1][0]) - float(dv[0][0])
+                                    ry = float(dv[-1][1]) - float(dv[0][1])
+                                    r_len_pt = math.hypot(rx, ry) * px_to_pt
+                                    dot = ux * rx + uy * ry
+                                    u_norm = math.hypot(ux, uy)
+                                    r_norm = math.hypot(rx, ry)
+                                    cos_val = (dot / (u_norm * r_norm)) if (u_norm > 1e-9 and r_norm > 1e-9) else -1.0
+                                    coords_finite = (
+                                        math.isfinite(r_len_pt)
+                                        and math.isfinite(dot)
+                                        and math.isfinite(cos_val)
+                                    )
+                                    sub_inverted = False
+                                    for k in range(len(dv) - 1):
+                                        kx0, ky0 = float(dv[k][0]), float(dv[k][1])
+                                        kx1, ky1 = float(dv[k + 1][0]), float(dv[k + 1][1])
+                                        skx = kx1 - kx0
+                                        sky = ky1 - ky0
+                                        if not (
+                                            math.isfinite(kx0)
+                                            and math.isfinite(ky0)
+                                            and math.isfinite(kx1)
+                                            and math.isfinite(ky1)
+                                            and math.isfinite(skx)
+                                            and math.isfinite(sky)
+                                        ):
+                                            coords_finite = False
+                                            break
+                                        if (ux * skx + uy * sky) < -1e-6:
+                                            sub_inverted = True
+                                            break
+                                    if not coords_finite:
+                                        ar_entry["rendered_length_pt"] = None
+                                        ar_entry["shaft_cos"] = None
+                                        ar_entry["shaft_check_error"] = "NON_FINITE_COORDS"
+                                        ar_entry["shaft_inverted_or_collapsed"] = True
+                                    else:
+                                        ar_entry["rendered_length_pt"] = round(r_len_pt, 3)
+                                        ar_entry["shaft_cos"] = round(cos_val, 4)
+                                        ar_entry["shaft_inverted_or_collapsed"] = bool(
+                                            shrink_exceeds or sub_inverted or (r_len_pt < 0.5) or (dot < -1e-6)
+                                        )
+                                else:
+                                    ar_entry["rendered_length_pt"] = None
+                                    ar_entry["shaft_cos"] = None
+                                    ar_entry["shaft_check_error"] = "EMPTY_DISPLAY_PATH"
+                                    ar_entry["shaft_inverted_or_collapsed"] = True
+                            except (AttributeError, TypeError, ValueError, RuntimeError) as exc_ar:
+                                ar_entry["rendered_length_pt"] = None
+                                ar_entry["shaft_cos"] = None
+                                ar_entry["shaft_check_error"] = str(exc_ar)
+                                ar_entry["shaft_inverted_or_collapsed"] = True
                     arrows.append(ar_entry)
                 except (RuntimeError, ValueError, TypeError, IndexError) as exc_outer_ar:
+                    if not p_gid:
+                        try:
+                            p_gid = str(p.get_gid() or "").strip()
+                        except (AttributeError, TypeError):
+                            p_gid = ""
+                    if not p_role:
+                        try:
+                            p_role = str(getattr(p, "_danqing_role", "") or "").strip()
+                        except (AttributeError, TypeError):
+                            p_role = ""
                     sys.stderr.write(
                         f"[danqing.scene_graph_v5] arrow extraction failed (gid={p_gid!r}): {exc_outer_ar}\n"
                     )
+                    if p_role == "transition_arrow" or p_dq_role == "transition_arrow" or p_gid.startswith("dq:transition_arrow"):
+                        arrows.append({
+                            "role": "transition_arrow",
+                            "gid": p_gid,
+                            "rendered_length_pt": None,
+                            "shaft_cos": None,
+                            "shaft_check_error": str(exc_outer_ar),
+                            "shaft_inverted_or_collapsed": True,
+                        })
             elif isinstance(p, (FancyBboxPatch, Rectangle, Polygon)):
                 try:
                     pbb = p.get_window_extent(renderer=renderer)
