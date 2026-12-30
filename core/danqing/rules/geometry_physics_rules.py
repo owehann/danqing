@@ -1847,15 +1847,32 @@ def check_legend_hatch_fill_parity_mismatch(scene: Mapping[str, Any]) -> List[Di
                         ),
                     })
 
-    # [v5.8.0 / V7 P1-2]: Reverse direction — legend handle for an explicit marker shape ('h','^','D','s','v','*')
-    # with empty hatch='' when ALL matching (marker, fc, ec) plotted data_artist_styles (incl. label=='') carry hatch!
+    # [v5.8.0 / V7 P1-2; v5.9.0 / V4 P2-8]: Reverse direction — check BOTH axes legends and figure_legends;
+    # flag explicit marker shape ('h','^','D','s','v','*') with empty hatch='' when ANY matching
+    # (marker, fc, ec) plotted data_artist_styles (incl. label=='') carries hatch AND no sibling
+    # legend handle with the same (marker, fc, ec) accounts for that hatch (keeps intentional mixed-status legends clean!).
     _EXP_MK_HATCH = frozenset({"h", "^", "d", "s", "v", "*"})
+    fig_das_all: List[Mapping[str, Any]] = []
     for ax in scene.get("axes") or []:
-        ax_idx = int(ax.get("axes_index") or 0)
-        das = list(ax.get("data_artist_styles") or [])
-        if not das:
-            continue
-        for lh in ax.get("legend_handles") or []:
+        fig_das_all.extend(ax.get("data_artist_styles") or [])
+    rev_sources: List[Tuple[int, List[Mapping[str, Any]], List[Mapping[str, Any]]]] = []
+    for ax in scene.get("axes") or []:
+        ax_idx_r = int(ax.get("axes_index") or 0)
+        if ax.get("legend_handles") and ax.get("data_artist_styles"):
+            rev_sources.append((ax_idx_r, list(ax["legend_handles"]), list(ax["data_artist_styles"])))
+    for fl in scene.get("figure_legends") or []:
+        if fl.get("handles") and fig_das_all:
+            rev_sources.append((-1, list(fl["handles"]), fig_das_all))
+    for ax_idx, handles, das in rev_sources:
+        declared_hatches_by_mfe: Dict[Tuple[str, str, str], set[str]] = {}
+        for lh in handles:
+            mk_d = str(lh.get("marker") or "").strip().lower()
+            fc_d = _norm_hx(lh.get("facecolor_hex"))
+            ec_d = _norm_hx(lh.get("edgecolor_hex"))
+            ht_d = _norm_ht(lh.get("hatch"))
+            if ht_d:
+                declared_hatches_by_mfe.setdefault((mk_d, fc_d, ec_d), set()).add(ht_d)
+        for lh in handles:
             ht_l = _norm_ht(lh.get("hatch"))
             mk_l = str(lh.get("marker") or "").strip().lower()
             if ht_l or mk_l not in _EXP_MK_HATCH:
@@ -1868,9 +1885,14 @@ def check_legend_hatch_fill_parity_mismatch(scene: Mapping[str, Any]) -> List[Di
                 and _norm_hx(d.get("facecolor_hex")) == l_fc
                 and _norm_hx(d.get("edgecolor_hex")) == l_ec
             ]
-            if same_mfe and all(_norm_ht(d.get("hatch")) for d in same_mfe):
+            hatched_matches = [d for d in same_mfe if _norm_ht(d.get("hatch"))]
+            if not hatched_matches:
+                continue
+            covered_ht = declared_hatches_by_mfe.get((mk_l, l_fc, l_ec), set())
+            uncovered = [d for d in hatched_matches if _norm_ht(d.get("hatch")) not in covered_ht]
+            if uncovered:
                 lbl = str(lh.get("label") or "").strip()
-                p_ht = str(same_mfe[0].get("hatch") or "")
+                p_ht = str(uncovered[0].get("hatch") or "")
                 key_r = (ax_idx, lbl, p_ht)
                 if key_r in seen_keys:
                     continue
@@ -2756,16 +2778,24 @@ def check_text_overhang_past_figure_rule(scene: Mapping[str, Any]) -> List[Dict[
     "COLLINEAR_LEADER_INFLATES_ERRORBAR",
     tier="TIER1_HARD_BLOCK_PROVEN",
     stage="scene_graph",
-    description="Flag collinear vertical segments overlapping a whisker/errorbar at the same x (<= 1.0 pt) and stroke color that extend > 2.0 pt past the longer whisker endpoint.",
+    description="Flag collinear vertical segments overlapping a whisker/errorbar at the same x (<= 1.0 pt) and opaque non-empty stroke color that extend > 2.0 pt past the longer whisker endpoint, or enclosing collinear leader segments.",
 )
 def check_collinear_leader_inflates_errorbar(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
     hits: List[Dict[str, Any]] = []
     fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    _leader_roles = frozenset({"leader", "leader_line", "callout_leader"})
     for i, ax in enumerate(scene.get("axes") or []):
         ax_idx = int(ax.get("axes_index") if ax.get("axes_index") is not None else i)
-        vsegs: List[Tuple[float, float, float, str, str]] = []
+        vsegs: List[Tuple[float, float, float, str, str, bool]] = []
         for ws in ax.get("whisker_segments_pt") or []:
             if not isinstance(ws, Mapping):
+                continue
+            # [V4 P1-4 v5.9.0]: Skip transparent (alpha <= 0.05) and colorless segments.
+            raw_alpha = ws.get("alpha")
+            if isinstance(raw_alpha, (int, float)) and not isinstance(raw_alpha, bool) and float(raw_alpha) <= 0.05:
+                continue
+            col_s = str(ws.get("color_hex") or "").strip().upper()
+            if col_s in ("", "NONE", "TRANSPARENT"):
                 continue
             p0 = ws.get("p0_pt")
             p1 = ws.get("p1_pt")
@@ -2777,34 +2807,51 @@ def check_collinear_leader_inflates_errorbar(scene: Mapping[str, Any]) -> List[D
                 x1, y1 = float(ws["x1_pt"]), float(ws["y1_pt"])
             else:
                 continue
+            is_ldr = bool(ws.get("is_leader")) or (
+                str(ws.get("role") or ws.get("kind") or "").strip().lower() in _leader_roles
+            )
             if abs(x1 - x0) <= 0.5 and abs(y1 - y0) > 0.5:
                 vsegs.append((
                     0.5 * (x0 + x1),
                     min(y0, y1),
                     max(y0, y1),
-                    str(ws.get("color_hex") or "").strip().upper(),
+                    col_s,
                     str(ws.get("label") or ""),
+                    is_ldr,
                 ))
         seen_pairs: set[Tuple[int, int]] = set()
         for a_i in range(len(vsegs)):
-            ax_x, ay0, ay1, acol, albl = vsegs[a_i]
+            ax_x, ay0, ay1, acol, albl, a_ldr = vsegs[a_i]
             for b_i in range(a_i + 1, len(vsegs)):
-                bx_x, by0, by1, bcol, blbl = vsegs[b_i]
+                bx_x, by0, by1, bcol, blbl, b_ldr = vsegs[b_i]
                 if abs(ax_x - bx_x) > 1.0 or acol != bcol:
                     continue
                 if min(ay1, by1) <= max(ay0, by0):
                     continue
                 len_a, len_b = ay1 - ay0, by1 - by0
                 if len_a >= len_b:
-                    lng0, lng1, sh0, sh1 = ay0, ay1, by0, by1
+                    lng0, lng1, sh0, sh1, lng_ldr, sh_ldr = ay0, ay1, by0, by1, a_ldr, b_ldr
                 else:
-                    lng0, lng1, sh0, sh1 = by0, by1, ay0, ay1
+                    lng0, lng1, sh0, sh1, lng_ldr, sh_ldr = by0, by1, ay0, ay1, b_ldr, a_ldr
                 prot_lo = lng0 - sh0
                 prot_hi = sh1 - lng1
                 protrusion = max(prot_lo, prot_hi)
-                if protrusion > 2.0 and (a_i, b_i) not in seen_pairs:
+                # [V4 P1-4 v5.9.0]: Also catch longer enclosing collinear leader (leader role enclosing non-leader whisker by > 2.0 pt)
+                enclose_lo = sh0 - lng0
+                enclose_hi = lng1 - sh1
+                is_enclosing_leader = (
+                    lng_ldr and not sh_ldr and max(enclose_lo, enclose_hi) > 2.0
+                )
+                if (protrusion > 2.0 or is_enclosing_leader) and (a_i, b_i) not in seen_pairs:
                     seen_pairs.add((a_i, b_i))
-                    signed_ext = -prot_lo if prot_lo >= prot_hi else prot_hi
+                    if protrusion > 2.0:
+                        eff_ext = protrusion
+                        signed_ext = -prot_lo if prot_lo >= prot_hi else prot_hi
+                        kind_s = "partial_overlap_protrusion"
+                    else:
+                        eff_ext = max(enclose_lo, enclose_hi)
+                        signed_ext = -enclose_lo if enclose_lo >= enclose_hi else enclose_hi
+                        kind_s = "enclosing_leader_segment"
                     hits.append({
                         "rule_code": "COLLINEAR_LEADER_INFLATES_ERRORBAR",
                         "severity": "HIGH",
@@ -2814,19 +2861,265 @@ def check_collinear_leader_inflates_errorbar(scene: Mapping[str, Any]) -> List[D
                         "axes_index": ax_idx,
                         "x_pt": round(0.5 * (ax_x + bx_x), 2),
                         "color_hex": acol,
-                        "protrusion_pt": round(protrusion, 2),
+                        "kind": kind_s,
+                        "protrusion_pt": round(eff_ext, 2),
                         "signed_extension_pt": round(signed_ext, 2),
                         "segments": [albl, blbl],
                         "detail": (
                             f"Axes[{ax_idx}] collinear vertical segment at x={0.5*(ax_x+bx_x):.2f} pt "
-                            f"(color={acol}, {albl or 'seg'} vs {blbl or 'seg'}) overlaps whisker and extends "
-                            f"{signed_ext:+.2f} pt past the longer whisker endpoint (> 2.0 pt)."
+                            f"(color={acol}, {albl or 'seg'} vs {blbl or 'seg'}, {kind_s}) overlaps whisker and extends "
+                            f"{signed_ext:+.2f} pt (> 2.0 pt)."
+                        ),
+                    })
+    return hits
+
+
+def _pt_to_seg_dist_and_t(
+    px: float, py: float, x0: float, y0: float, x1: float, y1: float
+) -> Tuple[float, float]:
+    dx, dy = x1 - x0, y1 - y0
+    l2 = dx * dx + dy * dy
+    if l2 < 1e-12:
+        return math.hypot(px - x0, py - y0), 0.0
+    t = max(0.0, min(1.0, ((px - x0) * dx + (py - y0) * dy) / l2))
+    return math.hypot(px - (x0 + t * dx), py - (y0 + t * dy)), t
+
+
+def _safe_rot_deg(raw_rot: Any) -> float:
+    if isinstance(raw_rot, (int, float)) and not isinstance(raw_rot, bool):
+        return float(raw_rot)
+    if isinstance(raw_rot, str):
+        rl = raw_rot.strip().lower()
+        if rl == "vertical":
+            return 90.0
+        if rl in ("", "horizontal", "none"):
+            return 0.0
+        try:
+            return float(rl)
+        except ValueError:
+            return 0.0
+    return 0.0
+
+
+def _liang_barsky_clip(
+    x0: float, y0: float, x1: float, y1: float, bb: Sequence[float]
+) -> Tuple[float, float] | None:
+    dx, dy = x1 - x0, y1 - y0
+    p_arr = (-dx, dx, -dy, dy)
+    q_arr = (x0 - float(bb[0]), float(bb[2]) - x0, y0 - float(bb[1]), float(bb[3]) - y0)
+    u1, u2 = 0.0, 1.0
+    for pi, qi in zip(p_arr, q_arr):
+        if abs(pi) < 1e-12:
+            if qi < 0.0:
+                return None
+        else:
+            r = qi / pi
+            if pi < 0.0:
+                if r > u2:
+                    return None
+                if r > u1:
+                    u1 = r
+            else:
+                if r < u1:
+                    return None
+                if r < u2:
+                    u2 = r
+    return (u1, u2) if u2 > u1 else None
+
+
+@register_visual_rule(
+    "LEADER_CROSSES_WHISKER_TIP",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag non-vertical leader line segments passing within <= 0.5 pt of a different data point's vertical whisker endpoint with identical stroke color.",
+)
+def check_leader_crosses_whisker_tip(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    for i, ax in enumerate(scene.get("axes") or []):
+        ax_idx = int(ax.get("axes_index") if ax.get("axes_index") is not None else i)
+        leaders = list(ax.get("leader_line_segments") or [])
+        whiskers = list(ax.get("whisker_segments_pt") or [])
+        if not leaders or not whiskers:
+            continue
+        seen_pairs: set[Tuple[int, int, str]] = set()
+        for l_i, ld in enumerate(leaders):
+            if not isinstance(ld, Mapping):
+                continue
+            lp0 = ld.get("p0_pt")
+            lp1 = ld.get("p1_pt")
+            if not (isinstance(lp0, (list, tuple)) and isinstance(lp1, (list, tuple)) and len(lp0) == 2 and len(lp1) == 2):
+                continue
+            lx0, ly0 = float(lp0[0]), float(lp0[1])
+            lx1, ly1 = float(lp1[0]), float(lp1[1])
+            if abs(lx1 - lx0) <= 0.5:
+                continue
+            lcol = str(ld.get("color_hex") or "").strip().upper()
+            if lcol in ("", "NONE", "TRANSPARENT"):
+                continue
+            for w_i, ws in enumerate(whiskers):
+                if not isinstance(ws, Mapping):
+                    continue
+                wp0 = ws.get("p0_pt")
+                wp1 = ws.get("p1_pt")
+                if not (isinstance(wp0, (list, tuple)) and isinstance(wp1, (list, tuple)) and len(wp0) == 2 and len(wp1) == 2):
+                    continue
+                wx0, wy0 = float(wp0[0]), float(wp0[1])
+                wx1, wy1 = float(wp1[0]), float(wp1[1])
+                if abs(wx1 - wx0) > 0.5 or abs(wy1 - wy0) <= 0.5:
+                    continue
+                wcol = str(ws.get("color_hex") or "").strip().upper()
+                if wcol != lcol:
+                    continue
+                # Exclude leaders anchored to the same data point's whisker
+                d_lp0_w, _ = _pt_to_seg_dist_and_t(lx0, ly0, wx0, wy0, wx1, wy1)
+                d_lp1_w, _ = _pt_to_seg_dist_and_t(lx1, ly1, wx0, wy0, wx1, wy1)
+                if d_lp0_w <= 2.0 or d_lp1_w <= 2.0:
+                    continue
+                for end_lbl, (ex, ey) in (("p0", (wx0, wy0)), ("p1", (wx1, wy1))):
+                    d_tip, t_on_ld = _pt_to_seg_dist_and_t(ex, ey, lx0, ly0, lx1, ly1)
+                    if d_tip <= 0.5 and 0.02 < t_on_ld < 0.98:
+                        pk = (l_i, w_i, end_lbl)
+                        if pk in seen_pairs:
+                            continue
+                        seen_pairs.add(pk)
+                        hits.append({
+                            "rule_code": "LEADER_CROSSES_WHISKER_TIP",
+                            "severity": "HIGH",
+                            "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                            "line": 1,
+                            "file": fname,
+                            "axes_index": ax_idx,
+                            "leader_index": l_i,
+                            "whisker_index": w_i,
+                            "whisker_endpoint": end_lbl,
+                            "distance_pt": round(d_tip, 3),
+                            "color_hex": lcol,
+                            "detail": (
+                                f"Axes[{ax_idx}] non-vertical leader[{l_i}] ({lcol}) passes "
+                                f"{d_tip:.3f} pt (<= 0.5 pt) from whisker[{w_i}] {end_lbl} tip ({ex:.2f}, {ey:.2f}) pt."
+                            ),
+                        })
+    return hits
+
+
+@register_visual_rule(
+    "ADJACENT_XTICK_FUSION",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag adjacent horizontal x-tick labels in the same axes whose bounding boxes overlap vertically with horizontal gap < 1.2 pt.",
+)
+def check_adjacent_xtick_fusion(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    for i, ax in enumerate(scene.get("axes") or []):
+        ax_idx = int(ax.get("axes_index") if ax.get("axes_index") is not None else i)
+        xts = [
+            t for t in (ax.get("text_nodes") or [])
+            if isinstance(t, Mapping)
+            and str(t.get("role") or "") == "xticklabel"
+            and str(t.get("text") or "").strip()
+            and _bbox_valid(t.get("bbox_pt"))
+            and abs(_safe_rot_deg(t.get("rotation"))) < 5.0
+        ]
+        if len(xts) < 2:
+            continue
+        xts.sort(key=lambda t: float(t["bbox_pt"][0]))
+        for idx_x in range(len(xts) - 1):
+            a, b = xts[idx_x], xts[idx_x + 1]
+            ab, bb = a["bbox_pt"], b["bbox_pt"]
+            oy = min(float(ab[3]), float(bb[3])) - max(float(ab[1]), float(bb[1]))
+            gap_x = float(bb[0]) - float(ab[2])
+            if oy > 0.0 and gap_x < 1.2:
+                ta = str(a.get("text") or "").replace("\n", " ").strip()
+                tb = str(b.get("text") or "").replace("\n", " ").strip()
+                hits.append({
+                    "rule_code": "ADJACENT_XTICK_FUSION",
+                    "severity": "HIGH",
+                    "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                    "line": 1,
+                    "file": fname,
+                    "axes_index": ax_idx,
+                    "labels": [ta, tb],
+                    "gap_pt": round(gap_x, 3),
+                    "vertical_overlap_pt": round(oy, 2),
+                    "detail": (
+                        f"Axes[{ax_idx}] adjacent horizontal x-tick labels {ta!r} and {tb!r} "
+                        f"have gap {gap_x:.2f} pt (< 1.2 pt; vertical overlap {oy:.2f} pt)."
+                    ),
+                })
+    return hits
+
+
+@register_visual_rule(
+    "ARROW_OCCLUDED_BY_TEXT_BBOX",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag arrows (length >= 10 pt) passing through an opaque axes text bbox (has_bbox=True, bbox_alpha >= 0.7) that occludes >= 25% of the shaft with exposed segments on both sides.",
+)
+def check_arrow_occluded_by_text_bbox(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    for i, ax in enumerate(scene.get("axes") or []):
+        ax_idx = int(ax.get("axes_index") if ax.get("axes_index") is not None else i)
+        arrows = list(ax.get("arrows") or [])
+        if not arrows:
+            continue
+        opaque_tns = []
+        for tn in ax.get("text_nodes") or []:
+            if not isinstance(tn, Mapping) or not bool(tn.get("has_bbox")):
+                continue
+            bb = tn.get("bbox_pt")
+            if not _bbox_valid(bb):
+                continue
+            raw_ba = tn.get("bbox_alpha")
+            ba_val = float(raw_ba) if isinstance(raw_ba, (int, float)) and not isinstance(raw_ba, bool) else (1.0 if raw_ba is None else 0.0)
+            if ba_val >= 0.7:
+                opaque_tns.append((tn, bb, ba_val))
+        if not opaque_tns:
+            continue
+        for ar_i, ar in enumerate(arrows):
+            if not isinstance(ar, Mapping):
+                continue
+            sp, ep = ar.get("start_pt"), ar.get("end_pt")
+            if not (isinstance(sp, (list, tuple)) and isinstance(ep, (list, tuple)) and len(sp) == 2 and len(ep) == 2):
+                continue
+            x0, y0, x1, y1 = float(sp[0]), float(sp[1]), float(ep[0]), float(ep[1])
+            seg_len = math.hypot(x1 - x0, y1 - y0)
+            if seg_len < 10.0:
+                continue
+            for tn, t_bb, ba_val in opaque_tns:
+                clipped = _liang_barsky_clip(x0, y0, x1, y1, t_bb)
+                if clipped is None:
+                    continue
+                u1, u2 = clipped
+                occl_frac = u2 - u1
+                # Require strict interior crossing (exposed shaft on BOTH sides of bbox) so label anchored at arrow tail is excluded
+                if occl_frac >= 0.25 and u1 > 0.02 and u2 < 0.98:
+                    txt_s = str(tn.get("text") or "").replace("\n", " ").strip()
+                    hits.append({
+                        "rule_code": "ARROW_OCCLUDED_BY_TEXT_BBOX",
+                        "severity": "HIGH",
+                        "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                        "line": 1,
+                        "file": fname,
+                        "axes_index": ax_idx,
+                        "arrow_index": ar_i,
+                        "arrow_length_pt": round(seg_len, 2),
+                        "occluded_frac": round(occl_frac, 3),
+                        "text": txt_s[:60],
+                        "bbox_alpha": round(ba_val, 3),
+                        "detail": (
+                            f"Axes[{ax_idx}] arrow[{ar_i}] (len={seg_len:.1f} pt) is occluded "
+                            f"{100.0*occl_frac:.1f}% (>= 25%) by opaque text bbox {txt_s[:40]!r} (alpha={ba_val:.2f})."
                         ),
                     })
     return hits
 
 
 __all__ = [
+    "check_adjacent_xtick_fusion",
+    "check_arrow_occluded_by_text_bbox",
     "check_bidirectional_legend_completeness",
     "check_broken_axis_undisclosed_scale_distortion",
     "check_ci_whisker_buried_under_marker",
@@ -2839,6 +3132,7 @@ __all__ = [
     "check_footer_line_strikethrough",
     "check_intra_axes_text_spine_collision",
     "check_label_or_legend_curve_rug_occlusion",
+    "check_leader_crosses_whisker_tip",
     "check_leader_endpoint_text_center_collision",
     "check_legend_hatch_fill_parity_mismatch",
     "check_legend_reference_line_collision",

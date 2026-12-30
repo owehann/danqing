@@ -5048,9 +5048,18 @@ def verify_figure_provenance_bundle(
                         for cp_rec in cm_obj.get("cutpoint_records") or []:
                             if isinstance(cp_rec, dict):
                                 all_bundle_cutpoints.append({**cp_rec, "file": cp_p.name})
-                except (OSError, json.JSONDecodeError, ValueError, TypeError):
-                    pass
-        if pr["self_canvas"] is not None:
+                except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
+                    findings.append(
+                        {
+                            "rule_code": "UNREADABLE_CHILD_CANVAS_MANIFEST",
+                            "severity": "HIGH",
+                            "line": 1,
+                            "file": cp_p.name,
+                            "detail": f"Unreadable child canvas manifest '{cp_p}': {exc}",
+                        }
+                    )
+        # [V4 P2-9 v5.9.0]: Do NOT append tampered .canvas.json (png_ok == False) into child_canvas_manifests!
+        if pr["png_ok"] and pr["self_canvas"] is not None:
             sc_path_str, sc_obj = pr["self_canvas"]
             sc_p = Path(sc_path_str)
             if sc_p not in seen_child_manifest_paths:

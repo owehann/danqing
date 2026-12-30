@@ -379,21 +379,25 @@ def check_legend_marker_parity_mismatch(scene: Mapping[str, Any]) -> List[Dict[s
                     ),
                 }
             )
-    # [v5.8.0 / V6 P1-2]: Check figure_legends handles matching plotted (marker, facecolor_hex) across figure axes
-    # (including label == "" points) for substantive edgecolor contradictions (e.g. legend #FFFFFF vs plotted #0F172A).
+    # [v5.8.0 / V6 P1-2; v5.9.0 / V4 P2-8]: Check figure_legends handles (incl. hollow points & 'o')
+    # matching plotted (marker, facecolor_hex) across ALL figure axes (do NOT skip heatmap_or_bubble axes,
+    # since figure legends intentionally summarize markers plotted in matrix panels such as S13!).
     _DARK_OUTLINES = frozenset({"#0F172A", "#000000", "#111827", "#18181B", "#1E293B"})
-    _EXPLICIT_SHAPES_FL = frozenset({"h", "^", "d", "s", "v", "*"})
+    _EXPLICIT_SHAPES_FL = frozenset({"h", "^", "d", "s", "v", "*", "o"})
     fig_pts_by_mf: Dict[Tuple[str, str], set[str]] = {}
     for ax in scene.get("axes") or []:
+        ax_arch = str(ax.get("chart_archetype") or "")
         for src_lst in (ax.get("plotted_points") or [], ax.get("data_artist_styles") or []):
             for item in src_lst:
                 mk_i = _norm_marker(item.get("marker"))
                 if mk_i not in _EXPLICIT_SHAPES_FL:
                     continue
+                if mk_i == "o" and ax_arch == "heatmap_or_bubble":
+                    continue
                 fc_i = _norm_style_color(item.get("facecolor_hex"))
                 ec_i = _norm_style_color(item.get("edgecolor_hex"))
-                if not _is_hollow_fill(fc_i):
-                    fig_pts_by_mf.setdefault((mk_i, fc_i), set()).add(ec_i)
+                fc_key = "HOLLOW" if _is_hollow_fill(fc_i) else fc_i
+                fig_pts_by_mf.setdefault((mk_i, fc_key), set()).add(ec_i)
     seen_fl_ec: set[Tuple[int, str, str, str]] = set()
     for fl_i, fl in enumerate(scene.get("figure_legends") or []):
         for lh in fl.get("handles") or []:
@@ -402,11 +406,12 @@ def check_legend_marker_parity_mismatch(scene: Mapping[str, Any]) -> List[Dict[s
                 continue
             fc_l = _norm_style_color(lh.get("facecolor_hex"))
             ec_l = _norm_style_color(lh.get("edgecolor_hex"))
-            plotted_ecs = fig_pts_by_mf.get((mk_l, fc_l))
+            fc_key_l = "HOLLOW" if _is_hollow_fill(fc_l) else fc_l
+            plotted_ecs = fig_pts_by_mf.get((mk_l, fc_key_l))
             if not plotted_ecs or ec_l in plotted_ecs:
                 continue
-            # Substantive contradiction: ignore harmless white anti-overlap halo on solid borderless markers (leg_ec == leg_fc)
-            is_harmless_halo = (ec_l == fc_l and plotted_ecs <= {"#FFFFFF", "NONE"})
+            # Ignore harmless white anti-overlap halo on solid borderless markers (leg_ec == leg_fc)
+            is_harmless_halo = (fc_key_l != "HOLLOW" and ec_l == fc_l and plotted_ecs <= {"#FFFFFF", "NONE"})
             has_dark_conflict = (ec_l in _DARK_OUTLINES) != any(pe in _DARK_OUTLINES for pe in plotted_ecs)
             if is_harmless_halo and not has_dark_conflict:
                 continue
@@ -651,15 +656,15 @@ def check_legend_size_key_scale_mismatch(scene: Mapping[str, Any]) -> List[Dict[
 def check_legend_diamond_aspect_parity(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
     hits: List[Dict[str, Any]] = []
     fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
-    live_checked_axes: set[int] = set()
-    live_fig_legend_checked = False
+    live_checked_count_by_ax: Dict[int, int] = {}
+    live_fig_checked_count = 0
 
-    def _check_handles(handles: List[Mapping[str, Any]], scope: str, ax_idx: int) -> bool:
-        checked_any = False
+    def _check_handles(handles: List[Mapping[str, Any]], scope: str, ax_idx: int) -> int:
+        checked_n = 0
         for lh in handles:
             ar = lh.get("marker_aspect_ratio")
             if isinstance(ar, (int, float)) and not isinstance(ar, bool):
-                checked_any = True
+                checked_n += 1
                 ar_f = float(ar)
                 if ar_f > 1.15 or ar_f < 0.87:
                     hits.append({
@@ -677,27 +682,40 @@ def check_legend_diamond_aspect_parity(scene: Mapping[str, Any]) -> List[Dict[st
                             f"W/H={ar_f:.3f} (allowed [0.87, 1.15])."
                         ),
                     })
-        return checked_any
+        return checked_n
 
     for ax in scene.get("axes") or []:
         ax_idx_d = int(ax.get("axes_index") or 0)
-        if _check_handles(list(ax.get("legend_handles") or []), f"Axes[{ax_idx_d}]", ax_idx_d):
-            live_checked_axes.add(ax_idx_d)
+        cn = _check_handles(list(ax.get("legend_handles") or []), f"Axes[{ax_idx_d}]", ax_idx_d)
+        if cn > 0:
+            live_checked_count_by_ax[ax_idx_d] = live_checked_count_by_ax.get(ax_idx_d, 0) + cn
     for fl_i, fl in enumerate(scene.get("figure_legends") or []):
-        if _check_handles(list(fl.get("handles") or []), f"figure_legend[{fl_i}]", -1):
-            live_fig_legend_checked = True
+        live_fig_checked_count += _check_handles(list(fl.get("handles") or []), f"figure_legend[{fl_i}]", -1)
 
     def _parse_svg_poly_pts(d_s: str) -> List[Tuple[float, float]]:
         pts: List[Tuple[float, float]] = []
         cx, cy = 0.0, 0.0
-        for cmd, xs_s, ys_s in re.findall(r"([MLml])\s*(-?[0-9.eE+-]+)[\s,]+(-?[0-9.eE+-]+)", d_s):
-            vx, vy = float(xs_s), float(ys_s)
-            if cmd in ("m", "l") and pts:
-                cx += vx
-                cy += vy
-            else:
-                cx, cy = vx, vy
-            pts.append((cx, cy))
+        for m_cmd in re.finditer(
+            r"([MLHVmlhv])\s*(-?[0-9.eE+-]+)(?:[\s,]+(-?[0-9.eE+-]+))?",
+            d_s,
+        ):
+            cmd = m_cmd.group(1)
+            v1 = float(m_cmd.group(2))
+            v2_s = m_cmd.group(3)
+            if cmd in ("H", "h"):
+                cx = (cx + v1) if cmd == "h" else v1
+                pts.append((cx, cy))
+            elif cmd in ("V", "v"):
+                cy = (cy + v1) if cmd == "v" else v1
+                pts.append((cx, cy))
+            elif v2_s is not None:
+                vy = float(v2_s)
+                if cmd in ("m", "l") and pts:
+                    cx += v1
+                    cy += vy
+                else:
+                    cx, cy = v1, vy
+                pts.append((cx, cy))
         return pts
 
     svg_root = _svg_load_root(str(scene.get("_svg_path") or ""))
@@ -713,15 +731,14 @@ def check_legend_diamond_aspect_parity(scene: Mapping[str, Any]) -> List[Dict[st
                 for sub_el in _iter_svg_desc(ax_el):
                     if _svg_tag(sub_el) == "g" and str(sub_el.get("id") or "").startswith("legend_"):
                         owner_map[id(sub_el)] = svg_ax_i
+        # [V4 P2-8 v5.9.0]: Track per-handle SVG diamond count vs live checked count so 1 live handle never masks an unchecked SVG diamond!
+        svg_seen_by_ax: Dict[int, int] = {}
+        svg_seen_fig = 0
         for el in _iter_svg_desc(svg_root):
             lgid = str(el.get("id") or "")
             if _svg_tag(el) != "g" or not lgid.startswith("legend_"):
                 continue
             own_ax = owner_map.get(id(el), -1)
-            if own_ax >= 0 and own_ax in live_checked_axes:
-                continue
-            if own_ax < 0 and live_fig_legend_checked:
-                continue
             for ch in _iter_svg_desc(el):
                 if _svg_tag(ch) != "path":
                     continue
@@ -741,6 +758,16 @@ def check_legend_diamond_aspect_parity(scene: Mapping[str, Any]) -> List[Dict[st
                 nv_d = sum(1 for x, y in pts if abs(x - mx_d) < 0.15 * w_d and abs(y - my_d) > 0.35 * h_d)
                 nh_d = sum(1 for x, y in pts if abs(y - my_d) < 0.15 * h_d and abs(x - mx_d) > 0.35 * w_d)
                 if nv_d == 2 and nh_d == 2:
+                    if own_ax >= 0:
+                        idx_svg_d = svg_seen_by_ax.get(own_ax, 0)
+                        svg_seen_by_ax[own_ax] = idx_svg_d + 1
+                        if idx_svg_d < live_checked_count_by_ax.get(own_ax, 0):
+                            continue
+                    else:
+                        idx_svg_d = svg_seen_fig
+                        svg_seen_fig += 1
+                        if idx_svg_d < live_fig_checked_count:
+                            continue
                     ar_f = w_d / h_d
                     if ar_f > 1.15 or ar_f < 0.87:
                         hits.append({
