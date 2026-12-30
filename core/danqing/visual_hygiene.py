@@ -5491,10 +5491,14 @@ def audit_visual_bundle(
                         }
                     )
 
-    # v4.0.10: Non-blocking WARNING canvas checks (UNDEFINED_FOOTNOTE_GLYPH & MIXED_INFERENCE_LEVEL_CI_VS_P)
+    # v4.0.10 / v4.1.0: Non-blocking WARNING canvas checks (UNDEFINED_FOOTNOTE_GLYPH, MIXED_INFERENCE_LEVEL_CI_VS_P, XTICK_LABEL_COLLISION_DETECTED)
     advisory_warnings_all: list[dict[str, Any]] = []
+    _xtick_checked_svgs: set[Path] = set()
     if _fdirs_audit:
-        from .visual_forensics_v321 import audit_canvas_footnote_and_inference_labels
+        from .visual_forensics_v321 import (
+            audit_canvas_footnote_and_inference_labels,
+            audit_xtick_label_collisions,
+        )
 
         cj_warn_paths = sorted({cp for fd in _fdirs_audit if fd.is_dir() for cp in fd.rglob("*.canvas.json")})
         for cj_p in cj_warn_paths:
@@ -5509,13 +5513,32 @@ def audit_visual_bundle(
             entries_w = cj_data_w.get("text_entries") or cj_data_w.get("canvas_strings") or []
             fig_h_in = cj_data_w.get("fig_height_in")
             max_h_pt_w = float(fig_h_in) * 72.0 if isinstance(fig_h_in, (int, float)) and float(fig_h_in) > 0 else None
+            out_fname = str(cj_data_w.get("output_file") or cj_p.name)
             w_hits = audit_canvas_footnote_and_inference_labels(
                 entries_w,
                 max_h_pt=max_h_pt_w,
-                file_name=str(cj_data_w.get("output_file") or cj_p.name),
+                file_name=out_fname,
             )
+            stem_base = cj_p.name[:-len(".png.canvas.json")] if cj_p.name.endswith(".png.canvas.json") else cj_p.name.replace(".canvas.json", "")
+            comp_svg = cj_p.parent / f"{stem_base}.svg"
+            if comp_svg.is_file():
+                _xtick_checked_svgs.add(comp_svg.resolve())
+                w_hits.extend(audit_xtick_label_collisions(svg_path=comp_svg, file_name=out_fname))
+            elif entries_w:
+                w_hits.extend(audit_xtick_label_collisions(text_records=entries_w, file_name=out_fname))
             advisory_warnings_all.extend(w_hits)
             all_findings.extend(w_hits)
+    if images:
+        from .visual_forensics_v321 import audit_xtick_label_collisions
+
+        for img_raw in images:
+            ip = Path(img_raw)
+            comp_svg_i = ip if ip.suffix.lower() == ".svg" else ip.with_suffix(".svg")
+            if comp_svg_i.is_file() and comp_svg_i.resolve() not in _xtick_checked_svgs:
+                _xtick_checked_svgs.add(comp_svg_i.resolve())
+                xt_hits = audit_xtick_label_collisions(svg_path=comp_svg_i, file_name=ip.name)
+                advisory_warnings_all.extend(xt_hits)
+                all_findings.extend(xt_hits)
 
     blocking_findings = [
         f for f in all_findings if str(f.get("severity") or "HIGH").upper() != "WARNING"

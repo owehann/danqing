@@ -14,10 +14,10 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_v4_0_10_version_and_contract() -> None:
-    assert danqing.__version__ == "4.0.10"
-    assert json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "4.0.10"
-    assert 'version = "4.0.10"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version: "4.0.10"' in (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
+    assert danqing.__version__ == "4.1.0"
+    assert json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "4.1.0"
+    assert 'version = "4.1.0"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version: "4.1.0"' in (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
     assert CONTRACT_VERSION == "4.0.0"
 
 

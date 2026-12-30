@@ -9,7 +9,7 @@ from danqing.visual_hygiene import audit_plotting_script, audit_visual_bundle
 
 
 def test_version_3_2_1() -> None:
-    assert danqing.__version__ == "4.0.10"
+    assert danqing.__version__ == "4.1.0"
 
 
 def test_tsv_aware_opposite_polarity_harking_sparse_and_small_n(tmp_path: Path) -> None:

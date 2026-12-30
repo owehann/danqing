@@ -1058,13 +1058,23 @@ def inspect_svg_canvas(
     )
 
     from .anti_toy_gates import audit_svg_hollow_containers
-    from .visual_forensics_v321 import audit_canvas_footnote_and_inference_labels
+    from .visual_forensics_v321 import (
+        audit_canvas_footnote_and_inference_labels,
+        audit_xtick_label_collisions,
+    )
 
     hollow_report = audit_svg_hollow_containers(p)
     advisory_warnings = audit_canvas_footnote_and_inference_labels(
         text_records,
         max_h_pt=max_h_pt,
         file_name=p.name,
+    )
+    advisory_warnings.extend(
+        audit_xtick_label_collisions(
+            svg_path=p,
+            text_records=text_records,
+            file_name=p.name,
+        )
     )
 
     blocking: list[str] = []

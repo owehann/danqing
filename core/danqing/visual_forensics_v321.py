@@ -1879,7 +1879,7 @@ def audit_cross_script_cutpoint_switches(scripts: Sequence[str | Path]) -> list[
 
 
 # ---------------------------------------------------------------------------
-# v4.0.10 Cycle-7 Visual Forensics Rules (WARNING, TIER2_CONTEXTUAL_CANDIDATE_FOR_PRO_SEAT)
+# v4.0.10 / v4.1.0 Visual Forensics Rules (WARNING, TIER2_CONTEXTUAL_CANDIDATE_FOR_PRO_SEAT)
 # ---------------------------------------------------------------------------
 _FOOTNOTE_GLYPHS_V410: tuple[str, ...] = ("†", "‡", "§")
 _FOOTNOTE_HEADER_DEF_RE = re.compile(
@@ -1888,6 +1888,244 @@ _FOOTNOTE_HEADER_DEF_RE = re.compile(
 _FOOTNOTE_KW_DEF_RE = re.compile(
     r"(?i)(?:[:=]|note|source|adjusted|excluded|exploratory|descriptive|stratified|missing|see\b|ci\b|fdr\b|model|cohort|subset)"
 )
+_FOOTNOTE_CLAUSE_SPLIT_RE = re.compile(
+    r"(?:\s*[;·|]\s*|\s{2,}|\.\s+(?=[*†‡§△◇■●○✕□▪▸▹]))"
+)
+_LEGEND_MARKER_LEAD_RE = re.compile(r"^[△◇■●○✕□▪▸▹]\s*\S")
+_NUMERIC_XTICK_RE = re.compile(r"^[+−-]?\d+(?:\.\d+)?%?$")
+_SVG_NUM_RE_V41 = re.compile(r"[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?")
+_SVG_TRANSFORM_RE_V41 = re.compile(r"(matrix|translate|scale|rotate)\s*\(([^)]*)\)")
+
+
+def _estimate_text_width_pt_v41(text: str, fs_pt: float) -> float:
+    """Measure DejaVu Sans text width in pt (cached); fallback to 0.56*fs*len if matplotlib unavailable."""
+    return _estimate_text_width_pt_v41_cached(str(text), round(float(fs_pt), 2))
+
+
+def _make_text_width_estimator():
+    import functools
+
+    try:
+        from matplotlib.font_manager import FontProperties
+        from matplotlib.textpath import TextPath
+
+        fp = FontProperties(family=["DejaVu Sans", "Arial", "Helvetica"])
+
+        @functools.lru_cache(maxsize=1024)
+        def _measure(txt: str, fs_r: float) -> float:
+            if not txt or fs_r <= 0:
+                return 0.0
+            try:
+                return float(TextPath((0, 0), txt, size=fs_r, prop=fp).get_extents().width)
+            except (ValueError, RuntimeError):
+                return len(txt) * 0.56 * fs_r
+
+        return _measure
+    except ImportError:
+        @functools.lru_cache(maxsize=1024)
+        def _measure_fb(txt: str, fs_r: float) -> float:
+            return len(txt) * 0.56 * max(0.0, fs_r)
+
+        return _measure_fb
+
+
+_estimate_text_width_pt_v41_cached = _make_text_width_estimator()
+
+
+def _parse_svg_length_pt_v41(raw: str | None) -> float | None:
+    if not raw:
+        return None
+    m = re.match(r"^\s*([-+]?\d*\.?\d+(?:[eE][-+]?\d+)?)\s*(pt|px|in|mm|cm|)?\s*$", str(raw))
+    if not m:
+        return None
+    v = float(m.group(1))
+    u = m.group(2).lower()
+    if u in ("", "pt"):
+        return v
+    if u == "px":
+        return v * 0.75
+    if u == "in":
+        return v * 72.0
+    if u == "mm":
+        return v * (72.0 / 25.4)
+    if u == "cm":
+        return v * (72.0 / 2.54)
+    return v
+
+
+def _apply_svg_translate_scale_v41(transform_expr: str | None, cur: tuple[float, float, float, float]) -> tuple[float, float, float, float, bool]:
+    """Compose simple (sx, sy, tx, ty) transform; return (..., is_rotated)."""
+    sx, sy, tx, ty = cur
+    if not transform_expr:
+        return sx, sy, tx, ty, False
+    is_rot = False
+    for cmd, args_s in _SVG_TRANSFORM_RE_V41.findall(transform_expr):
+        nums = [float(x) for x in _SVG_NUM_RE_V41.findall(args_s)]
+        if cmd == "rotate" and nums:
+            if abs(nums[0] % 360.0) > 1.0 and abs((nums[0] % 360.0) - 360.0) > 1.0:
+                is_rot = True
+        elif cmd == "translate" and nums:
+            tx += sx * nums[0]
+            if len(nums) >= 2:
+                ty += sy * nums[1]
+        elif cmd == "scale" and nums:
+            nsx = nums[0]
+            nsy = nums[1] if len(nums) >= 2 else nsx
+            sx *= nsx
+            sy *= nsy
+        elif cmd == "matrix" and len(nums) >= 6:
+            a, b, c, d, e, f = nums[:6]
+            if abs(b) > 1e-3 or abs(c) > 1e-3:
+                is_rot = True
+            tx += sx * e
+            ty += sy * f
+            sx *= a
+            sy *= d
+    return sx, sy, tx, ty, is_rot
+
+
+def audit_xtick_label_collisions(
+    svg_path: Path | str | None = None,
+    text_records: Sequence[dict[str, Any]] | None = None,
+    *,
+    file_name: str = "",
+    min_clearance_pt: float = 1.0,
+    em_crowding_ratio: float = 0.36,
+) -> list[dict[str, Any]]:
+    """v4.1.0: Detect colliding or visually fused adjacent numeric x-axis tick labels.
+
+    Inspects SVG ``<text>`` elements (preferred, exact DejaVu Sans TextPath advance widths)
+    or ``text_records`` carrying ``bbox_pt``. Groups numeric labels sharing y within ``<= 1.5 pt``
+    and emits ``XTICK_LABEL_COLLISION_DETECTED`` (``WARNING``, ``TIER2_CONTEXTUAL_CANDIDATE_FOR_PRO_SEAT``)
+    when ``gap_pt < min_clearance_pt`` (1.0 pt) or ``gap_pt < em_crowding_ratio * max(fs1, fs2)``.
+    """
+    import xml.etree.ElementTree as ET
+
+    ticks: list[tuple[float, float, float, float, str]] = []  # (y_pt, x0_pt, x1_pt, fs_pt, text)
+    eff_file = file_name or (Path(svg_path).name if svg_path else "")
+
+    if svg_path is not None and Path(svg_path).is_file():
+        sp = Path(svg_path)
+        try:
+            root = ET.fromstring(sp.read_text(encoding="utf-8", errors="replace"))
+        except (OSError, ET.ParseError):
+            root = None
+        if root is not None:
+            w_pt = _parse_svg_length_pt_v41(root.attrib.get("width"))
+            vb = root.attrib.get("viewBox")
+            user_to_pt = 1.0
+            if vb:
+                vb_nums = [float(x) for x in _SVG_NUM_RE_V41.findall(vb)]
+                if len(vb_nums) == 4 and vb_nums[2] > 0 and w_pt and w_pt > 0:
+                    user_to_pt = w_pt / vb_nums[2]
+
+            def _walk_ticks(node: ET.Element, cur_tf: tuple[float, float, float, float], rot_acc: bool, inh_fs: float) -> None:
+                sx, sy, tx, ty, rot_here = _apply_svg_translate_scale_v41(node.attrib.get("transform"), cur_tf)
+                is_rot = rot_acc or rot_here
+                st: dict[str, str] = {}
+                raw_st = node.attrib.get("style") or ""
+                for part in raw_st.split(";"):
+                    if ":" in part:
+                        k, v = part.split(":", 1)
+                        st[k.strip().lower()] = v.strip()
+                fs_pt = inh_fs
+                raw_fs = node.attrib.get("font-size") or st.get("font-size")
+                if raw_fs:
+                    m_fs = re.match(r"^\s*([-+]?\d*\.?\d+)\s*(pt|px|)?\s*$", raw_fs, re.IGNORECASE)
+                    if m_fs:
+                        val_fs = float(m_fs.group(1))
+                        u_fs = m_fs.group(2).lower()
+                        fs_pt = val_fs if u_fs == "pt" else (val_fs * user_to_pt)
+                tg = node.tag.split("}")[-1].lower()
+                if tg == "text" and not is_rot:
+                    txt = "".join(node.itertext()).strip()
+                    if _NUMERIC_XTICK_RE.match(txt):
+                        anchor = (node.attrib.get("text-anchor") or st.get("text-anchor") or "start").lower()
+                        if anchor == "middle":
+                            xn = _SVG_NUM_RE_V41.findall(node.attrib.get("x", "0"))
+                            yn = _SVG_NUM_RE_V41.findall(node.attrib.get("y", "0"))
+                            x_u = float(xn[0]) if xn else 0.0
+                            y_u = float(yn[0]) if yn else 0.0
+                            x_pt = (sx * x_u + tx) * user_to_pt
+                            y_pt = (sy * y_u + ty) * user_to_pt
+                            eff_fs = fs_pt * max(abs(sx), 1e-6)
+                            w_txt = _estimate_text_width_pt_v41(txt, eff_fs)
+                            ticks.append((y_pt, x_pt - 0.5 * w_txt, x_pt + 0.5 * w_txt, eff_fs, txt))
+                    return
+                for ch in node:
+                    _walk_ticks(ch, (sx, sy, tx, ty), is_rot, fs_pt)
+
+            _walk_ticks(root, (1.0, 1.0, 0.0, 0.0), False, 8.0)
+
+    elif text_records:
+        for rec in text_records:
+            if not isinstance(rec, dict):
+                continue
+            txt = str(rec.get("text") or "").strip()
+            if not _NUMERIC_XTICK_RE.match(txt):
+                continue
+            raw_bb = rec.get("bbox_pt")
+            if not isinstance(raw_bb, (list, tuple)) or len(raw_bb) != 4:
+                continue
+            try:
+                bx0, by0, bx1, by1 = (float(raw_bb[0]), float(raw_bb[1]), float(raw_bb[2]), float(raw_bb[3]))
+                fs_pt = float(rec.get("raw_pt") or rec.get("eff_pt") or max(6.0, by1 - by0))
+            except (TypeError, ValueError):
+                continue
+            ticks.append((by1, bx0, bx1, fs_pt, txt))
+
+    if len(ticks) < 2:
+        return []
+
+    # Group into horizontal x-axis strips sharing y within <= 1.5 pt
+    ticks.sort(key=lambda t: (t[0], t[1]))
+    rows: list[list[tuple[float, float, float, float, str]]] = []
+    for tk in ticks:
+        if rows and abs(tk[0] - rows[-1][0][0]) <= 1.5:
+            rows[-1].append(tk)
+        else:
+            rows.append([tk])
+
+    findings: list[dict[str, Any]] = []
+    seen_pairs: set[tuple[str, str, int]] = set()
+    for row in rows:
+        if len(row) < 2:
+            continue
+        row.sort(key=lambda t: (t[1], t[2]))
+        for prev_t, curr_t in zip(row, row[1:]):
+            py, px0, px1, pfs, ptxt = prev_t
+            cy, cx0, cx1, cfs, ctxt = curr_t
+            if ptxt == ctxt and abs(cx0 - px0) < 0.1:
+                continue
+            gap_pt = cx0 - px1
+            thresh_pt = max(float(min_clearance_pt), float(em_crowding_ratio) * max(pfs, cfs))
+            if gap_pt < thresh_pt:
+                pkey = (ptxt, ctxt, int(round(py)))
+                if pkey in seen_pairs:
+                    continue
+                seen_pairs.add(pkey)
+                mode = "overlap_or_lt_1pt" if gap_pt < float(min_clearance_pt) else "crowded_below_em_floor"
+                findings.append(
+                    {
+                        "rule_code": "XTICK_LABEL_COLLISION_DETECTED",
+                        "severity": "WARNING",
+                        "evidence_tier": "TIER2_CONTEXTUAL_CANDIDATE_FOR_PRO_SEAT",
+                        "line": 1,
+                        "file": eff_file,
+                        "left_label": ptxt,
+                        "right_label": ctxt,
+                        "gap_pt": round(gap_pt, 3),
+                        "threshold_pt": round(thresh_pt, 3),
+                        "collision_mode": mode,
+                        "y_pt": round(py, 2),
+                        "detail": (
+                            f"Adjacent numeric x-axis ticks {ptxt!r} and {ctxt!r} at y={py:.1f} pt "
+                            f"have clearance {gap_pt:.2f} pt (< {thresh_pt:.2f} pt threshold; {mode}); "
+                            "widen axis or reduce tick density to prevent fused tick labels."
+                        ),
+                    }
+                )
+    return findings
 _RATIO_CI_BRACKET_RE = re.compile(
     r"\[\s*(\d+(?:\.\d+)?)\s*(?:[-–—−,]|to)\s*(\d+(?:\.\d+)?)\s*\]",
     re.IGNORECASE,
@@ -1940,7 +2178,7 @@ def audit_canvas_footnote_and_inference_labels(
     if not norm_entries:
         return findings
 
-    # 1. UNDEFINED_FOOTNOTE_GLYPH
+    # 1. UNDEFINED_FOOTNOTE_GLYPH (v4.1.0 multi-footnote clause parser)
     refs_by_glyph: dict[str, list[str]] = {g: [] for g in _FOOTNOTE_GLYPHS_V410}
     defs_seen: set[str] = set()
     for txt, bb in norm_entries:
@@ -1949,23 +2187,36 @@ def audit_canvas_footnote_and_inference_labels(
             ln = raw_ln.strip()
             if not ln:
                 continue
-            stripped_lead = ln.lstrip(" \t-•*")
-            for g in _FOOTNOTE_GLYPHS_V410:
-                if g not in ln:
-                    continue
-                is_def = False
-                if stripped_lead.startswith(g) and len(stripped_lead.replace(g, "", 1).strip(" :=-–—")) >= 3:
-                    is_def = True
-                elif _FOOTNOTE_HEADER_DEF_RE.match(ln):
-                    is_def = True
-                elif in_bottom_band and (len(ln) >= 18 or _FOOTNOTE_KW_DEF_RE.search(ln)):
-                    is_def = True
-                if is_def:
-                    defs_seen.add(g)
-                    continue
-                # Non-definition occurrence attached to a row/panel label
-                if re.search(rf"\S\s*{re.escape(g)}", ln) or ln.rstrip().endswith(g):
-                    refs_by_glyph[g].append(ln[:100])
+            ln_is_header_def = bool(_FOOTNOTE_HEADER_DEF_RE.match(ln))
+            ln_is_bottom_def = bool(in_bottom_band and (len(ln) >= 18 or _FOOTNOTE_KW_DEF_RE.search(ln)))
+            clauses = [c.strip() for c in _FOOTNOTE_CLAUSE_SPLIT_RE.split(ln) if c.strip()]
+            if not clauses:
+                clauses = [ln]
+            for cl in clauses:
+                cl_lead = cl.lstrip(" \t-•*")
+                is_legend_key = bool(_LEGEND_MARKER_LEAD_RE.match(cl_lead))
+                for g in _FOOTNOTE_GLYPHS_V410:
+                    if g not in cl:
+                        continue
+                    is_def = False
+                    if cl_lead.startswith(g):
+                        after_g = cl_lead[len(g) :]
+                        if re.match(r"^\s*[=:]", after_g) and len(after_g.strip(" :=-–—")) >= 1:
+                            is_def = True
+                        elif re.match(r"^\s*[A-Za-z0-9%]", after_g) and len(after_g.strip(" :=-–—")) >= 3:
+                            is_def = True
+                    elif is_legend_key:
+                        is_def = True
+                    elif ln_is_header_def:
+                        is_def = True
+                    elif ln_is_bottom_def and len(cl_lead) >= 12 and _FOOTNOTE_KW_DEF_RE.search(cl_lead):
+                        is_def = True
+                    if is_def:
+                        defs_seen.add(g)
+                        continue
+                    # Non-definition occurrence attached to a row/panel label
+                    if re.search(rf"\S\s*{re.escape(g)}", cl) or cl.rstrip().endswith(g):
+                        refs_by_glyph[g].append(cl[:100])
 
     for g in _FOOTNOTE_GLYPHS_V410:
         if refs_by_glyph[g] and g not in defs_seen:
