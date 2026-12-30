@@ -22,6 +22,8 @@
     "output_png_sha256": { "type": "string" },
     "figure_texts": { "type": "array", "items": { "type": "object" } },
     "figure_legends": { "type": "array", "items": { "type": "object" } },
+    "figure_footer_right_margin_pt": { "type": ["number", "null"] },
+    "panel_header_boxes_pt": { "type": "array", "items": { "type": "object" } },
     "figure_size_in": {
       "type": "array",
       "items": { "type": "number", "exclusiveMinimum": 0 },
@@ -197,7 +199,15 @@
                 "point_index": { "type": ["integer", "null"] }
               }
             }
-          }
+          },
+          "heatmap_cell_text_contrasts": { "type": "array", "items": { "type": "object" } },
+          "colored_text_contrasts": { "type": "array", "items": { "type": "object" } },
+          "curve_polylines_pt": { "type": "array", "items": { "type": "object" } },
+          "whisker_segments_pt": { "type": "array", "items": { "type": "object" } },
+          "rug_ticks_pt": { "type": "array", "items": { "type": "object" } },
+          "annotation_arrows_pt": { "type": "array", "items": { "type": "object" } },
+          "y_row_centers_pt": { "type": "array", "items": { "type": "number" } },
+          "x_col_centers_pt": { "type": "array", "items": { "type": "number" } }
         }
       }
     },

@@ -150,7 +150,7 @@ def check_ylabel_row_center_drift(scene: Mapping[str, Any]) -> List[Dict[str, An
     "SPINE_MARKER_BISECTION",
     tier="TIER1_HARD_BLOCK_PROVEN",
     stage="scene_graph",
-    description="Flag plotted markers whose center-to-spine clearance is < 0.85 * marker_radius_pt.",
+    description="Flag plotted markers whose center-to-spine clearance is < 0.85 * r OR edge-to-spine clearance is < 0.8 pt.",
 )
 def check_spine_marker_bisection(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
     hits: List[Dict[str, Any]] = []
@@ -158,7 +158,10 @@ def check_spine_marker_bisection(scene: Mapping[str, Any]) -> List[Dict[str, Any
     for ax in scene.get("axes") or []:
         ax_idx = int(ax.get("axes_index") or 0)
         for sc in ax.get("spine_clearances") or []:
-            if bool(sc.get("bisected")):
+            cl = float(sc.get("min_clearance_pt") or 0.0)
+            mr = float(sc.get("marker_radius_pt") or 0.0)
+            edge_gap = cl - mr
+            if bool(sc.get("bisected")) or (mr > 0.2 and edge_gap < 0.8):
                 hits.append(
                     {
                         "rule_code": "SPINE_MARKER_BISECTION",
@@ -168,12 +171,12 @@ def check_spine_marker_bisection(scene: Mapping[str, Any]) -> List[Dict[str, Any
                         "file": fname,
                         "axes_index": ax_idx,
                         "side": str(sc.get("side") or ""),
-                        "min_clearance_pt": round(float(sc.get("min_clearance_pt") or 0.0), 2),
-                        "marker_radius_pt": round(float(sc.get("marker_radius_pt") or 0.0), 2),
+                        "min_clearance_pt": round(cl, 2),
+                        "edge_clearance_pt": round(edge_gap, 2),
+                        "marker_radius_pt": round(mr, 2),
                         "detail": (
-                            f"Axes[{ax_idx}] marker bisects {sc.get('side')} spine "
-                            f"(clearance={float(sc.get('min_clearance_pt') or 0.0):.2f} pt < "
-                            f"0.85 * r={0.85 * float(sc.get('marker_radius_pt') or 0.0):.2f} pt)."
+                            f"Axes[{ax_idx}] marker bisects/grazes {sc.get('side')} spine "
+                            f"(center_clearance={cl:.2f} pt, edge_gap={edge_gap:.2f} pt, r={mr:.2f} pt)."
                         ),
                     }
                 )

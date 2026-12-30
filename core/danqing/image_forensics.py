@@ -30,7 +30,7 @@ from scipy import fft as scipy_fft
 
 try:
     import cv2 as _CV2  # type: ignore[import-not-found]
-except Exception:  # noqa: BLE001
+except ImportError:
     _CV2 = None
 
 DIHEDRAL_TRANSFORMS: tuple[str, ...] = (
@@ -262,7 +262,7 @@ def _decode_pdf_image_to_rgb_and_gray01(xo: pikepdf.Object) -> tuple[np.ndarray,
         pimg = pikepdf.PdfImage(xo)
         pil_im = pimg.as_pil_image()
         return _pil_to_rgb_and_gray01(pil_im)
-    except Exception:
+    except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
         try:
             w = int(xo.get("/Width", 0))
             h = int(xo.get("/Height", 0))
@@ -275,7 +275,7 @@ def _decode_pdf_image_to_rgb_and_gray01(xo: pikepdf.Object) -> tuple[np.ndarray,
                 if len(raw) == w * h:
                     g = np.frombuffer(raw, dtype=np.uint8).reshape((h, w)).astype(np.float64) / 255.0
                     return np.stack([g, g, g], axis=-1), g
-        except Exception:
+        except (AttributeError, OSError, RuntimeError, TypeError, ValueError):
             return None
     return None
 
@@ -331,7 +331,7 @@ def extract_pdf_raster_occurrences(
                     return
                 try:
                     ops = pikepdf.parse_content_stream(stream_obj)
-                except Exception:
+                except (AttributeError, RuntimeError, TypeError, ValueError):
                     return
                 ctm = ctm0
                 stack: list[tuple[float, float, float, float, float, float]] = []
@@ -995,7 +995,7 @@ def _shift_invariant_ink_diff(
     tol_thresh: float = 235.0,
     dilate_px: int = 3,
     grad_thresh: float = 20.0,
-    grad_dilate_px: int = 2,
+    grad_dilate_px: int = 1,
     skip_footer_strip: bool = False,
 ) -> dict[str, int]:
     """Compute shift-invariant morphological ink diff between a slide render and its local plate."""
@@ -1060,8 +1060,7 @@ def _shift_invariant_ink_diff(
         g_p = _luminance_grad_mag(pg_c)
         g_s = _luminance_grad_mag(sg_c)
         aa_edge_zone = (g_p > float(grad_thresh)) | (g_s > float(grad_thresh))
-        # Use radius 1 inside already-eroded shared interior so 5-px thin lines stay auditable
-        eff_gd = min(1, int(grad_dilate_px)) if int(grad_dilate_px) > 0 else 0
+        eff_gd = max(0, int(grad_dilate_px))
         if eff_gd > 0 and aa_edge_zone.any():
             aa_edge_zone = binary_dilation(aa_edge_zone, iterations=eff_gd)
         shared_interior = shared_interior & ~aa_edge_zone
@@ -1170,7 +1169,7 @@ def verify_pptx_media_sync(
         try:
             with Image.open(io.BytesIO(data)) as im:
                 return int(im.width), int(im.height)
-        except Exception:
+        except (OSError, ValueError, TypeError):
             return None
 
     local_sha_to_plates: dict[str, list[str]] = {}
@@ -1230,7 +1229,7 @@ def verify_pptx_media_sync(
                 m_ar = float(im_m.width) / max(1.0, float(im_m.height))
                 m_th = np.asarray(im_m.convert("L").resize((48, 28), Image.Resampling.BILINEAR), dtype=np.float32)
                 m_rgb = np.asarray(im_m.convert("RGB"))
-        except Exception:
+        except (OSError, ValueError, TypeError):
             return None, -1
         cands = []
         for lp, p_ar, p_th in _get_thumb_index():
@@ -1507,9 +1506,9 @@ def verify_slides_sync(
     ink_thresh: float = 200.0,
     tol_thresh: float = 235.0,
     max_ink_diff_px: int = 0,
-    max_chroma_swap_px: int = 25,
+    max_chroma_swap_px: int = 10,
     grad_thresh: float = 20.0,
-    grad_dilate_px: int = 2,
+    grad_dilate_px: int = 1,
     skip_footer_strip: bool = False,
     serial: bool = False,
     max_workers: int | None = None,
@@ -1596,6 +1595,13 @@ def verify_slides_sync(
                 pairs.append((idx_s, sp, plate_by_stem[sp.stem.lower()]))
         if not pairs and slide_pngs and plate_pngs:
             eff_slides = slide_pngs[1:] if len(slide_pngs) == len(plate_pngs) + 1 else slide_pngs
+            import warnings as _warnings
+
+            _warnings.warn(
+                "verify_slides_sync fell back to positional zip pairing (filenames did not match slide numbers/stems).",
+                UserWarning,
+                stacklevel=2,
+            )
             for idx_s, (sp, pp) in enumerate(zip(eff_slides, plate_pngs), start=1):
                 m_sn = re.search(r"(\d+)", sp.stem)
                 sn_int = int(m_sn.group(1)) if m_sn else idx_s

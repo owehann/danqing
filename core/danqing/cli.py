@@ -38,7 +38,7 @@ from .visual_hygiene import audit_visual_bundle
 from .visual_kb import load_domain_knowledge_context
 from .vlm_forensics import audit_vlm_bundle
 
-DANQING_VERSION = "5.1.0"
+DANQING_VERSION = "5.2.0"
 DANQING_SUPPORTED_SCHEMAS = (
     "triad.envelope.v1",
     "triad.finding.v1",
@@ -273,9 +273,9 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--ink-thresh", type=float, default=200.0, dest="ink_thresh", help="Dark ink luminance threshold (default: 200)")
     p_sync.add_argument("--tol-thresh", type=float, default=235.0, dest="tol_thresh", help="Tolerance band luminance threshold (default: 235)")
     p_sync.add_argument("--max-ink-diff-px", type=int, default=0, dest="max_ink_diff_px", help="Maximum allowed shift-invariant ink diff pixels (default: 0)")
-    p_sync.add_argument("--max-chroma-swap-px", type=int, default=25, dest="max_chroma_swap_px", help="Maximum allowed eroded interior chroma-swap pixels (default: 25)")
+    p_sync.add_argument("--max-chroma-swap-px", type=int, default=10, dest="max_chroma_swap_px", help="Maximum allowed eroded interior chroma-swap pixels (default: 10)")
     p_sync.add_argument("--grad-thresh", type=float, default=20.0, dest="grad_thresh", help="Luminance gradient threshold excluding text-to-tile AA halos from chroma check (default: 20.0; 0 disables)")
-    p_sync.add_argument("--grad-dilate-px", type=int, default=2, dest="grad_dilate_px", help="Dilation radius in px around high-luminance-gradient transitions (default: 2)")
+    p_sync.add_argument("--grad-dilate-px", type=int, default=1, dest="grad_dilate_px", help="Dilation radius in px around high-luminance-gradient transitions (default: 1)")
     p_sync.add_argument("--skip-footer-strip", action="store_true", dest="skip_footer_strip", help="Compare full-canvas slide thumbnails directly without footer-band stripping")
     p_sync.add_argument("-o", "--output", default="", dest="output_path", help="Optional JSON report destination path")
     p_sync.add_argument("--emit-defect-tickets", default="", dest="emit_defect_tickets", help="Write Contract E suite.defect_ticket.v1.1 JSON")
@@ -432,13 +432,17 @@ def main(argv: Sequence[str] | None = None) -> int:
 
             insp_findings = list(res.get("findings") or [])
             diag_i = res.get("diagnostics") or {}
-            if diag_i.get("colorblind_deutan_safe") is False:
+            if diag_i.get("colorblind_3cvd_safe") is False or diag_i.get("colorblind_deutan_safe") is False:
                 insp_findings.append(
                     {
                         "rule_code": "COLORBLIND_DEUTAN_UNSAFE",
                         "severity": "HIGH",
                         "file": str(ns.file_path),
-                        "detail": f"min_de2000_deutan={diag_i.get('min_de2000_deutan')}",
+                        "detail": (
+                            f"min_de2000_deutan={diag_i.get('min_de2000_deutan')}, "
+                            f"protan={diag_i.get('min_de2000_protan')}, "
+                            f"tritan={diag_i.get('min_de2000_tritan')}"
+                        ),
                     }
                 )
             emit_triad_findings(
@@ -880,17 +884,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "min_de2000_protan": diag.get("min_de2000_protan"),
                     "min_de2000_tritan": diag.get("min_de2000_tritan"),
                     "colorblind_deutan_safe": diag.get("colorblind_deutan_safe"),
+                    "colorblind_protan_safe": diag.get("colorblind_protan_safe"),
+                    "colorblind_tritan_safe": diag.get("colorblind_tritan_safe"),
+                    "colorblind_3cvd_safe": diag.get("colorblind_3cvd_safe"),
                     "g3_apca_min_lc": diag.get("g3_apca_min_lc"),
                 }
             )
-            if diag.get("colorblind_deutan_safe") is False:
+            if diag.get("colorblind_3cvd_safe") is False or diag.get("colorblind_deutan_safe") is False:
                 findings_vc.append(
                     {
                         "severity": "HIGH",
                         "rule_code": "COLORBLIND_DEUTAN_UNSAFE",
                         "file_line": ip.name,
-                        "summary": f"Panel min_de2000_deutan={diag.get('min_de2000_deutan')} < 8.0",
-                        "evidence_quote": f"deutan_safe=false, min_de2000_deutan={diag.get('min_de2000_deutan')}",
+                        "summary": (
+                            f"Panel 3-CVD min_de2000: deutan={diag.get('min_de2000_deutan')}, "
+                            f"protan={diag.get('min_de2000_protan')}, tritan={diag.get('min_de2000_tritan')} (< 8.0)"
+                        ),
+                        "evidence_quote": (
+                            f"deutan={diag.get('min_de2000_deutan')}, "
+                            f"protan={diag.get('min_de2000_protan')}, tritan={diag.get('min_de2000_tritan')}"
+                        ),
                         "falsification_test": f"danqing inspect --json {ip.name}",
                     }
                 )

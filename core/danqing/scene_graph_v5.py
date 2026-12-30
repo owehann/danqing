@@ -135,8 +135,40 @@ def _hex_from_cmap_norm(mappable: Any, val: float) -> str:
         return "NONE"
 
 
-def verify_scene_graph_integrity(scene: Mapping[str, Any], *, require_art_keys: bool = True) -> List[str]:
-    """Verify `scene_sha256` and required schema keys; return list of violation strings."""
+def _wcag_srgb_lin(c: float) -> float:
+    return c / 12.92 if c <= 0.04045 else ((c + 0.055) / 1.055) ** 2.4
+
+
+def _wcag_rel_luminance(hx: str) -> float:
+    if not hx or hx == "NONE" or len(hx) != 7:
+        return 1.0
+    rgb = _hex_to_rgb01(hx)
+    return 0.2126 * _wcag_srgb_lin(float(rgb[0])) + 0.7152 * _wcag_srgb_lin(float(rgb[1])) + 0.0722 * _wcag_srgb_lin(float(rgb[2]))
+
+
+def _wcag_contrast_ratio(fg_hex: str, bg_hex: str) -> float:
+    l1 = _wcag_rel_luminance(fg_hex)
+    l2 = _wcag_rel_luminance(bg_hex)
+    hi, lo = (l1, l2) if l1 >= l2 else (l2, l1)
+    return (hi + 0.05) / (lo + 0.05)
+
+
+def _is_neutral_dark_hex(hx: str) -> bool:
+    if not hx or hx == "NONE" or len(hx) != 7:
+        return True
+    rgb = _hex_to_rgb01(hx)
+    sat = float(rgb.max() - rgb.min())
+    lum = float(0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2])
+    return sat < 0.08 and lum <= 0.35
+
+
+def verify_scene_graph_integrity(
+    scene: Mapping[str, Any],
+    *,
+    require_art_keys: bool = True,
+    output_path: str | Path | None = None,
+) -> List[str]:
+    """Verify `scene_sha256`, required schema keys, and optional rendered output file SHA-256."""
     errs: List[str] = []
     if not isinstance(scene, Mapping):
         return ["SCENE_GRAPH_NOT_OBJECT"]
@@ -149,6 +181,17 @@ def verify_scene_graph_integrity(scene: Mapping[str, Any], *, require_art_keys: 
         calc = _canon_sha256(scene)
         if calc != stored:
             errs.append(f"SCENE_GRAPH_SHA256_MISMATCH: stored={stored[:12]} computed={calc[:12]}")
+    if output_path is not None:
+        op = Path(output_path).expanduser().resolve()
+        exp_out_sha = str(scene.get("output_sha256") or scene.get("output_png_sha256") or "").strip().lower()
+        if not op.is_file():
+            errs.append(f"SCENE_GRAPH_OUTPUT_MISSING: {op}")
+        elif len(exp_out_sha) == 64:
+            act_sha = hashlib.sha256(op.read_bytes()).hexdigest()
+            if act_sha != exp_out_sha:
+                errs.append(
+                    f"SCENE_GRAPH_OUTPUT_SHA_MISMATCH: expected={exp_out_sha[:12]} actual={act_sha[:12]}"
+                )
     axes = scene.get("axes")
     if not isinstance(axes, list):
         errs.append("SCENE_GRAPH_MISSING_AXES")
@@ -197,6 +240,10 @@ def _colorbar_lookup(fig: Any) -> Dict[int, str]:
             mapp = getattr(cb, "mappable", None)
             if mapp is not None:
                 cb_map[id(mapp)] = str(getattr(cb, "extend", "neither") or "neither")
+        elif str(getattr(ax_c, "get_label", lambda: "")() or "") == "<colorbar>":
+            # Fallback when Matplotlib creates labeled colorbar axes without _colorbar attribute
+            for col_c in getattr(ax_c, "collections", ()):
+                cb_map.setdefault(id(col_c), "neither")
     return cb_map
 
 
@@ -1048,9 +1095,10 @@ def extract_scene_graph_v1(
                 continue
 
     axes_payload: List[Dict[str, Any]] = []
+    panel_header_boxes_pt: List[Dict[str, Any]] = []
     for ax_idx, ax in enumerate(getattr(fig, "axes", ())):
         # Skip pure colorbar axes, hidden axes, and zoom insets as primary data panels
-        if getattr(ax, "_colorbar", None) is not None:
+        if getattr(ax, "_colorbar", None) is not None or str(ax.get_label() or "") == "<colorbar>":
             continue
         if not ax.get_visible() or getattr(ax, "_danqing_zoom_inset", False):
             continue
@@ -1074,9 +1122,41 @@ def extract_scene_graph_v1(
         text_nodes: List[Dict[str, Any]] = []
         plotted_points: List[Dict[str, Any]] = []
         arrows: List[Dict[str, Any]] = []
+        annotation_arrows_pt: List[Dict[str, Any]] = []
         boxes: List[Dict[str, Any]] = []
         heatmap_cells: List[Dict[str, Any]] = []
+        heatmap_cell_text_contrasts: List[Dict[str, Any]] = []
+        colored_text_contrasts: List[Dict[str, Any]] = []
+        curve_polylines_pt: List[Dict[str, Any]] = []
+        whisker_segments_pt: List[Dict[str, Any]] = []
+        elbow_segments_pt: List[Dict[str, Any]] = []
+        rug_ticks_pt: List[Dict[str, Any]] = []
+        legend_bboxes_pt: List[List[float]] = []
         errorbars: List[Dict[str, Any]] = []
+
+        xl0_lim, xl1_lim = ax.get_xlim()
+        yl0_lim, yl1_lim = ax.get_ylim()
+        x_span_lim = max(abs(float(xl1_lim) - float(xl0_lim)), 1e-9)
+        y_span_lim = max(abs(float(yl1_lim) - float(yl0_lim)), 1e-9)
+        x_min_lim, x_max_lim = min(float(xl0_lim), float(xl1_lim)), max(float(xl0_lim), float(xl1_lim))
+        y_min_lim, y_max_lim = min(float(yl0_lim), float(yl1_lim)), max(float(yl0_lim), float(yl1_lim))
+        ax_x0_pt, ax_y0_pt, ax_x1_pt, ax_y1_pt = bbox_pt
+        ax_w_pt = max(ax_x1_pt - ax_x0_pt, 1.0)
+        ax_h_pt = max(ax_y1_pt - ax_y0_pt, 1.0)
+
+        def _check_spine_hit(px0: float, py0: float, px1: float, py1: float, orient: str) -> Tuple[bool, str]:
+            # Flag whisker hitting/crossing the visible axes edge (only when endpoints span significant length)
+            if orient == "h" and abs(px1 - px0) >= 1.5:
+                if min(px0, px1) <= ax_x0_pt + 0.6 and max(px0, px1) > ax_x0_pt + 1.5:
+                    return True, "left"
+                if max(px0, px1) >= ax_x1_pt - 0.6 and min(px0, px1) < ax_x1_pt - 1.5:
+                    return True, "right"
+            if orient == "v" and abs(py1 - py0) >= 1.5:
+                if min(py0, py1) <= ax_y0_pt + 0.6 and max(py0, py1) > ax_y0_pt + 1.5:
+                    return True, "bottom"
+                if max(py0, py1) >= ax_y1_pt - 0.6 and min(py0, py1) < ax_y1_pt - 1.5:
+                    return True, "top"
+            return False, ""
 
         bar_patch_ids: set[int] = set()
         for cont in getattr(ax, "containers", ()):
@@ -1181,6 +1261,7 @@ def extract_scene_graph_v1(
                 )
 
         # 2. BarContainer & ErrorbarContainer
+        eb_lc_ids: set[int] = set()
         for cont in getattr(ax, "containers", ()):
             clbl = str(cont.get_label() or "").strip()
             if isinstance(cont, ErrorbarContainer):
@@ -1195,6 +1276,31 @@ def extract_scene_graph_v1(
                         "n_barlinecols": len(barlinecols or ()),
                     }
                 )
+                for blc in (barlinecols or ()):
+                    eb_lc_ids.add(id(blc))
+                    lc_hex_eb, _ = _first_color_hex(blc.get_colors()) if hasattr(blc, "get_colors") else ("NONE", 0.0)
+                    for seg in (blc.get_segments() if hasattr(blc, "get_segments") else ()):
+                        if len(seg) < 2:
+                            continue
+                        try:
+                            sp0 = ax.transData.transform((float(seg[0][0]), float(seg[0][1])))
+                            sp1 = ax.transData.transform((float(seg[-1][0]), float(seg[-1][1])))
+                        except (TypeError, ValueError):
+                            continue
+                        px0, py0 = float(sp0[0]) * px_to_pt, float(sp0[1]) * px_to_pt
+                        px1, py1 = float(sp1[0]) * px_to_pt, float(sp1[1]) * px_to_pt
+                        orient = "h" if abs(py1 - py0) <= 0.8 else ("v" if abs(px1 - px0) <= 0.8 else "d")
+                        if orient in ("h", "v"):
+                            hit, hside = _check_spine_hit(px0, py0, px1, py1, orient)
+                            whisker_segments_pt.append({
+                                "orientation": orient,
+                                "p0_pt": [round(px0, 2), round(py0, 2)],
+                                "p1_pt": [round(px1, 2), round(py1, 2)],
+                                "hits_spine_lim": bool(hit),
+                                "side": hside,
+                                "label": clbl,
+                                "color_hex": lc_hex_eb,
+                            })
                 continue
             if clbl and not clbl.startswith("_") and len(cont) > 0:
                 p0 = next((pp for pp in cont if hasattr(pp, "get_visible") and pp.get_visible()), cont[0])
@@ -1261,10 +1367,46 @@ def extract_scene_graph_v1(
                     )
                     _add_cmap_stops(col)
             mk_col = _extract_marker_from_path_collection(col) if isinstance(col, PathCollection) else "collection"
+            from matplotlib.collections import LineCollection as _LC
+
+            if isinstance(col, _LC) and id(col) not in eb_lc_ids:
+                lc_hex_c, _ = _first_color_hex(col.get_colors()) if hasattr(col, "get_colors") else ("NONE", 0.0)
+                segs_c = col.get_segments() if hasattr(col, "get_segments") else []
+                short_edge_ticks: List[Dict[str, Any]] = []
+                for seg in segs_c:
+                    if len(seg) < 2:
+                        continue
+                    try:
+                        sp0 = ax.transData.transform((float(seg[0][0]), float(seg[0][1])))
+                        sp1 = ax.transData.transform((float(seg[-1][0]), float(seg[-1][1])))
+                    except (TypeError, ValueError):
+                        continue
+                    px0, py0 = float(sp0[0]) * px_to_pt, float(sp0[1]) * px_to_pt
+                    px1, py1 = float(sp1[0]) * px_to_pt, float(sp1[1]) * px_to_pt
+                    seg_len = math.hypot(px1 - px0, py1 - py0)
+                    orient = "h" if abs(py1 - py0) <= 0.8 else ("v" if abs(px1 - px0) <= 0.8 else "d")
+                    if orient in ("h", "v") and seg_len >= 1.5:
+                        near_bot = max(py0, py1) <= ax_y0_pt + 0.22 * ax_h_pt
+                        near_top = min(py0, py1) >= ax_y1_pt - 0.22 * ax_h_pt
+                        near_left = max(px0, px1) <= ax_x0_pt + 0.22 * ax_w_pt
+                        if seg_len <= 14.0 and ((orient == "v" and (near_bot or near_top)) or (orient == "h" and near_left)):
+                            short_edge_ticks.append({
+                                "p0_pt": [round(px0, 2), round(py0, 2)],
+                                "p1_pt": [round(px1, 2), round(py1, 2)],
+                                "label": lbl,
+                            })
+                        elif seg_len >= 6.0:
+                            elbow_segments_pt.append({
+                                "p0_pt": [round(px0, 2), round(py0, 2)],
+                                "p1_pt": [round(px1, 2), round(py1, 2)],
+                                "kind": "lc",
+                            })
+                if len(short_edge_ticks) >= 3:
+                    rug_ticks_pt.extend(short_edge_ticks)
             if isinstance(col, PathCollection):
                 col_tr = getattr(col, "get_offset_transform", lambda: None)()
                 offs = col.get_offsets() if hasattr(col, "get_offsets") else np.empty((0, 2))
-                if offs is not None and len(offs) > 0 and (col_tr is None or col_tr is ax.transData) and len(offs) <= 50:
+                if offs is not None and len(offs) > 0 and (col_tr is None or col_tr is ax.transData) and len(offs) <= 400:
                     sizes = col.get_sizes() if hasattr(col, "get_sizes") else np.array([36.0])
                     fcs_arr = col.get_facecolors()
                     ecs_arr = col.get_edgecolors()
@@ -1360,18 +1502,42 @@ def extract_scene_graph_v1(
                     ext = img.get_extent()
                     x0_e, x1_e, y0_e, y1_e = float(ext[0]), float(ext[1]), float(ext[2]), float(ext[3])
                     dx_c = (x1_e - x0_e) / max(ncols_m, 1)
-                    dy_c = (y1_e - y0_e) / max(nrows_m, 1)
-                    # Build lookup of cell texts positioned near (col, row)
-                    cell_tx_map: Dict[Tuple[int, int], str] = {}
+                    # [V6 P1-10 FIX]: Respect AxesImage.origin ('upper' vs 'lower') AND ax.invert_yaxis()!
+                    # In Matplotlib, origin='upper' places vals[0, :] adjacent to y1_e (-0.5) stepping toward y0_e (nrows-0.5),
+                    # whereas origin='lower' places vals[0, :] adjacent to y0_e stepping toward y1_e.
+                    img_origin = str(getattr(img, "origin", "upper") or "upper").lower()
+                    y_arr0 = y1_e if img_origin == "upper" else y0_e
+                    y_arr1 = y0_e if img_origin == "upper" else y1_e
+                    dy_arr = (y_arr1 - y_arr0) / max(nrows_m, 1)
+                    # Build lookup of cell texts + text colors positioned inside each cell
+                    cell_tx_map: Dict[Tuple[int, int], Tuple[str, str, float, List[float]]] = {}
                     for tx in ax.texts:
                         if not tx.get_visible():
                             continue
                         try:
                             px_d, py_d = tx.get_position()
                             ci = int(math.floor((float(px_d) - x0_e) / dx_c)) if abs(dx_c) > 1e-9 else -1
-                            ri = int(math.floor((float(py_d) - y0_e) / dy_c)) if abs(dy_c) > 1e-9 else -1
+                            ri = int(math.floor((float(py_d) - y_arr0) / dy_arr)) if abs(dy_arr) > 1e-9 else -1
                             if 0 <= ri < nrows_m and 0 <= ci < ncols_m:
-                                cell_tx_map[(ri, ci)] = str(tx.get_text() or "").strip()
+                                t_hx, _ = _rgba_to_hex(tx.get_color())
+                                if t_hx == "NONE":
+                                    t_hx = "#000000"
+                                try:
+                                    tbb_c = tx.get_window_extent(renderer=renderer)
+                                    tbb_pt_c = [
+                                        round(float(tbb_c.x0) * px_to_pt, 2),
+                                        round(float(tbb_c.y0) * px_to_pt, 2),
+                                        round(float(tbb_c.x1) * px_to_pt, 2),
+                                        round(float(tbb_c.y1) * px_to_pt, 2),
+                                    ]
+                                except (RuntimeError, ValueError):
+                                    tbb_pt_c = [0.0, 0.0, 0.0, 0.0]
+                                cell_tx_map[(ri, ci)] = (
+                                    str(tx.get_text() or "").strip(),
+                                    t_hx,
+                                    round(float(tx.get_fontsize() or 0.0) * scale, 2),
+                                    tbb_pt_c,
+                                )
                         except (TypeError, ValueError):
                             continue
                     for ri in range(nrows_m):
@@ -1390,10 +1556,17 @@ def extract_scene_graph_v1(
                                 fill_hx = "#FFFFFF"
                             if fill_hx == "NONE":
                                 fill_hx = "#FFFFFF"
-                            txt_c = cell_tx_map.get((ri, ci), "")
+                            tx_info = cell_tx_map.get((ri, ci))
+                            txt_c = tx_info[0] if tx_info else ""
                             is_nd = (not math.isfinite(cell_v) and vals.ndim == 2) or (txt_c.lower() in {"nd", "n/d", "not done", "no data", "na", "n/a"})
-                            cx0_p, cy0_p = ax.transData.transform((x0_e + ci * dx_c, y0_e + ri * dy_c))
-                            cx1_p, cy1_p = ax.transData.transform((x0_e + (ci + 1) * dx_c, y0_e + (ri + 1) * dy_c))
+                            cx0_p, cy0_p = ax.transData.transform((x0_e + ci * dx_c, y_arr0 + ri * dy_arr))
+                            cx1_p, cy1_p = ax.transData.transform((x0_e + (ci + 1) * dx_c, y_arr0 + (ri + 1) * dy_arr))
+                            c_bb_pt = [
+                                round(min(float(cx0_p), float(cx1_p)) * px_to_pt, 2),
+                                round(min(float(cy0_p), float(cy1_p)) * px_to_pt, 2),
+                                round(max(float(cx0_p), float(cx1_p)) * px_to_pt, 2),
+                                round(max(float(cy0_p), float(cy1_p)) * px_to_pt, 2),
+                            ]
                             col_lbl = xt_lbls[ci] if ci < len(xt_lbls) else f"col_{ci}"
                             heatmap_cells.append(
                                 {
@@ -1404,14 +1577,22 @@ def extract_scene_graph_v1(
                                     "fill_hex": fill_hx,
                                     "is_nd": bool(is_nd),
                                     "has_measured_value": bool(math.isfinite(cell_v)) if vals.ndim == 2 else bool(np.all(np.isfinite(vals[ri, ci, :3]))),
-                                    "bbox_pt": [
-                                        round(min(float(cx0_p), float(cx1_p)) * px_to_pt, 2),
-                                        round(min(float(cy0_p), float(cy1_p)) * px_to_pt, 2),
-                                        round(max(float(cx0_p), float(cx1_p)) * px_to_pt, 2),
-                                        round(max(float(cy0_p), float(cy1_p)) * px_to_pt, 2),
-                                    ],
+                                    "bbox_pt": c_bb_pt,
                                 }
                             )
+                            if tx_info and txt_c:
+                                heatmap_cell_text_contrasts.append(
+                                    {
+                                        "row": ri,
+                                        "col": ci,
+                                        "text": txt_c,
+                                        "text_hex": tx_info[1],
+                                        "bg_hex": fill_hx,
+                                        "contrast_ratio": round(_wcag_contrast_ratio(tx_info[1], fill_hx), 2),
+                                        "eff_font_pt": tx_info[2],
+                                        "bbox_pt": tx_info[3],
+                                    }
+                                )
 
         # Also harvest grid-aligned Rectangle patch heatmaps when ax.images is empty
         if not heatmap_cells and boxes:
@@ -1425,6 +1606,9 @@ def extract_scene_graph_v1(
                     ci = min(range(len(xs_u)), key=lambda k: abs(xs_u[k] - xc_b))
                     ri = min(range(len(ys_u)), key=lambda k: abs(ys_u[k] - yc_b))
                     txt_c = ""
+                    tx_c_hex = "#000000"
+                    tx_c_pt = 0.0
+                    tx_c_bb: List[float] = [0.0, 0.0, 0.0, 0.0]
                     for tx in ax.texts:
                         if not tx.get_visible():
                             continue
@@ -1434,6 +1618,15 @@ def extract_scene_graph_v1(
                             tyc = 0.5 * (float(tbb.y0) + float(tbb.y1)) * px_to_pt
                             if bx0 - 1.0 <= txc <= bx1 + 1.0 and by0 - 1.0 <= tyc <= by1 + 1.0:
                                 txt_c = str(tx.get_text() or "").strip()
+                                th, _ = _rgba_to_hex(tx.get_color())
+                                tx_c_hex = "#000000" if th == "NONE" else th
+                                tx_c_pt = round(float(tx.get_fontsize() or 0.0) * scale, 2)
+                                tx_c_bb = [
+                                    round(float(tbb.x0) * px_to_pt, 2),
+                                    round(float(tbb.y0) * px_to_pt, 2),
+                                    round(float(tbb.x1) * px_to_pt, 2),
+                                    round(float(tbb.y1) * px_to_pt, 2),
+                                ]
                                 break
                         except (RuntimeError, ValueError):
                             continue
@@ -1450,13 +1643,92 @@ def extract_scene_graph_v1(
                             "bbox_pt": list(b["bbox_pt"]),
                         }
                     )
+                    if txt_c and b["facecolor_hex"] not in ("NONE",):
+                        heatmap_cell_text_contrasts.append(
+                            {
+                                "row": ri,
+                                "col": ci,
+                                "text": txt_c,
+                                "text_hex": tx_c_hex,
+                                "bg_hex": b["facecolor_hex"],
+                                "contrast_ratio": round(_wcag_contrast_ratio(tx_c_hex, b["facecolor_hex"]), 2),
+                                "eff_font_pt": tx_c_pt,
+                                "bbox_pt": tx_c_bb,
+                            }
+                        )
 
-        # 5. Lines (visibility-checked + 'auto' marker color resolution)
+        # 5. Lines (visibility-checked + 'auto' marker color + curve polylines + whiskers + rug ticks + elbows)
+        grid_line_ids = {id(g) for g in ax.get_xgridlines()} | {id(g) for g in ax.get_ygridlines()}
         for ln in ax.lines:
-            if not ln.get_visible():
+            if not ln.get_visible() or id(ln) in grid_line_ids:
                 continue
             lbl = str(ln.get_label() or "").strip()
             mk = str(ln.get_marker() or "None")
+            ls_ln = str(ln.get_linestyle() or "-").strip()
+            xd_ln_all, yd_ln_all = ln.get_xdata(), ln.get_ydata()
+            ln_tr = ln.get_transform()
+            if ln_tr is ax.transData and len(xd_ln_all) >= 2:
+                pts_pt_ln: List[List[float]] = []
+                pts_d_ln: List[Tuple[float, float]] = []
+                for xv, yv in zip(xd_ln_all, yd_ln_all):
+                    try:
+                        xf, yf = float(xv), float(yv)
+                    except (TypeError, ValueError):
+                        continue
+                    if not (math.isfinite(xf) and math.isfinite(yf)):
+                        continue
+                    xp, yp = ax.transData.transform((xf, yf))
+                    pts_pt_ln.append([round(float(xp) * px_to_pt, 2), round(float(yp) * px_to_pt, 2)])
+                    pts_d_ln.append((xf, yf))
+                lc_hex_p, _ = _rgba_to_hex(ln.get_color())
+                if len(pts_pt_ln) >= 3 and ls_ln not in ("None", "none", "", " "):
+                    curve_polylines_pt.append({
+                        "label": lbl,
+                        "points_pt": pts_pt_ln[:250],
+                        "color_hex": lc_hex_p,
+                        "linestyle": ls_ln,
+                    })
+                elif len(pts_pt_ln) == 2 and ls_ln not in ("None", "none", "", " "):
+                    (px0, py0), (px1, py1) = pts_pt_ln[0], pts_pt_ln[1]
+                    (dx0, dy0), (dx1, dy1) = pts_d_ln[0], pts_d_ln[1]
+                    is_h_ln = abs(py1 - py0) <= 0.8 and abs(px1 - px0) >= 1.5
+                    is_v_ln = abs(px1 - px0) <= 0.8 and abs(py1 - py0) >= 1.5
+                    span_frac_h = abs(dx1 - dx0) / x_span_lim
+                    span_frac_v = abs(dy1 - dy0) / y_span_lim
+                    # Ignore full-width/height dashed reference lines (e.g. axhline/axvline)
+                    is_ref_line = (ls_ln in ("--", ":", "-.") and (span_frac_h >= 0.85 or span_frac_v >= 0.85))
+                    if not is_ref_line and (is_h_ln or is_v_ln):
+                        orient_ln = "h" if is_h_ln else "v"
+                        seg_len_ln = math.hypot(px1 - px0, py1 - py0)
+                        if seg_len_ln >= 6.0:
+                            elbow_segments_pt.append({
+                                "p0_pt": [px0, py0],
+                                "p1_pt": [px1, py1],
+                                "kind": "line2d",
+                            })
+                        # Track potential CI whiskers (solid/unmarked 2-pt segment inside axes)
+                        if mk in ("None", "none", "", " ") and ls_ln == "-" and seg_len_ln >= 2.0 and span_frac_h < 0.999 and span_frac_v < 0.999:
+                            hit_w, hside_w = _check_spine_hit(px0, py0, px1, py1, orient_ln)
+                            if hit_w:
+                                whisker_segments_pt.append({
+                                    "orientation": orient_ln,
+                                    "p0_pt": [px0, py0],
+                                    "p1_pt": [px1, py1],
+                                    "hits_spine_lim": True,
+                                    "side": hside_w,
+                                    "label": lbl,
+                                    "color_hex": lc_hex_p,
+                                })
+                # Detect marginal rug ticks plotted via Line2D marker='|' or '_'
+                if mk in ("|", "_") and len(pts_pt_ln) >= 3:
+                    ms_rug = max(2.0, 0.5 * float(ln.get_markersize() or 6.0))
+                    for rx, ry in pts_pt_ln:
+                        near_edge = (ry <= ax_y0_pt + 0.22 * ax_h_pt) or (ry >= ax_y1_pt - 0.22 * ax_h_pt) or (rx <= ax_x0_pt + 0.22 * ax_w_pt)
+                        if near_edge:
+                            if mk == "|":
+                                rug_ticks_pt.append({"p0_pt": [rx, round(ry - ms_rug, 2)], "p1_pt": [rx, round(ry + ms_rug, 2)], "label": lbl})
+                            else:
+                                rug_ticks_pt.append({"p0_pt": [round(rx - ms_rug, 2), ry], "p1_pt": [round(rx + ms_rug, 2), ry], "label": lbl})
             if mk in ("None", "none", "", " "):
                 lc_hex, lc_a = _rgba_to_hex(ln.get_color())
                 fc_hex, ec_hex, m_norm = lc_hex, lc_hex, "line"
@@ -1468,8 +1740,8 @@ def extract_scene_graph_v1(
                 m_norm = mk
                 _add_palette(fc_hex)
                 _add_palette(ec_hex)
-                xd_ln, yd_ln = ln.get_xdata(), ln.get_ydata()
-                if len(xd_ln) <= 25:
+                xd_ln, yd_ln = xd_ln_all, yd_ln_all
+                if mk not in ("|", "_") and len(xd_ln) <= 120:
                     r_pt_ln = 0.5 * float(ln.get_markersize() or 0.0)
                     for xv, yv in zip(xd_ln, yd_ln):
                         try:
@@ -1491,6 +1763,7 @@ def extract_scene_graph_v1(
                                 "marker": m_norm,
                                 "facecolor_hex": fc_hex,
                                 "edgecolor_hex": ec_hex,
+                                "from_curve": bool(len(xd_ln) >= 2 and ls_ln not in ("None", "none", "", " ")),
                             }
                         )
             if lbl and not lbl.startswith("_"):
@@ -1518,10 +1791,20 @@ def extract_scene_graph_v1(
                     }
                 )
 
-        # 6. Legend handles
+        # 6. Legend handles & rendered bbox
         legend_handles: List[Dict[str, Any]] = []
         leg = ax.get_legend()
         if leg is not None and leg.get_visible():
+            try:
+                lbb = leg.get_window_extent(renderer=renderer)
+                legend_bboxes_pt.append([
+                    round(float(lbb.x0) * px_to_pt, 2),
+                    round(float(lbb.y0) * px_to_pt, 2),
+                    round(float(lbb.x1) * px_to_pt, 2),
+                    round(float(lbb.y1) * px_to_pt, 2),
+                ])
+            except (RuntimeError, ValueError):
+                pass
             raw_handles = getattr(leg, "legend_handles", None)
             if raw_handles is None:
                 raw_handles = getattr(leg, "legendHandles", [])
@@ -1572,6 +1855,25 @@ def extract_scene_graph_v1(
                             "label": str(tx.get_text() or "")[:40],
                         }
                     )
+                    try:
+                        tx_bb_a = tx.get_window_extent(renderer=renderer)
+                        tx_bb_pt_a = [
+                            round(float(tx_bb_a.x0) * px_to_pt, 2),
+                            round(float(tx_bb_a.y0) * px_to_pt, 2),
+                            round(float(tx_bb_a.x1) * px_to_pt, 2),
+                            round(float(tx_bb_a.y1) * px_to_pt, 2),
+                        ]
+                        a_col_hex, _ = _rgba_to_hex(ap.get_edgecolor())
+                        annotation_arrows_pt.append({
+                            "text": str(tx.get_text() or "").strip()[:60],
+                            "tail_pt": [round(float(sp_d[0]) * px_to_pt, 2), round(float(sp_d[1]) * px_to_pt, 2)],
+                            "head_pt": [round(float(ep_d[0]) * px_to_pt, 2), round(float(ep_d[1]) * px_to_pt, 2)],
+                            "bbox_pt": tx_bb_pt_a,
+                            "has_bbox": tx.get_bbox_patch() is not None,
+                            "color_hex": a_col_hex,
+                        })
+                    except (RuntimeError, ValueError):
+                        pass
                 except (RuntimeError, ValueError, TypeError, IndexError):
                     pass
 
@@ -1613,6 +1915,42 @@ def extract_scene_graph_v1(
                     yc_data = float(pos[1])
                 except (TypeError, ValueError, IndexError):
                     yc_data = None
+            bbox_patch_tx = tx.get_bbox_patch()
+            bbox_alpha_tx = 0.0
+            local_bg_hex = ax_bg_hex
+            if bbox_patch_tx is not None:
+                bp_fc, bp_a = _rgba_to_hex(bbox_patch_tx.get_facecolor())
+                bbox_alpha_tx = float(bp_a)
+                if bp_fc != "NONE" and bp_a > 0.15:
+                    local_bg_hex = bp_fc
+            else:
+                # Check if text center sits inside a heatmap cell or filled box patch
+                tx_xc = 0.5 * (bx0 + bx1)
+                for hc in heatmap_cells:
+                    hbb = hc.get("bbox_pt") or []
+                    if len(hbb) == 4 and hbb[0] <= tx_xc <= hbb[2] and hbb[1] <= yc_pt <= hbb[3]:
+                        local_bg_hex = str(hc.get("fill_hex") or ax_bg_hex)
+                        break
+            tx_col_hex, tx_col_a = _rgba_to_hex(tx.get_color())
+            if tx_col_hex == "NONE":
+                tx_col_hex = "#000000"
+            if role == "title" and (bx1 > bx0 + 1.0):
+                panel_header_boxes_pt.append({
+                    "axes_index": ax_idx,
+                    "text": t_str[:80],
+                    "bbox_pt": [round(bx0, 2), round(by0, 2), round(bx1, 2), round(by1, 2)],
+                })
+            # Record colored or light text WCAG contrast against local background (skip tiny dark neutral labels)
+            if (not _is_neutral_dark_hex(tx_col_hex)) or (_wcag_rel_luminance(local_bg_hex) < 0.4):
+                colored_text_contrasts.append({
+                    "role": role,
+                    "text": t_str[:60],
+                    "text_hex": tx_col_hex,
+                    "bg_hex": local_bg_hex,
+                    "contrast_ratio": round(_wcag_contrast_ratio(tx_col_hex, local_bg_hex), 2),
+                    "eff_font_pt": round(float(tx.get_fontsize() or 0.0) * scale, 2),
+                    "bbox_pt": [round(bx0, 2), round(by0, 2), round(bx1, 2), round(by1, 2)],
+                })
             text_nodes.append(
                 {
                     "role": role,
@@ -1624,10 +1962,38 @@ def extract_scene_graph_v1(
                     "bbox_pt": [round(bx0, 2), round(by0, 2), round(bx1, 2), round(by1, 2)],
                     "eff_font_pt": round(float(tx.get_fontsize() or 0.0) * scale, 2),
                     "weight": str(tx.get_fontweight() or "normal"),
-                    "bg_hex": ax_bg_hex,
-                    "has_bbox": tx.get_bbox_patch() is not None,
+                    "color_hex": tx_col_hex,
+                    "bg_hex": local_bg_hex,
+                    "has_bbox": bbox_patch_tx is not None,
+                    "bbox_alpha": round(bbox_alpha_tx, 3),
                 }
             )
+
+        # Compute y_row_centers_pt (from yticklabels OR single-column stacked axes_text), x_col_centers_pt & x_tick_positions_pt
+        y_row_centers_pt = sorted(
+            float(tn["y_center_pt"]) for tn in text_nodes if tn.get("role") == "yticklabel" and tn.get("y_center_pt") is not None
+        )
+        if not y_row_centers_pt:
+            at_ys = [tn for tn in text_nodes if tn.get("role") == "axes_text" and tn.get("y_center_pt") is not None]
+            if len(at_ys) >= 3:
+                # Only treat as a single-column row table when x centers cluster tightly (<= 25 pt spread)
+                x_mids = [0.5 * (float(t["bbox_pt"][0]) + float(t["bbox_pt"][2])) for t in at_ys]
+                if max(x_mids) - min(x_mids) <= 25.0:
+                    y_row_centers_pt = sorted(float(t["y_center_pt"]) for t in at_ys)
+        x_col_centers_pt = sorted(
+            round(0.5 * (float(tn["bbox_pt"][0]) + float(tn["bbox_pt"][2])), 2)
+            for tn in text_nodes if tn.get("role") == "xticklabel"
+        )
+        x_tick_positions_pt: List[Dict[str, float]] = []
+        for xtv in ax.get_xticks():
+            try:
+                xf_t = float(xtv)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(xf_t) or xf_t < x_min_lim - 1e-6 or xf_t > x_max_lim + 1e-6:
+                continue
+            xpt_t, _ = ax.transData.transform((xf_t, 0.5 * (y_min_lim + y_max_lim)))
+            x_tick_positions_pt.append({"x_data": round(xf_t, 4), "x_pt": round(float(xpt_t) * px_to_pt, 2)})
 
         row_centers = _extract_row_centers_for_ax(ax, renderer, px_to_pt)
         spine_clearances = _extract_spine_clearances(ax, renderer, px_to_pt)
@@ -1651,14 +2017,25 @@ def extract_scene_graph_v1(
                 "hatched_patches": hatched_patches,
                 "scalar_mappables": scalar_mappables,
                 "legend_handles": legend_handles,
+                "legend_bboxes_pt": legend_bboxes_pt,
                 "data_artist_styles": data_artist_styles,
                 "plotted_points": plotted_points,
                 "arrows": arrows,
+                "annotation_arrows_pt": annotation_arrows_pt,
                 "boxes": boxes,
                 "heatmap_cells": heatmap_cells,
+                "heatmap_cell_text_contrasts": heatmap_cell_text_contrasts,
+                "colored_text_contrasts": colored_text_contrasts,
+                "curve_polylines_pt": curve_polylines_pt,
+                "whisker_segments_pt": whisker_segments_pt,
+                "elbow_segments_pt": elbow_segments_pt,
+                "rug_ticks_pt": rug_ticks_pt,
                 "errorbars": errorbars,
                 "text_nodes": text_nodes,
                 "row_centers": row_centers,
+                "y_row_centers_pt": [round(v, 2) for v in y_row_centers_pt],
+                "x_col_centers_pt": x_col_centers_pt,
+                "x_tick_positions_pt": x_tick_positions_pt,
                 "spine_clearances": spine_clearances,
                 **art_metrics,
             }
@@ -1705,6 +2082,17 @@ def extract_scene_graph_v1(
         figure_legends.append({"handles": handles_l})
 
     eff_out_sha = output_sha256 or output_png_sha256
+    fig_w_pt = fig_w * scale * 72.0
+    fig_h_pt = fig_h * scale * 72.0
+    footer_margins: List[float] = []
+    for ft_it in figure_texts:
+        fbb_i = ft_it.get("bbox_pt") or []
+        if len(fbb_i) == 4 and fbb_i[2] > fbb_i[0] + 1.0:
+            # Bottom-band footer text (lowest 12% of figure height)
+            if float(fbb_i[1]) <= 0.12 * fig_h_pt:
+                footer_margins.append(fig_w_pt - float(fbb_i[2]))
+    fig_footer_rmargin_pt: Optional[float] = round(min(footer_margins), 2) if footer_margins else None
+
     scene: Dict[str, Any] = {
         "schema_version": SCENE_GRAPH_SCHEMA,
         "producer": "danqing",
@@ -1721,6 +2109,8 @@ def extract_scene_graph_v1(
         "semantic_palette_hexes": semantic_hexes,
         "figure_texts": figure_texts,
         "figure_legends": figure_legends,
+        "figure_footer_right_margin_pt": fig_footer_rmargin_pt,
+        "panel_header_boxes_pt": panel_header_boxes_pt,
         "axes": axes_payload,
     }
     scene["scene_sha256"] = _canon_sha256(scene)

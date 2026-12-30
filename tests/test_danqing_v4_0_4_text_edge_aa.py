@@ -78,7 +78,7 @@ def _simulate_gslides_export(plate_im: Image.Image, target_size: tuple[int, int]
 
 
 def test_v4_0_4_version() -> None:
-    assert danqing.__version__ == "5.1.0"
+    assert danqing.__version__ == "5.2.0"
 
 
 def test_text_inside_tiles_and_pills_passes_aa_sync(tmp_path: Path) -> None:
@@ -95,7 +95,7 @@ def test_text_inside_tiles_and_pills_passes_aa_sync(tmp_path: Path) -> None:
     assert rep["passed"] is True, rep
     assert rep["status"] == "SLIDES-SYNCED"
     assert rep["grad_thresh"] == 20.0
-    assert rep["grad_dilate_px"] == 2
+    assert rep["grad_dilate_px"] == 1
     c0 = rep["comparisons"][0]
     assert c0["struct_only_slide_px"] == 0
     assert c0["struct_only_plate_px"] == 0

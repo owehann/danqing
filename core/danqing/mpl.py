@@ -324,7 +324,7 @@ def find_internal_jargon_hits(strings: list[str] | tuple[str, ...]) -> list[dict
 
 
 def _canonical_manifest_sha256(payload: dict[str, Any]) -> str:
-    clean = {k: v for k, v in payload.items() if k != "manifest_sha256"}
+    clean = {k: v for k, v in payload.items() if k not in ("manifest_sha256", "manifest_path")}
     encoded = json.dumps(clean, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return hashlib.sha256(encoded).hexdigest()
 
@@ -3824,19 +3824,25 @@ def savefig_verified(
     manifest["scene_graph_v1"] = summarize_scene_graph(scene_graph_obj)
     manifest["scene_graph_findings"] = list(sg_audit.get("findings") or [])
     manifest["visual_rules_executed"] = list(sg_audit.get("rules_executed") or [])
-    # [P0-2]: NEVER let allow_p10_warnings silence TIER1 CRITICAL scene_graph errors (e.g. BOUND_FACT_UNPLOTTED)
+    # [P0-6]: NEVER let allow_p10_warnings silence TIER1 CRITICAL or HIGH scene_graph errors (3-CVD, geometry physics, etc.)
     for sg_f in sg_audit.get("findings") or []:
         sg_sev = str(sg_f.get("severity") or "HIGH").upper()
         sg_tier = str(sg_f.get("evidence_tier") or "TIER1_HARD_BLOCK_PROVEN")
-        is_crit_tier1 = (sg_sev == "CRITICAL" and sg_tier == "TIER1_HARD_BLOCK_PROVEN")
-        if is_crit_tier1 or (not allow_p10_warnings and sg_sev != "WARNING"):
+        is_tier1_block = (sg_tier == "TIER1_HARD_BLOCK_PROVEN" and sg_sev in {"CRITICAL", "HIGH"})
+        if is_tier1_block or (not allow_p10_warnings and sg_sev != "WARNING"):
             msg = f"{sg_f.get('rule_code')}: {sg_f.get('detail', '')}"
             if msg not in blocking_errors:
                 blocking_errors.append(msg)
 
-    # v5.1.0 render-time fact_graph cross-check when caller supplies fact_graph
+    # v5.2.0 render-time fact_graph cross-check (schema + SHA + contradictions + canonical NON_SIG + hollow SIG!)
     if fact_graph is not None:
         from collections.abc import Mapping as _Mapping
+
+        from .triad_contract import (
+            NON_SIG_SIGNIFICANCE_CALLS,
+            TRIAD_FACT_GRAPH_SCHEMA,
+            canonical_payload_sha256 as _fg_canon_sha,
+        )
 
         fg_data: Any
         if isinstance(fact_graph, (str, Path)):
@@ -3844,13 +3850,37 @@ def savefig_verified(
             fg_data = json.loads(fg_p.read_text(encoding="utf-8"))
         else:
             fg_data = fact_graph
+        fg_errors: list[dict[str, Any]] = []
+        if not isinstance(fg_data, _Mapping):
+            fg_errors.append({"rule_code": "FACT_GRAPH_INVALID", "severity": "CRITICAL", "detail": "fact_graph must be a JSON object."})
+            fg_data = {}
+        else:
+            if fg_data.get("schema_version") != TRIAD_FACT_GRAPH_SCHEMA:
+                fg_errors.append({
+                    "rule_code": "FACT_GRAPH_BAD_SCHEMA",
+                    "severity": "CRITICAL",
+                    "detail": f"Expected schema_version={TRIAD_FACT_GRAPH_SCHEMA!r}, got {fg_data.get('schema_version')!r}.",
+                })
+            fg_sha_stored = str(fg_data.get("graph_sha256") or "").strip().lower()
+            fg_sha_calc = _fg_canon_sha(fg_data, "graph_sha256")
+            if len(fg_sha_stored) != 64 or fg_sha_stored != fg_sha_calc:
+                fg_errors.append({
+                    "rule_code": "FACT_GRAPH_SHA_MISMATCH",
+                    "severity": "CRITICAL",
+                    "detail": f"fact_graph.graph_sha256 mismatch: stored={fg_sha_stored[:12]} computed={fg_sha_calc[:12]}.",
+                })
+            if fg_data.get("contradictions"):
+                fg_errors.append({
+                    "rule_code": "FACT_GRAPH_HAS_CONTRADICTIONS",
+                    "severity": "CRITICAL",
+                    "detail": f"fact_graph carries {len(fg_data['contradictions'])} unresolved contradiction(s).",
+                })
         f_index = {
             str(f.get("fact_id")).strip(): f
             for f in (fg_data.get("facts") or [])
             if isinstance(f, _Mapping) and f.get("fact_id")
         }
-        fg_errors: list[dict[str, Any]] = []
-        non_sig = {"NS", "SUGGESTIVE_BH_010", "NULL_VERIFIED", "MANDATORY_NULL"}
+        non_sig = set(NON_SIG_SIGNIFICANCE_CALLS) | {"SUGGESTIVE_BH_010"}
         for bfid in scene_graph_obj.get("bound_fact_ids") or []:
             if bfid not in f_index:
                 fg_errors.append({"rule_code": "FACT_GRAPH_UNKNOWN_BOUND_ID", "severity": "CRITICAL", "fact_id": bfid, "detail": f"Bound fact_id {bfid!r} absent from fact_graph."})
@@ -3866,6 +3896,13 @@ def savefig_verified(
                     "severity": "CRITICAL",
                     "fact_id": fid_m,
                     "detail": f"Fact {fid_m!r} is {sig_m} in fact_graph but plotted with solid filled marker {pm.get('facecolor_hex')}.",
+                })
+            if sig_m == "SIGNIFICANT_BH_005" and not bool(pm.get("filled")):
+                fg_errors.append({
+                    "rule_code": "FACT_SIGNIFICANCE_MARKER_MISMATCH",
+                    "severity": "CRITICAL",
+                    "fact_id": fid_m,
+                    "detail": f"Fact {fid_m!r} is SIGNIFICANT_BH_005 in fact_graph but plotted hollow ({pm.get('facecolor_hex')}).",
                 })
             ci_lo = fact_m.get("ci_lo")
             ci_hi = fact_m.get("ci_hi")
@@ -3905,49 +3942,55 @@ def savefig_verified(
         raise ValueError("savefig_verified blocked invalid figure: " + "; ".join(blocking_errors))
 
     out_p.parent.mkdir(parents=True, exist_ok=True)
-    existed_before = out_p.exists()
-    fig.savefig(out_p, **savefig_kwargs)
+    # [P1-3]: Atomic temp-file save so failed post-save bold_ratio never overwrites a valid prior image!
+    import os as _os
+
+    tmp_out = out_p.with_name(f".{out_p.stem}.tmp.{_os.getpid()}{out_p.suffix}")
+    try:
+        fig.savefig(tmp_out, **savefig_kwargs)
+        if tmp_out.exists():
+            if manifest.get("bold_ratio_observed") in (None, 0.0):
+                from .visual_hygiene import measure_vector_bold_ratio
+
+                vec_cands: list[Path] = []
+                if out_p.suffix.lower() in {".pdf", ".svg"}:
+                    vec_cands.append(tmp_out)
+                else:
+                    vec_cands.extend([out_p.with_suffix(".pdf"), out_p.with_suffix(".svg")])
+                for vc in vec_cands:
+                    if vc.is_file():
+                        vb = measure_vector_bold_ratio(vc)
+                        v_ratio = vb.get("bold_ratio")
+                        if v_ratio is not None and (manifest.get("bold_ratio_observed") is None or float(v_ratio) > 0.0):
+                            manifest["bold_ratio_observed"] = round(float(v_ratio), 4)
+                            manifest["bold_ratio_source"] = str(vb.get("source") or vc.suffix.lstrip("."))
+                            break
+            bold_obs_post = manifest.get("bold_ratio_observed")
+            if (
+                bold_obs_post is not None
+                and int(manifest.get("text_artist_count", 0)) >= 5
+                and float(bold_obs_post) > float(max_bold_ratio) + 1e-6
+            ):
+                msg_br = f"BOLD_RATIO_OVERLOAD: bold_ratio={float(bold_obs_post):.2%} > {float(max_bold_ratio):.0%}"
+                if msg_br not in blocking_errors:
+                    blocking_errors.append(msg_br)
+                manifest["strict_passed"] = False
+                manifest["blocking_errors"] = blocking_errors
+                if strict:
+                    raise ValueError("savefig_verified blocked invalid figure: " + "; ".join(blocking_errors))
+            _os.replace(tmp_out, out_p)
+    except BaseException:
+        if tmp_out.exists():
+            try:
+                tmp_out.unlink()
+            except OSError:
+                pass
+        raise
+
     if out_p.exists():
-        if manifest.get("bold_ratio_observed") in (None, 0.0):
-            from .visual_hygiene import measure_vector_bold_ratio
-
-            vec_cands: list[Path] = []
-            if out_p.suffix.lower() in {".pdf", ".svg"}:
-                vec_cands.append(out_p)
-            else:
-                vec_cands.extend([out_p.with_suffix(".pdf"), out_p.with_suffix(".svg")])
-            for vc in vec_cands:
-                if vc.is_file():
-                    vb = measure_vector_bold_ratio(vc)
-                    v_ratio = vb.get("bold_ratio")
-                    if v_ratio is not None and (manifest.get("bold_ratio_observed") is None or float(v_ratio) > 0.0):
-                        manifest["bold_ratio_observed"] = round(float(v_ratio), 4)
-                        manifest["bold_ratio_source"] = str(vb.get("source") or vc.suffix.lstrip("."))
-                        break
-        # [P0-2]: Re-enforce bold_ratio_observed <= max_bold_ratio after PDF/SVG backfill!
-        bold_obs_post = manifest.get("bold_ratio_observed")
-        if (
-            bold_obs_post is not None
-            and int(manifest.get("text_artist_count", 0)) >= 5
-            and float(bold_obs_post) > float(max_bold_ratio) + 1e-6
-        ):
-            msg_br = f"BOLD_RATIO_OVERLOAD: bold_ratio={float(bold_obs_post):.2%} > {float(max_bold_ratio):.0%}"
-            if msg_br not in blocking_errors:
-                blocking_errors.append(msg_br)
-            manifest["strict_passed"] = False
-            manifest["blocking_errors"] = blocking_errors
-            if strict:
-                if not existed_before:
-                    try:
-                        out_p.unlink()
-                    except OSError:
-                        pass
-                raise ValueError("savefig_verified blocked invalid figure: " + "; ".join(blocking_errors))
-
         out_sha = hashlib.sha256(out_p.read_bytes()).hexdigest()
         manifest["output_file"] = out_p.name
         manifest["output_sha256"] = out_sha
-        # [P0-1]: Only set output_png_sha256 when suffix is .png!
         scene_graph_obj["output_sha256"] = out_sha
         scene_graph_obj["output_png_sha256"] = out_sha if out_p.suffix.lower() == ".png" else ""
         from .scene_graph_v5 import _canon_sha256 as _sg_sha256
@@ -3957,12 +4000,15 @@ def savefig_verified(
     if write_manifest:
         if write_scene_graph:
             sg_path = out_p.with_name(f"{out_p.stem}.scene_graph.v1.json")
-            sg_path.write_text(json.dumps(scene_graph_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-            # [P0-1]: Set scene_graph_path BEFORE computing canonical manifest_sha256!
+            sg_tmp = sg_path.with_suffix(sg_path.suffix + ".tmp")
+            sg_tmp.write_text(json.dumps(scene_graph_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            _os.replace(sg_tmp, sg_path)
             manifest["scene_graph_path"] = str(sg_path)
         manifest["manifest_sha256"] = _canonical_manifest_sha256(manifest)
         manifest_path = Path(f"{out_p}.canvas.json")
-        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        mp_tmp = manifest_path.with_suffix(manifest_path.suffix + ".tmp")
+        mp_tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        _os.replace(mp_tmp, manifest_path)
         manifest["manifest_path"] = str(manifest_path)
     else:
         manifest["manifest_sha256"] = _canonical_manifest_sha256(manifest)

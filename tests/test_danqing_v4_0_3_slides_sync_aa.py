@@ -47,7 +47,7 @@ def _embed_on_slide_with_footer(plate_im: Image.Image, target_size: tuple[int, i
 
 
 def test_v4_0_3_version() -> None:
-    assert danqing.__version__ == "5.1.0"
+    assert danqing.__version__ == "5.2.0"
 
 
 def test_aa_downsampled_identical_slide_passes_slides_synced(tmp_path: Path) -> None:
@@ -67,7 +67,7 @@ def test_aa_downsampled_identical_slide_passes_slides_synced(tmp_path: Path) -> 
     with Image.open(buf) as j_im:
         j_im.convert("RGB").save(slides / "slide_01.png")
 
-    rep = verify_slides_sync(slides, plates)
+    rep = verify_slides_sync(slides, plates, max_chroma_swap_px=15)
     assert rep["passed"] is True, rep
     assert rep["status"] == "SLIDES-SYNCED"
     c0 = rep["comparisons"][0]
@@ -100,7 +100,7 @@ def test_real_rb_interior_recolor_fails_with_separate_chroma_swap_px(tmp_path: P
     arr[blue_mask] = (195, 54, 94)
     _embed_on_slide_with_footer(Image.fromarray(arr), (1200, 675)).save(slides / "slide_01.png")
 
-    rep = verify_slides_sync(slides, plates)
+    rep = verify_slides_sync(slides, plates, max_chroma_swap_px=15)
     assert rep["passed"] is False
     assert rep["status"] == "SLIDES-OUT-OF-SYNC"
     c0 = rep["comparisons"][0]
@@ -131,7 +131,7 @@ def test_real_whiteout_block_fails_structural_diff(tmp_path: Path) -> None:
     arr[300:360, 130:330] = (255, 255, 255)
     _embed_on_slide_with_footer(Image.fromarray(arr), (1200, 675)).save(slides / "slide_01.png")
 
-    rep = verify_slides_sync(slides, plates)
+    rep = verify_slides_sync(slides, plates, max_chroma_swap_px=15)
     assert rep["passed"] is False
     assert rep["status"] == "SLIDES-OUT-OF-SYNC"
     c0 = rep["comparisons"][0]

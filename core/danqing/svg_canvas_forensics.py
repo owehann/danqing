@@ -553,6 +553,106 @@ def audit_svg_invisible_same_color_hatch(svg_path: str | Path) -> list[dict[str,
     return hits
 
 
+def audit_svg_elbow_corner_discontinuity(svg_path: str | Path) -> list[dict[str, Any]]:
+    """Detect orthogonal SVG <path>/<line> elbow corners separated by a 1.0–4.0 pt disconnect gap."""
+    import math as _math
+
+    p = Path(svg_path)
+    if not p.is_file():
+        return []
+    try:
+        root = ET.fromstring(p.read_text(encoding="utf-8", errors="replace"))
+    except ET.ParseError:
+        return []
+
+    vb = str(root.attrib.get("viewBox") or "").strip().split()
+    user_to_pt = 1.0
+    if len(vb) == 4:
+        try:
+            vw = float(vb[2])
+            raw_w = str(root.attrib.get("width") or "").strip()
+            if vw > 0 and raw_w:
+                w_pt = _to_pt(raw_w, default_pt=vw)
+                if w_pt > 0:
+                    user_to_pt = w_pt / vw
+        except ValueError:
+            user_to_pt = 1.0
+
+    segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    # 1. Explicit <line> elements
+    for elem in root.iter():
+        tag = _strip_ns(elem.tag)
+        if tag == "line":
+            try:
+                x1, y1 = float(elem.attrib["x1"]) * user_to_pt, float(elem.attrib["y1"]) * user_to_pt
+                x2, y2 = float(elem.attrib["x2"]) * user_to_pt, float(elem.attrib["y2"]) * user_to_pt
+                segs.append(((x1, y1), (x2, y2)))
+            except (KeyError, ValueError):
+                continue
+        elif tag == "path":
+            stroke = _svg_style_prop(elem, "stroke")
+            if not stroke or stroke.lower() in {"none", "transparent"}:
+                continue
+            d_str = str(elem.attrib.get("d") or "").strip()
+            # Simple two-point orthogonal M x y L x y / H / V segments only (skip curves/rects/closed boxes)
+            if any(ch in d_str for ch in ("C", "c", "Q", "q", "S", "s", "A", "a", "Z", "z")):
+                continue
+            m_ml = re.fullmatch(
+                r"\s*M\s*([+-]?\d*\.?\d+)[,\s]+([+-]?\d*\.?\d+)\s*L\s*([+-]?\d*\.?\d+)[,\s]+([+-]?\d*\.?\d+)\s*",
+                d_str,
+            )
+            if m_ml:
+                x1, y1, x2, y2 = (float(m_ml.group(k)) * user_to_pt for k in range(1, 5))
+                segs.append(((x1, y1), (x2, y2)))
+
+    # Keep only meaningful orthogonal segments (3..200 pt) to skip tiny ticks and huge frame borders
+    ortho_h: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    ortho_v: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    for p0, p1 in segs:
+        dx, dy = abs(p1[0] - p0[0]), abs(p1[1] - p0[1])
+        if dy <= 0.4 and 4.0 <= dx <= 200.0:
+            ortho_h.append((p0, p1))
+        elif dx <= 0.4 and 4.0 <= dy <= 200.0:
+            ortho_v.append((p0, p1))
+
+    hits: list[dict[str, Any]] = []
+    seen_gaps: set[tuple[int, int]] = set()
+    for hp0, hp1 in ortho_h:
+        for vp0, vp1 in ortho_v:
+            # Skip full-height/width grid/spine crosses; look for endpoint-to-endpoint near-misses
+            best_d = 999.0
+            best_pt = (0.0, 0.0)
+            for a in (hp0, hp1):
+                for b in (vp0, vp1):
+                    d = _math.hypot(a[0] - b[0], a[1] - b[1])
+                    if d < best_d:
+                        best_d = d
+                        best_pt = a
+            if 0.95 <= best_d <= 4.0:
+                gk = (int(round(best_pt[0])), int(round(best_pt[1])))
+                if gk in seen_gaps:
+                    continue
+                seen_gaps.add(gk)
+                hits.append(
+                    {
+                        "rule_code": "SVG_ELBOW_CORNER_DISCONTINUITY",
+                        "severity": "HIGH",
+                        "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                        "line": 1,
+                        "file": p.name,
+                        "gap_pt": round(best_d, 2),
+                        "corner_pt": [round(best_pt[0], 2), round(best_pt[1], 2)],
+                        "detail": (
+                            f"SVG '{p.name}' orthogonal elbow corner near ({best_pt[0]:.1f}, {best_pt[1]:.1f}) pt "
+                            f"has a {best_d:.2f} pt disconnect gap (1.0–4.0 pt break)."
+                        ),
+                    }
+                )
+                if len(hits) >= 5:
+                    return hits
+    return hits
+
+
 def inspect_svg_canvas(
     svg_path: str | Path,
     *,

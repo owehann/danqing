@@ -786,7 +786,12 @@ def _inspect_figure_dict(
             "protected_raw_image_count": img_aud["rasters_scanned"],
             "diagnostics": {
                 "colorblind_deutan_safe": True,
+                "colorblind_protan_safe": True,
+                "colorblind_tritan_safe": True,
+                "colorblind_3cvd_safe": True,
                 "min_de2000_deutan": 99.0,
+                "min_de2000_protan": 99.0,
+                "min_de2000_tritan": 99.0,
             },
             "image_forensics": img_aud,
         }
@@ -815,7 +820,12 @@ def _inspect_figure_dict(
         "protected_raw_image_count": len(scene.evidence_regions),
         "diagnostics": {
             "colorblind_deutan_safe": bool(gates.get("colorblind_deutan_safe", True)),
+            "colorblind_protan_safe": bool(gates.get("colorblind_protan_safe", True)),
+            "colorblind_tritan_safe": bool(gates.get("colorblind_tritan_safe", True)),
+            "colorblind_3cvd_safe": bool(gates.get("colorblind_3cvd_safe", True)),
             "min_de2000_deutan": round(float(gates.get("min_de2000_deutan", 99.0)), 2),
+            "min_de2000_protan": round(float(gates.get("min_de2000_protan", 99.0)), 2),
+            "min_de2000_tritan": round(float(gates.get("min_de2000_tritan", 99.0)), 2),
         },
     }
     if audit_images:
@@ -1189,7 +1199,12 @@ def execute_tool(name: str, args: dict[str, Any]) -> dict[str, Any]:
             "protected_raw_image_count": len(scene.evidence_regions),
             "diagnostics": {
                 "colorblind_deutan_safe": bool(new_gates.get("colorblind_deutan_safe", True)),
+                "colorblind_protan_safe": bool(new_gates.get("colorblind_protan_safe", True)),
+                "colorblind_tritan_safe": bool(new_gates.get("colorblind_tritan_safe", True)),
+                "colorblind_3cvd_safe": bool(new_gates.get("colorblind_3cvd_safe", True)),
                 "min_de2000_deutan": round(float(new_gates.get("min_de2000_deutan", 99.0)), 2),
+                "min_de2000_protan": round(float(new_gates.get("min_de2000_protan", 99.0)), 2),
+                "min_de2000_tritan": round(float(new_gates.get("min_de2000_tritan", 99.0)), 2),
                 "orig_min_de2000_deutan": round(float(orig_gates.get("min_de2000_deutan", 99.0)), 2),
             },
             "swatches": [

@@ -25,10 +25,10 @@ from danqing.visual_hygiene import audit_visual_bundle  # noqa: E402
 
 
 def test_version_pins_v4_2_0() -> None:
-    assert danqing.__version__ == "5.1.0"
-    assert json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "5.1.0"
-    assert 'version = "5.1.0"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version: "5.1.0"' in (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
+    assert danqing.__version__ == "5.2.0"
+    assert json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "5.2.0"
+    assert 'version = "5.2.0"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version: "5.2.0"' in (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
 
 
 def test_cvd_deutan_unsafe_palette_wired_into_audit_visual_bundle(tmp_path: Path) -> None:
@@ -44,10 +44,11 @@ def test_cvd_deutan_unsafe_palette_wired_into_audit_visual_bundle(tmp_path: Path
         encoding="utf-8",
     )
     rep = audit_visual_bundle(images=[svg_p], target_width_in=10.0)
-    cvd_hits = [w for w in rep["advisory_warnings"] if w["rule_code"] == "CVD_DEUTAN_UNSAFE_PALETTE"]
+    cvd_hits = [w for w in rep["findings"] if w["rule_code"] == "CVD_DEUTAN_UNSAFE_PALETTE"]
     assert cvd_hits, rep
-    assert cvd_hits[0]["severity"] == "WARNING"
-    assert cvd_hits[0]["evidence_tier"] == "TIER2_CONTEXTUAL_CANDIDATE_FOR_PRO_SEAT"
+    assert rep["passed"] is False
+    assert cvd_hits[0]["severity"] == "HIGH"
+    assert cvd_hits[0]["evidence_tier"] == "TIER1_HARD_BLOCK_PROVEN"
 
 
 def test_invisible_same_color_hatch_svg_and_matplotlib(tmp_path: Path) -> None:

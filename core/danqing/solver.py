@@ -1066,6 +1066,8 @@ def evaluate_gates(
         "g1_separability_pass": bool(intra_panel_violations == 0 and de_norm_out >= 12.0),
         "colorblind_deutan_safe": bool(de_deut_out >= 8.0),
         "colorblind_protan_safe": bool(de_prot_out >= 8.0),
+        "colorblind_tritan_safe": bool(de_trit_out >= 8.0),
+        "colorblind_3cvd_safe": bool(min(de_deut_out, de_prot_out, de_trit_out) >= 8.0),
         "colorblind_problem_panels": cb_problem_panels,
         "min_de2000_normal": de_norm_out,
         "min_de2000_size_modulated": de_size_out,

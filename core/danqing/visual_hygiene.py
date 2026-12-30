@@ -5496,36 +5496,59 @@ def audit_visual_bundle(
                         }
                     )
 
-    # v4.0.10 / v4.1.0 / v4.2.0: Canvas checks (UNDEFINED_FOOTNOTE_GLYPH, MIXED_INFERENCE_LEVEL_CI_VS_P,
-    # XTICK_LABEL_COLLISION_DETECTED, INVISIBLE_SAME_COLOR_HATCH [HIGH], CVD_DEUTAN_UNSAFE_PALETTE [WARNING])
-    from .svg_canvas_forensics import audit_svg_invisible_same_color_hatch
+    # v5.2.0: Companion SVG checks (INVISIBLE_SAME_COLOR_HATCH [HIGH], unified 3-CVD Machado [HIGH/TIER1], SVG_ELBOW_CORNER_DISCONTINUITY [HIGH/TIER1])
+    from .svg_canvas_forensics import audit_svg_elbow_corner_discontinuity, audit_svg_invisible_same_color_hatch
 
     def _audit_svg_palette_and_hatch(svg_p: Path, out_lbl: str) -> list[dict[str, Any]]:
         svg_hits: list[dict[str, Any]] = []
         svg_hits.extend(audit_svg_invisible_same_color_hatch(svg_p))
+        svg_hits.extend(audit_svg_elbow_corner_discontinuity(svg_p))
         try:
             from .mcp_server import _inspect_figure_dict
 
             insp_d = _inspect_figure_dict(svg_p, page_index=0)
             diag_d = insp_d.get("diagnostics") or {}
-            de_val = diag_d.get("min_de2000_deutan")
-            if diag_d.get("colorblind_deutan_safe") is False and isinstance(de_val, (int, float)) and float(de_val) < 7.0:
+            modes_vals = {
+                "deutan": diag_d.get("min_de2000_deutan"),
+                "protan": diag_d.get("min_de2000_protan"),
+                "tritan": diag_d.get("min_de2000_tritan"),
+            }
+            failing_modes = {
+                m: round(float(v), 2)
+                for m, v in modes_vals.items()
+                if isinstance(v, (int, float)) and float(v) < 7.0
+            }
+            if failing_modes:
+                worst_m = min(failing_modes, key=lambda k: failing_modes[k])
                 svg_hits.append(
                     {
                         "rule_code": "CVD_DEUTAN_UNSAFE_PALETTE",
-                        "severity": "WARNING",
-                        "evidence_tier": "TIER2_CONTEXTUAL_CANDIDATE_FOR_PRO_SEAT",
+                        "severity": "HIGH",
+                        "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
                         "line": 1,
                         "file": out_lbl,
-                        "min_de2000_deutan": round(float(de_val), 2),
+                        "worst_cvd_mode": worst_m,
+                        "min_de2000": failing_modes[worst_m],
+                        "min_de2000_deutan": modes_vals.get("deutan"),
+                        "min_de2000_protan": modes_vals.get("protan"),
+                        "min_de2000_tritan": modes_vals.get("tritan"),
                         "detail": (
-                            f"Companion SVG '{svg_p.name}' fails Machado deuteranopia safety "
-                            f"(min_de2000_deutan={float(de_val):.2f} < 7.0)."
+                            f"Companion SVG '{svg_p.name}' fails Machado 3-CVD safety ({worst_m}): "
+                            f"min_de2000={failing_modes[worst_m]:.2f} < 7.0 (modes={modes_vals})."
                         ),
                     }
                 )
-        except (OSError, ValueError, TypeError, KeyError, ImportError):
-            pass
+        except (OSError, ValueError, TypeError, KeyError, ImportError) as exc:
+            svg_hits.append(
+                {
+                    "rule_code": "SVG_INSPECTION_ERROR",
+                    "severity": "HIGH",
+                    "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                    "line": 1,
+                    "file": out_lbl,
+                    "detail": f"Companion SVG '{svg_p.name}' failed inspection: {exc}",
+                }
+            )
         return svg_hits
 
     _xtick_checked_svgs: set[Path] = set()
@@ -5635,7 +5658,13 @@ def audit_visual_bundle(
                 "detail": f"Scene graph '{sg_p.name}' must be a JSON object.",
             })
             continue
-        sg_errs = verify_scene_graph_integrity(sg_data, require_art_keys=True)
+        out_fname_sg = str(sg_data.get("output_file") or "").strip()
+        out_cand_sg = (sg_p.parent / out_fname_sg) if out_fname_sg else None
+        sg_errs = verify_scene_graph_integrity(
+            sg_data,
+            require_art_keys=True,
+            output_path=out_cand_sg if (out_cand_sg is not None and out_cand_sg.is_file()) else None,
+        )
         if sg_errs:
             all_findings.append({
                 "rule_code": "SCENE_GRAPH_INTEGRITY_FAILED",

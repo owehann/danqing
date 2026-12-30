@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Canonical Triad v5.1.0 shared contract core (zero third-party deps).
+"""Canonical Triad v5.2.0 shared contract core (zero third-party deps).
 
 GENERATED / SYNCED from `triad-bench-30/spec/triad_contract_core.py`.
 DO NOT EDIT copies inside individual repositories — edit canonical spec and run:
@@ -18,10 +18,10 @@ import shutil
 import subprocess
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-SPEC_SHA256 = "119994da74369cfda781645eea64254b51c02459c6b806522a9e3b43c00f0cb3"
-CONTRACT_VERSION = "5.1.0"
+SPEC_SHA256 = "55f230b02021186fa48581a1d8233620ba353ea703942d07cbceb8aaae7e6cee"
+CONTRACT_VERSION = "5.2.0"
 CONTRACT_MAJOR = 5
-SUPPORTED_CONTRACT_VERSIONS: Tuple[str, ...] = ("4.0.0", "5.0.0", "5.1.0")
+SUPPORTED_CONTRACT_VERSIONS: Tuple[str, ...] = ("4.0.0", "5.0.0", "5.1.0", "5.2.0")
 MIN_COMPAT_CONTRACT_MAJOR = 4
 
 TRIAD_ENVELOPE_V1_SCHEMA = "triad.envelope.v1"
@@ -93,6 +93,18 @@ VALID_SIGNIFICANCE_CALLS = frozenset({
     "NOT_EVALUABLE",
 })
 
+NON_SIG_SIGNIFICANCE_CALLS = frozenset({
+    "NS",
+    "NULL_VERIFIED",
+    "MANDATORY_NULL",
+    "DESCRIPTIVE_CAVEAT",
+    "PH_VIOLATED_RMST",
+    "NOT_EVALUABLE",
+})
+
+_FORENSIC_SEATS = frozenset({f"V{i}" for i in range(1, 11)})
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+
 SYMMETRIC_433_SEAT_PLUGIN: Dict[str, str] = {
     "V1": "gewu",
     "V2": "gewu",
@@ -119,7 +131,6 @@ TIER2_CONTEXTUAL_RULES = frozenset({
     "POLARITY_CONFLICT_FREE_TEXT",
     "NOTES_POLARITY_AMBIGUOUS",
     "POSSIBLE_DATA_LEAKAGE_CONTEXTUAL",
-    "CVD_DEUTAN_UNSAFE_PALETTE",
 })
 
 EMPTY_LINE_SHA8 = hashlib.sha256(b"").hexdigest()[:8]  # "e3b0c442"
@@ -713,8 +724,7 @@ def probe_plugin_contract(
     sha_mismatch = (
         require_spec_sha_parity
         and c_major == 5
-        and bool(SPEC_SHA256)
-        and SPEC_SHA256 != "119994da74369cfda781645eea64254b51c02459c6b806522a9e3b43c00f0cb3"
+        and bool(re.fullmatch(r"[0-9a-f]{64}", SPEC_SHA256))
         and bool(rem_sha)
         and rem_sha != SPEC_SHA256
     )
@@ -1274,3 +1284,143 @@ def validate_triad_seat_receipt(obj: Any, *, require_session_isolation: bool = F
     else:
         errs.append("chunk_attestations must be a list")
     return len(errs) == 0, errs
+
+
+def evaluate_cleanroom_model_diversity(seats: Sequence[Mapping[str, Any]]) -> Dict[str, Any]:
+    """Evaluate model family diversity and pro-tier compliance across clean-room tribunal seats."""
+    families: Dict[str, int] = {}
+    non_pro: List[str] = []
+    invalid_seats: List[int] = []
+    for idx, s in enumerate(seats):
+        if not isinstance(s, Mapping):
+            invalid_seats.append(idx)
+            non_pro.append(f"INVALID_SEAT_OBJECT[{idx}]")
+            continue
+        sid = str(s.get("seat_id") or "")
+        tier = str(s.get("model_tier") or "").strip().lower()
+        fam = str(s.get("model_family") or s.get("model") or "").strip().lower() or "unknown"
+        families[fam] = families.get(fam, 0) + 1
+        if sid in _FORENSIC_SEATS and tier != "pro":
+            non_pro.append(f"{sid}:{tier or 'missing'}")
+    n_distinct = len([k for k in families if k != "unknown"])
+    monoculture = (len(seats) >= 2) and (n_distinct <= 1)
+    return {
+        "total_seats": len(seats),
+        "model_family_counts": families,
+        "distinct_known_families": n_distinct,
+        "monoculture_detected": monoculture,
+        "non_pro_forensic_seats": non_pro,
+        "invalid_seat_indices": invalid_seats,
+    }
+
+
+def has_meaningful_monoculture_disclosure(disclosure_note: Any, decision_ref: Any = "") -> bool:
+    """Require substantive monoculture disclosure (>=20 chars) or explicit decision_ref."""
+    note_s = str(disclosure_note or "").strip()
+    ref_s = str(decision_ref or "").strip()
+    return len(note_s) >= 20 or len(ref_s) >= 3
+
+
+def validate_falsification_receipt_file(fr_path_str: str | Path) -> Tuple[str, List[str]]:
+    """Fail-closed validation of an on-disk `triad.falsification_receipt.v2` JSON file."""
+    errs: List[str] = []
+    raw_s = str(fr_path_str or "").strip()
+    if not raw_s:
+        return "0" * 64, ["FALSIFICATION_RECEIPT_MISSING: empty falsification_receipt_path"]
+    fr_p = Path(raw_s).expanduser().resolve()
+    if not fr_p.is_file():
+        return "0" * 64, [f"FALSIFICATION_RECEIPT_MISSING: {fr_p}"]
+    try:
+        fr_obj = json.loads(fr_p.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return "0" * 64, [f"FALSIFICATION_RECEIPT_UNREADABLE: {exc}"]
+    if not isinstance(fr_obj, Mapping):
+        return "0" * 64, ["FALSIFICATION_RECEIPT_INVALID: root must be a JSON object"]
+    if fr_obj.get("schema_version") != TRIAD_FALSIFICATION_RECEIPT_SCHEMA:
+        errs.append(
+            f"FALSIFICATION_RECEIPT_BAD_SCHEMA: expected {TRIAD_FALSIFICATION_RECEIPT_SCHEMA!r}, "
+            f"got {fr_obj.get('schema_version')!r}"
+        )
+    fr_sha = str(fr_obj.get("receipt_sha256") or "").strip().lower()
+    if not _HEX64_RE.match(fr_sha) or fr_sha == "0" * 64:
+        errs.append("FALSIFICATION_RECEIPT_MISSING_OR_INVALID_SHA256")
+        fr_sha = "0" * 64
+    else:
+        calc_fr = canonical_payload_sha256(fr_obj, "receipt_sha256")
+        if calc_fr != fr_sha:
+            errs.append(f"FALSIFICATION_RECEIPT_TAMPERED: stored={fr_sha[:12]} computed={calc_fr[:12]}")
+    if fr_obj.get("all_passed") is not True:
+        errs.append(f"FALSIFICATION_RECEIPT_NOT_PASSED: all_passed={fr_obj.get('all_passed')!r}")
+    if fr_obj.get("readonly_verified") is not True:
+        errs.append(f"FALSIFICATION_RECEIPT_NOT_READONLY: readonly_verified={fr_obj.get('readonly_verified')!r}")
+    t_chk = fr_obj.get("total_checks")
+    if isinstance(t_chk, bool) or not isinstance(t_chk, int) or t_chk <= 0:
+        errs.append(f"FALSIFICATION_RECEIPT_EMPTY_CHECKS: total_checks={t_chk!r}")
+    if fr_obj.get("verdict") != "STAGE15-CLEAN":
+        errs.append(f"FALSIFICATION_RECEIPT_BAD_VERDICT: verdict={fr_obj.get('verdict')!r}")
+    return fr_sha, errs
+
+
+def verify_cleanroom_signoff_payload(
+    signoff_or_path: Mapping[str, Any] | str | Path,
+) -> Dict[str, Any]:
+    """Single-source fail-closed verifier shared by `gewu` and `wenshu ship-gate`."""
+    if isinstance(signoff_or_path, (str, Path)):
+        sp = Path(signoff_or_path).expanduser().resolve()
+        if not sp.is_file():
+            return {"ok": False, "errors": [f"CLEANROOM_SIGNOFF_MISSING: {sp}"], "signoff_sha256": "", "verdict": None}
+        try:
+            obj = json.loads(sp.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            return {"ok": False, "errors": [f"CLEANROOM_SIGNOFF_UNREADABLE: {exc}"], "signoff_sha256": "", "verdict": None}
+    else:
+        obj = dict(signoff_or_path)
+
+    errs: List[str] = []
+    if not isinstance(obj, Mapping):
+        return {"ok": False, "errors": ["CLEANROOM_SIGNOFF_NOT_OBJECT"], "signoff_sha256": "", "verdict": None}
+    if obj.get("schema_version") != TRIAD_CLEANROOM_SIGNOFF_SCHEMA:
+        errs.append(f"BAD_SCHEMA: expected {TRIAD_CLEANROOM_SIGNOFF_SCHEMA!r}, got {obj.get('schema_version')!r}")
+    stored_sha = str(obj.get("signoff_sha256") or "").strip().lower()
+    calc_sha = canonical_payload_sha256(obj, "signoff_sha256")
+    if not _HEX64_RE.match(stored_sha) or stored_sha != calc_sha:
+        errs.append(f"SIGNOFF_SHA_TAMPERED: stored={stored_sha[:12]} computed={calc_sha[:12]}")
+    ht = obj.get("history_turns")
+    if type(ht) is not int or ht != 0:
+        errs.append(f"NONZERO_HISTORY_TURNS: {ht!r}")
+    if obj.get("parent_swarm_id") is not None:
+        errs.append(f"NON_NULL_PARENT_SWARM_ID: {obj.get('parent_swarm_id')!r}")
+    a_fp = str(obj.get("author_session_fp") or "").strip()
+    r_fp = str(obj.get("reviewer_session_fp") or "").strip()
+    if is_placeholder_reviewer_fp(a_fp) or is_placeholder_reviewer_fp(r_fp):
+        errs.append(f"PLACEHOLDER_OR_SHORT_FINGERPRINT: author={a_fp!r} reviewer={r_fp!r}")
+    elif a_fp == r_fp:
+        errs.append(f"SELF_REVIEW_VIOLATION: author={a_fp!r} reviewer={r_fp!r}")
+    seats = obj.get("seats")
+    if not isinstance(seats, list) or len(seats) < 1:
+        errs.append("EMPTY_SEATS_LIST: at least 1 tribunal seat is required")
+    else:
+        div = evaluate_cleanroom_model_diversity(seats)
+        if div["invalid_seat_indices"]:
+            errs.append(f"INVALID_SEAT_OBJECTS: indices={div['invalid_seat_indices']}")
+        if div["non_pro_forensic_seats"]:
+            errs.append(f"NON_PRO_FORENSIC_SEAT: {div['non_pro_forensic_seats']}")
+        dec_ref = obj.get("decision_ref") or obj.get("disclosure_decision_ref") or ""
+        if div["monoculture_detected"] and not has_meaningful_monoculture_disclosure(obj.get("disclosure_note"), dec_ref):
+            errs.append(
+                "UNDISCLOSED_MODEL_MONOCULTURE: <=1 model family requires disclosure_note (>=20 chars) or explicit decision_ref"
+            )
+    fr_sha = str(obj.get("falsification_receipt_sha256") or "").strip().lower()
+    if not _HEX64_RE.match(fr_sha) or fr_sha == "0" * 64:
+        errs.append(f"INVALID_FALSIFICATION_RECEIPT_SHA256: {fr_sha!r}")
+    fr_p = str(obj.get("falsification_receipt_path") or "").strip()
+    if not fr_p:
+        errs.append("FALSIFICATION_RECEIPT_MISSING: falsification_receipt_path is required")
+    else:
+        actual_fr_sha, fr_errs = validate_falsification_receipt_file(fr_p)
+        errs.extend(fr_errs)
+        if actual_fr_sha != "0" * 64 and _HEX64_RE.match(fr_sha) and actual_fr_sha != fr_sha:
+            errs.append(f"FALSIFICATION_RECEIPT_SHA_DRIFT: signoff={fr_sha[:12]} file={actual_fr_sha[:12]}")
+    if obj.get("clean_room_verified") is not True or obj.get("verdict") != "CLEANROOM-SIGNED-OFF":
+        errs.append(f"SIGNOFF_NOT_APPROVED: verdict={obj.get('verdict')!r} reasons={obj.get('blocking_reasons')}")
+    return {"ok": len(errs) == 0, "errors": errs, "signoff_sha256": stored_sha, "verdict": obj.get("verdict")}

@@ -1,4 +1,4 @@
-"""Machado 3-CVD (deutan + protan + tritan) hard-blocking semantic palette rule (Danqing v5.1.0)."""
+"""Machado 3-CVD (deutan + protan + tritan) hard-blocking semantic palette rule (Danqing v5.2.0)."""
 from __future__ import annotations
 
 from typing import Any, Dict, List, Mapping, Tuple
