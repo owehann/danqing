@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Canonical Triad v5.2.1 shared contract core (zero third-party deps).
+"""Canonical Triad v5.3.0 shared contract core (zero third-party deps).
 
 GENERATED / SYNCED from `triad-bench-30/spec/triad_contract_core.py`.
 DO NOT EDIT copies inside individual repositories — edit canonical spec and run:
@@ -18,10 +18,10 @@ import shutil
 import subprocess
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-SPEC_SHA256 = "24405bc738ee8b6743bedc1cad524ae87ef02059f0f631425817b7f6248a37c5"
-CONTRACT_VERSION = "5.2.1"
+SPEC_SHA256 = "d8b0907f7ad6004b4ee0dafc98f383e8ec7fc84c65470cb23a9e96a3e33ef73a"
+CONTRACT_VERSION = "5.3.0"
 CONTRACT_MAJOR = 5
-SUPPORTED_CONTRACT_VERSIONS: Tuple[str, ...] = ("4.0.0", "5.0.0", "5.1.0", "5.2.0", "5.2.1")
+SUPPORTED_CONTRACT_VERSIONS: Tuple[str, ...] = ("4.0.0", "5.0.0", "5.1.0", "5.2.0", "5.2.1", "5.3.0")
 MIN_COMPAT_CONTRACT_MAJOR = 4
 
 TRIAD_ENVELOPE_V1_SCHEMA = "triad.envelope.v1"
@@ -725,14 +725,20 @@ def probe_plugin_contract(
         require_spec_sha_parity
         and c_major == 5
         and bool(re.fullmatch(r"[0-9a-f]{64}", SPEC_SHA256))
-        and bool(rem_sha)
-        and rem_sha != SPEC_SHA256
+        and (
+            not rem_sha
+            or not bool(re.fullmatch(r"[0-9a-f]{64}", rem_sha))
+            or rem_sha != SPEC_SHA256
+        )
     )
     ok = major_ok and not sha_mismatch
     if not major_ok:
         err_msg = f"CONTRACT_MAJOR_INCOMPATIBLE: got {c_major!r}, need in (4, 5) and >= {min_contract_major}"
     elif sha_mismatch:
-        err_msg = f"CONTRACT_SPEC_SHA_MISMATCH: remote={rem_sha[:12]} local={SPEC_SHA256[:12]}"
+        if not rem_sha or not re.fullmatch(r"[0-9a-f]{64}", rem_sha):
+            err_msg = f"CONTRACT_SPEC_SHA_MISSING_OR_INVALID: remote={rem_sha!r}"
+        else:
+            err_msg = f"CONTRACT_SPEC_SHA_MISMATCH: remote={rem_sha[:12]} local={SPEC_SHA256[:12]}"
     else:
         err_msg = ""
     return {
@@ -1296,7 +1302,7 @@ def evaluate_cleanroom_model_diversity(seats: Sequence[Mapping[str, Any]]) -> Di
             invalid_seats.append(idx)
             non_pro.append(f"INVALID_SEAT_OBJECT[{idx}]")
             continue
-        sid = str(s.get("seat_id") or "")
+        sid = str(s.get("seat_id") or "").strip().upper()
         tier = str(s.get("model_tier") or "").strip().lower()
         fam = str(s.get("model_family") or s.get("model") or "").strip().lower() or "unknown"
         families[fam] = families.get(fam, 0) + 1
@@ -1354,8 +1360,14 @@ def validate_falsification_receipt_file(fr_path_str: str | Path) -> Tuple[str, L
     if fr_obj.get("readonly_verified") is not True:
         errs.append(f"FALSIFICATION_RECEIPT_NOT_READONLY: readonly_verified={fr_obj.get('readonly_verified')!r}")
     t_chk = fr_obj.get("total_checks")
+    p_chk = fr_obj.get("passed_checks")
+    f_chk = fr_obj.get("failed_checks")
     if isinstance(t_chk, bool) or not isinstance(t_chk, int) or t_chk <= 0:
         errs.append(f"FALSIFICATION_RECEIPT_EMPTY_CHECKS: total_checks={t_chk!r}")
+    if isinstance(f_chk, bool) or not isinstance(f_chk, int) or f_chk != 0:
+        errs.append(f"FALSIFICATION_RECEIPT_FAILED_CHECKS: failed_checks={f_chk!r}")
+    if isinstance(p_chk, bool) or not isinstance(p_chk, int) or (isinstance(t_chk, int) and not isinstance(t_chk, bool) and p_chk != t_chk):
+        errs.append(f"FALSIFICATION_RECEIPT_PASSED_COUNT_MISMATCH: passed_checks={p_chk!r} total_checks={t_chk!r}")
     if fr_obj.get("verdict") != "STAGE15-CLEAN":
         errs.append(f"FALSIFICATION_RECEIPT_BAD_VERDICT: verdict={fr_obj.get('verdict')!r}")
     return fr_sha, errs
@@ -1373,12 +1385,12 @@ def verify_cleanroom_signoff_payload(
             obj = json.loads(sp.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             return {"ok": False, "errors": [f"CLEANROOM_SIGNOFF_UNREADABLE: {exc}"], "signoff_sha256": "", "verdict": None}
-    else:
+    elif isinstance(signoff_or_path, Mapping):
         obj = dict(signoff_or_path)
+    else:
+        return {"ok": False, "errors": ["CLEANROOM_SIGNOFF_NOT_OBJECT"], "signoff_sha256": "", "verdict": None}
 
     errs: List[str] = []
-    if not isinstance(obj, Mapping):
-        return {"ok": False, "errors": ["CLEANROOM_SIGNOFF_NOT_OBJECT"], "signoff_sha256": "", "verdict": None}
     if obj.get("schema_version") != TRIAD_CLEANROOM_SIGNOFF_SCHEMA:
         errs.append(f"BAD_SCHEMA: expected {TRIAD_CLEANROOM_SIGNOFF_SCHEMA!r}, got {obj.get('schema_version')!r}")
     stored_sha = str(obj.get("signoff_sha256") or "").strip().lower()

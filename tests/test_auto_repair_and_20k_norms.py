@@ -128,8 +128,8 @@ def test_04_auto_repair_fixes_multipanel_bar_labels_and_legend_collision(tmp_pat
 
     # Panel B: legend placed directly over high plotted curve
     x = [1, 2, 3, 4]
-    ax2.plot(x, [10, 40, 80, 95], marker="o", label="Combo Arm")
-    ax2.plot(x, [10, 20, 35, 50], marker="s", label="IgG Control")
+    ax2.plot(x, [10, 40, 80, 95], marker="o", color="#2B59C3", label="Combo Arm")
+    ax2.plot(x, [10, 20, 35, 50], marker="s", color="#157F76", label="IgG Control")
     ax2.legend(loc="upper right", fontsize=5.0)
     ax2.set_title("Panel B: Survival Trend", fontsize=6.0)
 

@@ -26,9 +26,9 @@ from danqing.visual_hygiene import (
 
 
 def test_v3_3_0_version_sync():
-    assert danqing.__version__ == "5.2.1"
+    assert danqing.__version__ == "5.3.0"
     repo_root = Path(__file__).resolve().parents[1]
-    assert json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))["version"] == "5.2.1"
+    assert json.loads((repo_root / "plugin.json").read_text(encoding="utf-8"))["version"] == "5.3.0"
 
 
 def test_vector_cell_text_overflow_live_and_pdf(tmp_path: Path):
@@ -214,7 +214,7 @@ def test_verify_slides_sync_cli_zero_pixel_and_stale_detection(tmp_path: Path, c
     dr_f.rectangle([20, 400, 200, 406], fill=(120, 120, 120))  # footer below whitespace gap
     slide_ok.save(slides_dir / "slide_04.png")
 
-    rep_ok = verify_slides_sync(slides_dir, plates_dir)
+    rep_ok = verify_slides_sync(slides_dir, plates_dir, allow_positional_fallback=True)
     assert rep_ok["passed"] is True
     assert rep_ok["comparisons"][0]["total_ink_diff_px"] == 0
 
@@ -229,6 +229,7 @@ def test_verify_slides_sync_cli_zero_pixel_and_stale_detection(tmp_path: Path, c
             "verify-slides-sync",
             "--slides-dir", str(slides_dir),
             "--plates-dir", str(plates_dir),
+            "--allow-positional-fallback",
             "--fail-on-anomaly",
         ]
     )

@@ -78,7 +78,7 @@ def _simulate_gslides_export(plate_im: Image.Image, target_size: tuple[int, int]
 
 
 def test_v4_0_4_version() -> None:
-    assert danqing.__version__ == "5.2.1"
+    assert danqing.__version__ == "5.3.0"
 
 
 def test_text_inside_tiles_and_pills_passes_aa_sync(tmp_path: Path) -> None:

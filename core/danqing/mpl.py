@@ -3772,24 +3772,30 @@ def savefig_verified(
         blocking_errors.append(
             f"SILENT_OUTLIER_CLIPPING: {first_clip.get('detail', 'Plotted data points clipped outside axis limits')}"
         )
-    if not allow_p10_warnings:
-        for hit_key in (
-            "label_omission_hits",
-            "raster_bypass_hits",
-            "stat_graphics_hits",
-            "quiver_hits",
-            "panel_order_hits",
-            "semantic_polarity_hits",
-            "colorbar_truncation_hits",
-            "aspect_ratio_hits",
-            "render_probe_hits",
-            "anti_toy_hits",
-            "leader_line_crossing_hits",
-        ):
-            for p10_hit in manifest.get(hit_key) or []:
-                blocking_errors.append(
-                    f"{p10_hit.get('rule_code', hit_key.upper())}: {p10_hit.get('detail', '')}"
-                )
+    for hit_key in (
+        "label_omission_hits",
+        "raster_bypass_hits",
+        "stat_graphics_hits",
+        "quiver_hits",
+        "panel_order_hits",
+        "semantic_polarity_hits",
+        "colorbar_truncation_hits",
+        "aspect_ratio_hits",
+        "render_probe_hits",
+        "anti_toy_hits",
+        "leader_line_crossing_hits",
+    ):
+        for p10_hit in manifest.get(hit_key) or []:
+            h_sev = str(p10_hit.get("severity") or "").upper()
+            h_tier = str(p10_hit.get("evidence_tier") or "").upper()
+            is_hard_block = (h_sev == "CRITICAL") or (
+                h_sev == "HIGH" and h_tier == "TIER1_HARD_BLOCK_PROVEN"
+            )
+            if allow_p10_warnings and not is_hard_block:
+                continue
+            blocking_errors.append(
+                f"{p10_hit.get('rule_code', hit_key.upper())}: {p10_hit.get('detail', '')}"
+            )
     min_obs = manifest["min_eff_pt_observed"]
     if min_obs is not None and min_obs < float(min_eff_pt) - 1e-6:
         blocking_errors.append(

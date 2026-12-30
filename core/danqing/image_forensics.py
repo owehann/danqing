@@ -1510,6 +1510,7 @@ def verify_slides_sync(
     grad_thresh: float = 20.0,
     grad_dilate_px: int = 1,
     skip_footer_strip: bool = False,
+    allow_positional_fallback: bool = False,
     serial: bool = False,
     max_workers: int | None = None,
 ) -> dict[str, Any]:
@@ -1590,15 +1591,52 @@ def verify_slides_sync(
         slide_pngs = sorted(p for p in sdir.glob("*.png") if not p.name.lower().startswith("contact_sheet"))
         plate_pngs = sorted(p for p in pdir.glob("*.png") if not p.name.lower().startswith("contact_sheet"))
         plate_by_stem = {p.stem.lower(): p for p in plate_pngs}
+        plate_by_slide_num: dict[int, Path] = {}
+        for pp in plate_pngs:
+            m_pp = re.match(r"^(?:slide[_-]?|s)(\d{1,3})(?=[_.\-\s]|$)", pp.stem, re.IGNORECASE)
+            if m_pp:
+                plate_by_slide_num.setdefault(int(m_pp.group(1)), pp)
         for idx_s, sp in enumerate(slide_pngs, start=1):
             if sp.stem.lower() in plate_by_stem:
-                pairs.append((idx_s, sp, plate_by_stem[sp.stem.lower()]))
+                m_sn = re.search(r"(\d+)", sp.stem)
+                pairs.append((int(m_sn.group(1)) if m_sn else idx_s, sp, plate_by_stem[sp.stem.lower()]))
+                continue
+            m_sp = re.match(r"^(?:slide[_-]?|s)(\d{1,3})(?=[_.\-\s]|$)", sp.stem, re.IGNORECASE)
+            if m_sp and int(m_sp.group(1)) in plate_by_slide_num:
+                sn_int = int(m_sp.group(1))
+                pairs.append((sn_int, sp, plate_by_slide_num[sn_int]))
         if not pairs and slide_pngs and plate_pngs:
+            if not allow_positional_fallback:
+                return {
+                    "schema_version": "danqing.slides_sync.v1.0",
+                    "status": "SLIDES-SYNC-UNMATCHED",
+                    "passed": False,
+                    "sync_clean": False,
+                    "slides_dir": str(sdir),
+                    "plates_dir": str(pdir),
+                    "paired_count": 0,
+                    "stale_count": 0,
+                    "chroma_swap_count": 0,
+                    "comparisons": [],
+                    "pairs": [],
+                    "findings": [
+                        {
+                            "rule_code": "SLIDE_KEY_MISMATCH",
+                            "severity": "CRITICAL",
+                            "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                            "detail": (
+                                f"Refusing silent positional zip pairing: {len(slide_pngs)} slide PNG(s) "
+                                f"and {len(plate_pngs)} plate PNG(s) share zero matching slide numbers/stems. "
+                                "Pass allow_positional_fallback=True only when explicitly intended."
+                            ),
+                        }
+                    ],
+                }
             eff_slides = slide_pngs[1:] if len(slide_pngs) == len(plate_pngs) + 1 else slide_pngs
             import warnings as _warnings
 
             _warnings.warn(
-                "verify_slides_sync fell back to positional zip pairing (filenames did not match slide numbers/stems).",
+                "verify_slides_sync fell back to positional zip pairing (allow_positional_fallback=True).",
                 UserWarning,
                 stacklevel=2,
             )

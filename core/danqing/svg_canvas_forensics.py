@@ -575,6 +575,105 @@ def _is_elbow_spine_or_grid_color(norm_col: str) -> bool:
     return False
 
 
+def _svg_matmul(
+    m1: tuple[float, float, float, float, float, float],
+    m2: tuple[float, float, float, float, float, float],
+) -> tuple[float, float, float, float, float, float]:
+    a1, b1, c1, d1, e1, f1 = m1
+    a2, b2, c2, d2, e2, f2 = m2
+    return (
+        a1 * a2 + c1 * b2,
+        b1 * a2 + d1 * b2,
+        a1 * c2 + c1 * d2,
+        b1 * c2 + d1 * d2,
+        a1 * e2 + c1 * f2 + e1,
+        b1 * e2 + d1 * f2 + f1,
+    )
+
+
+def _parse_svg_transform(raw: str) -> tuple[float, float, float, float, float, float]:
+    import math as _math
+
+    mat = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+    if not raw:
+        return mat
+    for fn, args_s in re.findall(r"(matrix|translate|scale|rotate)\s*\(([^)]*)\)", raw, flags=re.IGNORECASE):
+        vals = [float(x) for x in re.findall(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", args_s)]
+        fl = fn.lower()
+        cur = (1.0, 0.0, 0.0, 1.0, 0.0, 0.0)
+        if fl == "matrix" and len(vals) == 6:
+            cur = (vals[0], vals[1], vals[2], vals[3], vals[4], vals[5])
+        elif fl == "translate" and len(vals) >= 1:
+            cur = (1.0, 0.0, 0.0, 1.0, vals[0], vals[1] if len(vals) >= 2 else 0.0)
+        elif fl == "scale" and len(vals) >= 1:
+            cur = (vals[0], 0.0, 0.0, vals[1] if len(vals) >= 2 else vals[0], 0.0, 0.0)
+        elif fl == "rotate" and len(vals) >= 1:
+            rad = _math.radians(vals[0])
+            cs, sn = _math.cos(rad), _math.sin(rad)
+            rot_m = (cs, sn, -sn, cs, 0.0, 0.0)
+            if len(vals) >= 3:
+                cx, cy = vals[1], vals[2]
+                cur = _svg_matmul(_svg_matmul((1.0, 0.0, 0.0, 1.0, cx, cy), rot_m), (1.0, 0.0, 0.0, 1.0, -cx, -cy))
+            else:
+                cur = rot_m
+        mat = _svg_matmul(mat, cur)
+    return mat
+
+
+def _apply_svg_mat(
+    mat: tuple[float, float, float, float, float, float], x: float, y: float, scale_pt: float
+) -> tuple[float, float]:
+    a, b, c, d, e, f = mat
+    return ((a * x + c * y + e) * scale_pt, (b * x + d * y + f) * scale_pt)
+
+
+def _parse_svg_path_segments(d_str: str) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """Parse straight SVG path commands (M/m, L/l, H/h, V/v) into point-pair segments (skips curves/closed shapes)."""
+    if not d_str or any(ch in d_str for ch in ("C", "c", "Q", "q", "S", "s", "A", "a", "Z", "z")):
+        return []
+    tokens = re.findall(r"[MLHVmlhv]|[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", d_str)
+    segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
+    idx = 0
+    cmd = ""
+    cx = cy = 0.0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if tok in "MLHVmlhv":
+            cmd = tok
+            idx += 1
+            continue
+        if cmd in ("M", "m") and idx + 1 < len(tokens):
+            nx, ny = float(tokens[idx]), float(tokens[idx + 1])
+            idx += 2
+            if cmd == "m":
+                cx, cy = cx + nx, cy + ny
+                cmd = "l"
+            else:
+                cx, cy = nx, ny
+                cmd = "L"
+        elif cmd in ("L", "l") and idx + 1 < len(tokens):
+            nx, ny = float(tokens[idx]), float(tokens[idx + 1])
+            idx += 2
+            px, py = (cx + nx, cy + ny) if cmd == "l" else (nx, ny)
+            segs.append(((cx, cy), (px, py)))
+            cx, cy = px, py
+        elif cmd in ("H", "h"):
+            nx = float(tokens[idx])
+            idx += 1
+            px = cx + nx if cmd == "h" else nx
+            segs.append(((cx, cy), (px, cy)))
+            cx = px
+        elif cmd in ("V", "v"):
+            ny = float(tokens[idx])
+            idx += 1
+            py = cy + ny if cmd == "v" else ny
+            segs.append(((cx, cy), (cx, py)))
+            cy = py
+        else:
+            break
+    return segs
+
+
 def audit_svg_elbow_corner_discontinuity(svg_path: str | Path) -> list[dict[str, Any]]:
     """Detect matching-color non-spine/non-grid orthogonal SVG schematic elbow corners separated by a 1.0–4.0 pt gap."""
     import math as _math
@@ -602,38 +701,49 @@ def audit_svg_elbow_corner_discontinuity(svg_path: str | Path) -> list[dict[str,
 
     segs: list[tuple[tuple[float, float], tuple[float, float], str]] = []
 
-    def _collect(elem: ET.Element, in_tick_or_spine: bool) -> None:
+    def _collect(
+        elem: ET.Element,
+        in_tick_or_spine: bool,
+        ctm: tuple[float, float, float, float, float, float],
+    ) -> None:
         tag = _strip_ns(elem.tag)
         gid = str(elem.attrib.get("id") or "").strip()
         cur_skip = in_tick_or_spine or bool(_TICK_OR_SPINE_GROUP_RE.match(gid))
         if cur_skip:
             return
+        local_t = _parse_svg_transform(str(elem.attrib.get("transform") or ""))
+        eff_ctm = _svg_matmul(ctm, local_t)
         if tag == "line":
             col = _normalize_svg_color(_svg_style_prop(elem, "stroke"))
             if not _is_elbow_spine_or_grid_color(col):
                 try:
-                    x1, y1 = float(elem.attrib["x1"]) * user_to_pt, float(elem.attrib["y1"]) * user_to_pt
-                    x2, y2 = float(elem.attrib["x2"]) * user_to_pt, float(elem.attrib["y2"]) * user_to_pt
-                    segs.append(((x1, y1), (x2, y2), col))
+                    p0 = _apply_svg_mat(eff_ctm, float(elem.attrib["x1"]), float(elem.attrib["y1"]), user_to_pt)
+                    p1 = _apply_svg_mat(eff_ctm, float(elem.attrib["x2"]), float(elem.attrib["y2"]), user_to_pt)
+                    segs.append((p0, p1, col))
                 except (KeyError, ValueError):
                     pass
+        elif tag == "polyline":
+            col = _normalize_svg_color(_svg_style_prop(elem, "stroke"))
+            if not _is_elbow_spine_or_grid_color(col):
+                nums = [float(x) for x in re.findall(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", str(elem.attrib.get("points") or ""))]
+                pts = [
+                    _apply_svg_mat(eff_ctm, nums[i], nums[i + 1], user_to_pt)
+                    for i in range(0, len(nums) - 1, 2)
+                ]
+                for i in range(len(pts) - 1):
+                    segs.append((pts[i], pts[i + 1], col))
         elif tag == "path":
             col = _normalize_svg_color(_svg_style_prop(elem, "stroke"))
             if not _is_elbow_spine_or_grid_color(col):
                 d_str = str(elem.attrib.get("d") or "").strip()
-                # Simple two-point orthogonal M x y L x y segments only (skip curves/rects/closed boxes)
-                if not any(ch in d_str for ch in ("C", "c", "Q", "q", "S", "s", "A", "a", "Z", "z")):
-                    m_ml = re.fullmatch(
-                        r"\s*M\s*([+-]?\d*\.?\d+)[,\s]+([+-]?\d*\.?\d+)\s*L\s*([+-]?\d*\.?\d+)[,\s]+([+-]?\d*\.?\d+)\s*",
-                        d_str,
-                    )
-                    if m_ml:
-                        x1, y1, x2, y2 = (float(m_ml.group(k)) * user_to_pt for k in range(1, 5))
-                        segs.append(((x1, y1), (x2, y2), col))
+                for q0, q1 in _parse_svg_path_segments(d_str):
+                    p0 = _apply_svg_mat(eff_ctm, q0[0], q0[1], user_to_pt)
+                    p1 = _apply_svg_mat(eff_ctm, q1[0], q1[1], user_to_pt)
+                    segs.append((p0, p1, col))
         for ch in elem:
-            _collect(ch, cur_skip)
+            _collect(ch, cur_skip, eff_ctm)
 
-    _collect(root, False)
+    _collect(root, False, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0))
 
     # Keep only meaningful schematic/arrow orthogonal arms (8..200 pt) to exclude ticks and frame borders
     ortho_h: list[tuple[tuple[float, float], tuple[float, float], str]] = []

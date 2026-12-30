@@ -14,10 +14,10 @@ from danqing.image_forensics import render_1080p_slide_frame
 
 
 def test_v4_0_1_version(capsys: pytest.CaptureFixture[str]) -> None:
-    assert danqing.__version__ == "5.2.1"
+    assert danqing.__version__ == "5.3.0"
     assert cli_main(["--contract-version"]) == 0
     payload = json.loads(capsys.readouterr().out)
-    assert payload["version"] == "5.2.1"
+    assert payload["version"] == "5.3.0"
     assert payload["contract_major"] == 5
 
 

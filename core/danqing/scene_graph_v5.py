@@ -153,6 +153,22 @@ def _wcag_contrast_ratio(fg_hex: str, bg_hex: str) -> float:
     return (hi + 0.05) / (lo + 0.05)
 
 
+def _alpha_composite_hex(fg_hex: str, alpha: float, bg_hex: str) -> str:
+    """Alpha-composite sRGB `fg_hex` over opaque `bg_hex`."""
+    if not fg_hex or fg_hex == "NONE" or len(fg_hex) != 7:
+        return bg_hex if (bg_hex and bg_hex != "NONE" and len(bg_hex) == 7) else "#FFFFFF"
+    a = max(0.0, min(1.0, float(alpha)))
+    if a >= 0.999:
+        return fg_hex.upper()
+    if a <= 0.001:
+        return bg_hex.upper() if (bg_hex and bg_hex != "NONE" and len(bg_hex) == 7) else "#FFFFFF"
+    eff_bg = bg_hex if (bg_hex and bg_hex != "NONE" and len(bg_hex) == 7) else "#FFFFFF"
+    fg = _hex_to_rgb01(fg_hex)
+    bg = _hex_to_rgb01(eff_bg)
+    comp = np.clip(a * fg + (1.0 - a) * bg, 0.0, 1.0)
+    return f"#{int(round(float(comp[0]) * 255)):02X}{int(round(float(comp[1]) * 255)):02X}{int(round(float(comp[2]) * 255)):02X}"
+
+
 def _is_neutral_dark_hex(hx: str) -> bool:
     if not hx or hx == "NONE" or len(hx) != 7:
         return True
@@ -1054,7 +1070,7 @@ def extract_scene_graph_v1(
     """Introspect a live Matplotlib Figure and emit a validated `triad.scene_graph.v1` dict."""
     from matplotlib.collections import PathCollection, QuadMesh
     from matplotlib.container import BarContainer, ErrorbarContainer
-    from matplotlib.patches import ConnectionPatch, FancyArrowPatch, FancyBboxPatch, Rectangle
+    from matplotlib.patches import ConnectionPatch, FancyArrowPatch, FancyBboxPatch, Polygon, Rectangle
 
     renderer = _ensure_renderer(fig)
     fig_w, fig_h = (float(x) for x in fig.get_size_inches())
@@ -1124,15 +1140,21 @@ def extract_scene_graph_v1(
         arrows: List[Dict[str, Any]] = []
         annotation_arrows_pt: List[Dict[str, Any]] = []
         boxes: List[Dict[str, Any]] = []
+        bars_pt: List[Dict[str, Any]] = []
+        bg_patches: List[Tuple[float, int, List[float], str, float]] = []
+        _bg_order = 0
         heatmap_cells: List[Dict[str, Any]] = []
         heatmap_cell_text_contrasts: List[Dict[str, Any]] = []
         colored_text_contrasts: List[Dict[str, Any]] = []
+        nontext_stroke_contrasts: List[Dict[str, Any]] = []
         curve_polylines_pt: List[Dict[str, Any]] = []
         whisker_segments_pt: List[Dict[str, Any]] = []
+        leader_line_segments: List[Dict[str, Any]] = []
         elbow_segments_pt: List[Dict[str, Any]] = []
         rug_ticks_pt: List[Dict[str, Any]] = []
         legend_bboxes_pt: List[List[float]] = []
         errorbars: List[Dict[str, Any]] = []
+        _seen_unlabeled_das: set[Tuple[str, str, str, str]] = set()
 
         xl0_lim, xl1_lim = ax.get_xlim()
         yl0_lim, yl1_lim = ax.get_ylim()
@@ -1214,22 +1236,39 @@ def extract_scene_graph_v1(
                     )
                 except (RuntimeError, ValueError, TypeError, IndexError):
                     pass
-            elif isinstance(p, (FancyBboxPatch, Rectangle)) and id(p) not in bar_patch_ids:
+            elif isinstance(p, (FancyBboxPatch, Rectangle, Polygon)):
                 try:
                     pbb = p.get_window_extent(renderer=renderer)
                     pw_frac = float(pbb.width) / max(ax_w_px, 1e-6)
                     ph_frac = float(pbb.height) / max(ax_h_px, 1e-6)
-                    if not (pw_frac >= 0.85 and ph_frac >= 0.85) and fc_hex != "NONE" and fc_a > 0.05:
+                    p_bb_pt = [
+                        round(float(pbb.x0) * px_to_pt, 2),
+                        round(float(pbb.y0) * px_to_pt, 2),
+                        round(float(pbb.x1) * px_to_pt, 2),
+                        round(float(pbb.y1) * px_to_pt, 2),
+                    ]
+                    p_z = float(p.get_zorder() or 0.0)
+                    if fc_hex != "NONE" and fc_a > 0.05:
+                        bg_patches.append((p_z, _bg_order, p_bb_pt, fc_hex, float(fc_a)))
+                        _bg_order += 1
+                    if id(p) in bar_patch_ids:
+                        bars_pt.append(
+                            {
+                                "bbox_pt": p_bb_pt,
+                                "facecolor_hex": fc_hex,
+                                "edgecolor_hex": ec_hex,
+                                "alpha": round(fc_a, 3),
+                                "zorder": round(p_z, 2),
+                                "label": lbl,
+                            }
+                        )
+                    elif isinstance(p, (FancyBboxPatch, Rectangle)) and not (pw_frac >= 0.85 and ph_frac >= 0.85) and fc_hex != "NONE" and fc_a > 0.05:
                         boxes.append(
                             {
-                                "bbox_pt": [
-                                    round(float(pbb.x0) * px_to_pt, 2),
-                                    round(float(pbb.y0) * px_to_pt, 2),
-                                    round(float(pbb.x1) * px_to_pt, 2),
-                                    round(float(pbb.y1) * px_to_pt, 2),
-                                ],
+                                "bbox_pt": p_bb_pt,
                                 "facecolor_hex": fc_hex,
                                 "alpha": round(fc_a, 3),
+                                "zorder": round(p_z, 2),
                                 "label": lbl,
                             }
                         )
@@ -1400,6 +1439,7 @@ def extract_scene_graph_v1(
                                 "p0_pt": [round(px0, 2), round(py0, 2)],
                                 "p1_pt": [round(px1, 2), round(py1, 2)],
                                 "kind": "lc",
+                                "color_hex": lc_hex_c,
                             })
                 if len(short_edge_ticks) >= 3:
                     rug_ticks_pt.extend(short_edge_ticks)
@@ -1452,6 +1492,27 @@ def extract_scene_graph_v1(
                         "n_points": int(n_pts),
                     }
                 )
+            elif isinstance(col, PathCollection):
+                offs_u = col.get_offsets() if hasattr(col, "get_offsets") else np.empty((0, 2))
+                fcs_u = col.get_facecolors()
+                ecs_u = col.get_edgecolors()
+                for ui in range(len(offs_u)):
+                    ufc, _ = _first_color_hex(fcs_u[ui : ui + 1]) if len(fcs_u) > ui else (fc_hex, fc_a)
+                    uec, _ = _first_color_hex(ecs_u[ui : ui + 1]) if len(ecs_u) > ui else (ec_hex, ec_a)
+                    usig = (mk_col, ufc, uec, hatch)
+                    if usig not in _seen_unlabeled_das:
+                        _seen_unlabeled_das.add(usig)
+                        data_artist_styles.append(
+                            {
+                                "label": "",
+                                "unlabeled": True,
+                                "marker": mk_col,
+                                "facecolor_hex": ufc,
+                                "edgecolor_hex": uec,
+                                "hatch": hatch,
+                                "n_points": 1,
+                            }
+                        )
             for fid in _artist_fact_ids(col):
                 if fid not in seen_pf:
                     seen_pf.add(fid)
@@ -1575,11 +1636,14 @@ def extract_scene_graph_v1(
                                     "col_label": col_lbl,
                                     "text": txt_c,
                                     "fill_hex": fill_hx,
+                                    "zorder": round(float(img.get_zorder() or 0.0), 2),
                                     "is_nd": bool(is_nd),
                                     "has_measured_value": bool(math.isfinite(cell_v)) if vals.ndim == 2 else bool(np.all(np.isfinite(vals[ri, ci, :3]))),
                                     "bbox_pt": c_bb_pt,
                                 }
                             )
+                            bg_patches.append((float(img.get_zorder() or 0.0), _bg_order, c_bb_pt, fill_hx, 1.0))
+                            _bg_order += 1
                             if tx_info and txt_c:
                                 heatmap_cell_text_contrasts.append(
                                     {
@@ -1705,20 +1769,27 @@ def extract_scene_graph_v1(
                                 "p0_pt": [px0, py0],
                                 "p1_pt": [px1, py1],
                                 "kind": "line2d",
+                                "color_hex": lc_hex_p,
                             })
-                        # Track potential CI whiskers (solid/unmarked 2-pt segment inside axes)
-                        if mk in ("None", "none", "", " ") and ls_ln == "-" and seg_len_ln >= 2.0 and span_frac_h < 0.999 and span_frac_v < 0.999:
+                        # Track CI/errorbar whiskers (all solid unmarked 2-pt segments inside data axes)
+                        if mk in ("None", "none", "", " ") and ls_ln == "-" and seg_len_ln >= 2.0 and span_frac_h < 0.90 and span_frac_v < 0.90:
                             hit_w, hside_w = _check_spine_hit(px0, py0, px1, py1, orient_ln)
-                            if hit_w:
-                                whisker_segments_pt.append({
-                                    "orientation": orient_ln,
-                                    "p0_pt": [px0, py0],
-                                    "p1_pt": [px1, py1],
-                                    "hits_spine_lim": True,
-                                    "side": hside_w,
-                                    "label": lbl,
-                                    "color_hex": lc_hex_p,
-                                })
+                            whisker_segments_pt.append({
+                                "orientation": orient_ln,
+                                "p0_pt": [px0, py0],
+                                "p1_pt": [px1, py1],
+                                "hits_spine_lim": bool(hit_w),
+                                "side": hside_w,
+                                "label": lbl,
+                                "color_hex": lc_hex_p,
+                            })
+                    elif not is_ref_line and ls_ln not in ("None", "none", "", " "):
+                        leader_line_segments.append({
+                            "p0_pt": [px0, py0],
+                            "p1_pt": [px1, py1],
+                            "color_hex": lc_hex_p,
+                            "label": lbl,
+                        })
                 # Detect marginal rug ticks plotted via Line2D marker='|' or '_'
                 if mk in ("|", "_") and len(pts_pt_ln) >= 3:
                     ms_rug = max(2.0, 0.5 * float(ln.get_markersize() or 6.0))
@@ -1777,6 +1848,21 @@ def extract_scene_graph_v1(
                         "n_points": len(ln.get_xdata()),
                     }
                 )
+            elif mk not in ("None", "none", "", " ", "|", "_"):
+                usig_ln = (m_norm, fc_hex, ec_hex, "")
+                if usig_ln not in _seen_unlabeled_das:
+                    _seen_unlabeled_das.add(usig_ln)
+                    data_artist_styles.append(
+                        {
+                            "label": "",
+                            "unlabeled": True,
+                            "marker": m_norm,
+                            "facecolor_hex": fc_hex,
+                            "edgecolor_hex": ec_hex,
+                            "hatch": "",
+                            "n_points": len(ln.get_xdata()),
+                        }
+                    )
             for fid in _artist_fact_ids(ln):
                 if fid not in seen_pf:
                     seen_pf.add(fid)
@@ -1872,6 +1958,13 @@ def extract_scene_graph_v1(
                             "has_bbox": tx.get_bbox_patch() is not None,
                             "color_hex": a_col_hex,
                         })
+                        leader_line_segments.append({
+                            "p0_pt": [round(float(sp_d[0]) * px_to_pt, 2), round(float(sp_d[1]) * px_to_pt, 2)],
+                            "p1_pt": [round(float(ep_d[0]) * px_to_pt, 2), round(float(ep_d[1]) * px_to_pt, 2)],
+                            "color_hex": a_col_hex,
+                            "label": str(tx.get_text() or "").strip()[:40],
+                            "kind": "annotation_arrow",
+                        })
                     except (RuntimeError, ValueError):
                         pass
                 except (RuntimeError, ValueError, TypeError, IndexError):
@@ -1917,20 +2010,26 @@ def extract_scene_graph_v1(
                     yc_data = None
             bbox_patch_tx = tx.get_bbox_patch()
             bbox_alpha_tx = 0.0
-            local_bg_hex = ax_bg_hex
+            bbox_fc_hex = "NONE"
+            tx_xc = 0.5 * (bx0 + bx1)
+            tx_z = float(tx.get_zorder() or 0.0)
+            # Composite all containing background patches with zorder <= tx_z over ax_bg_hex
+            under_bg = ax_bg_hex
+            containing = [
+                (pz, pord, pfc, pa)
+                for (pz, pord, pbb, pfc, pa) in bg_patches
+                if pz <= tx_z and len(pbb) == 4 and pbb[0] <= tx_xc <= pbb[2] and pbb[1] <= yc_pt <= pbb[3]
+            ]
+            containing.sort(key=lambda item: (item[0], item[1]))
+            for _pz, _pord, pfc, pa in containing:
+                under_bg = _alpha_composite_hex(pfc, pa, under_bg)
+            local_bg_hex = under_bg
             if bbox_patch_tx is not None:
                 bp_fc, bp_a = _rgba_to_hex(bbox_patch_tx.get_facecolor())
                 bbox_alpha_tx = float(bp_a)
+                bbox_fc_hex = bp_fc
                 if bp_fc != "NONE" and bp_a > 0.15:
-                    local_bg_hex = bp_fc
-            else:
-                # Check if text center sits inside a heatmap cell or filled box patch
-                tx_xc = 0.5 * (bx0 + bx1)
-                for hc in heatmap_cells:
-                    hbb = hc.get("bbox_pt") or []
-                    if len(hbb) == 4 and hbb[0] <= tx_xc <= hbb[2] and hbb[1] <= yc_pt <= hbb[3]:
-                        local_bg_hex = str(hc.get("fill_hex") or ax_bg_hex)
-                        break
+                    local_bg_hex = _alpha_composite_hex(bp_fc, bp_a, under_bg)
             tx_col_hex, tx_col_a = _rgba_to_hex(tx.get_color())
             if tx_col_hex == "NONE":
                 tx_col_hex = "#000000"
@@ -1940,7 +2039,7 @@ def extract_scene_graph_v1(
                     "text": t_str[:80],
                     "bbox_pt": [round(bx0, 2), round(by0, 2), round(bx1, 2), round(by1, 2)],
                 })
-            # Record colored or light text WCAG contrast against local background (skip tiny dark neutral labels)
+            # Record colored or light text WCAG contrast against alpha-composited local background
             if (not _is_neutral_dark_hex(tx_col_hex)) or (_wcag_rel_luminance(local_bg_hex) < 0.4):
                 colored_text_contrasts.append({
                     "role": role,
@@ -1966,8 +2065,42 @@ def extract_scene_graph_v1(
                     "bg_hex": local_bg_hex,
                     "has_bbox": bbox_patch_tx is not None,
                     "bbox_alpha": round(bbox_alpha_tx, 3),
+                    "bbox_facecolor_hex": bbox_fc_hex,
                 }
             )
+
+        # Collect non-text graphical stroke contrast items (markers, whiskers, thin colored lines) against ax_bg_hex
+        _seen_nt: set[Tuple[str, str]] = set()
+        for ln in ax.lines:
+            if not ln.get_visible() or id(ln) in grid_line_ids:
+                continue
+            lw_ln = float(ln.get_linewidth() or 0.0)
+            ls_ln = str(ln.get_linestyle() or "-").strip()
+            mk_ln = str(ln.get_marker() or "None")
+            if mk_ln in ("None", "none", "", " ") and (lw_ln <= 0.6 or ls_ln in ("None", "none", "", " ")):
+                continue
+            if mk_ln in ("None", "none", "", " "):
+                s_hex, s_a = _rgba_to_hex(ln.get_color())
+                if s_hex == "NONE" or s_a <= 0.25 or not _is_chromatic_hex(s_hex):
+                    continue
+                kind_nt = "line"
+            else:
+                s_hex, s_a = _resolve_line2d_marker_color(ln.get_markeredgecolor(), ln.get_color())
+                if s_hex == "NONE" or s_a <= 0.25 or not _is_chromatic_hex(s_hex):
+                    continue
+                kind_nt = "marker_edge"
+            key_nt = (kind_nt, s_hex)
+            if key_nt in _seen_nt:
+                continue
+            _seen_nt.add(key_nt)
+            nontext_stroke_contrasts.append({
+                "kind": kind_nt,
+                "label": str(ln.get_label() or "")[:40],
+                "stroke_hex": s_hex,
+                "bg_hex": ax_bg_hex,
+                "contrast_ratio": round(_wcag_contrast_ratio(s_hex, ax_bg_hex), 2),
+                "linewidth_pt": round(lw_ln, 2),
+            })
 
         # Compute y_row_centers_pt (from yticklabels OR single-column stacked axes_text), x_col_centers_pt & x_tick_positions_pt
         y_row_centers_pt = sorted(
@@ -2023,11 +2156,14 @@ def extract_scene_graph_v1(
                 "arrows": arrows,
                 "annotation_arrows_pt": annotation_arrows_pt,
                 "boxes": boxes,
+                "bars_pt": bars_pt,
                 "heatmap_cells": heatmap_cells,
                 "heatmap_cell_text_contrasts": heatmap_cell_text_contrasts,
                 "colored_text_contrasts": colored_text_contrasts,
+                "nontext_stroke_contrasts": nontext_stroke_contrasts,
                 "curve_polylines_pt": curve_polylines_pt,
                 "whisker_segments_pt": whisker_segments_pt,
+                "leader_line_segments": leader_line_segments,
                 "elbow_segments_pt": elbow_segments_pt,
                 "rug_ticks_pt": rug_ticks_pt,
                 "errorbars": errorbars,
@@ -2067,6 +2203,35 @@ def extract_scene_graph_v1(
                 "weight": str(ftx.get_fontweight() or "normal"),
             }
         )
+
+    # Figure-level divider lines (`fig.lines` AND Line2D added via `fig.add_artist(...)`)
+    from matplotlib.lines import Line2D as _MplLine2D
+
+    figure_lines: List[Dict[str, Any]] = []
+    _seen_fig_ln_ids: set[int] = set()
+    for fln in (*getattr(fig, "lines", ()), *(a for a in getattr(fig, "artists", ()) if isinstance(a, _MplLine2D))):
+        if id(fln) in _seen_fig_ln_ids or not fln.get_visible():
+            continue
+        _seen_fig_ln_ids.add(id(fln))
+        xd_f = fln.get_xdata()
+        yd_f = fln.get_ydata()
+        if len(xd_f) < 2 or len(yd_f) < 2:
+            continue
+        try:
+            tr_f = fln.get_transform()
+            p0_d = tr_f.transform((float(xd_f[0]), float(yd_f[0])))
+            p1_d = tr_f.transform((float(xd_f[-1]), float(yd_f[-1])))
+            fl_hex, fl_a = _rgba_to_hex(fln.get_color())
+            figure_lines.append({
+                "p0_pt": [round(float(p0_d[0]) * px_to_pt, 2), round(float(p0_d[1]) * px_to_pt, 2)],
+                "p1_pt": [round(float(p1_d[0]) * px_to_pt, 2), round(float(p1_d[1]) * px_to_pt, 2)],
+                "color_hex": fl_hex,
+                "alpha": round(float(fl_a), 3),
+                "linewidth_pt": round(float(fln.get_linewidth() or 0.0), 2),
+                "linestyle": str(fln.get_linestyle() or "-"),
+            })
+        except (TypeError, ValueError, RuntimeError):
+            continue
 
     figure_legends: List[Dict[str, Any]] = []
     for fleg in getattr(fig, "legends", ()):
@@ -2108,6 +2273,7 @@ def extract_scene_graph_v1(
         "plotted_fact_markers": plotted_fact_markers,
         "semantic_palette_hexes": semantic_hexes,
         "figure_texts": figure_texts,
+        "figure_lines": figure_lines,
         "figure_legends": figure_legends,
         "figure_footer_right_margin_pt": fig_footer_rmargin_pt,
         "panel_header_boxes_pt": panel_header_boxes_pt,

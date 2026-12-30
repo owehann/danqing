@@ -101,8 +101,8 @@ def render_decision_roadmap_matrix(
             w,
             0.42,
             boxstyle="round,pad=0.04,rounding_size=0.12",
-            facecolor="#1E293B",
-            edgecolor="#1E293B",
+            facecolor="#0F172A",
+            edgecolor="#0F172A",
             linewidth=0.8,
         )
         ax.add_patch(hdr_box)
@@ -169,7 +169,7 @@ def render_decision_roadmap_matrix(
                     (x0 + w + 0.2, y_top + box_h / 2.0),
                     (x_next - 0.2, y_top + box_h / 2.0),
                     arrowstyle="-|>,head_length=4.5,head_width=2.8",
-                    color=acol if ci == 0 else "#64748B",
+                    color=acol if ci == 0 else "#475569",
                     linewidth=1.1,
                 )
                 ax.add_patch(arr)

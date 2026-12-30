@@ -1,4 +1,4 @@
-"""Machado 3-CVD (deutan + protan + tritan) hard-blocking semantic palette rule (Danqing v5.2.0)."""
+"""Machado 3-CVD (deutan + protan + tritan) hard-blocking semantic palette rule (Danqing v5.3.0)."""
 from __future__ import annotations
 
 from typing import Any, Dict, List, Mapping, Tuple
@@ -8,7 +8,7 @@ import numpy as np
 from ..color_science import ciede2000_matrix, hex_to_srgb01, simulate_cvd
 from . import register_visual_rule
 
-CVD_MIN_DE2000 = 7.0
+CVD_MIN_DE2000 = 8.0
 CVD_MODES: Tuple[str, ...] = ("deutan", "protan", "tritan")
 
 
@@ -24,7 +24,7 @@ def _is_chromatic(hex_c: str) -> bool:
     "CVD_DEUTAN_UNSAFE_PALETTE",
     tier="TIER1_HARD_BLOCK_PROVEN",
     stage="scene_graph",
-    description="Hard gate evaluating plotted semantic palette hexes under all 3 Machado CVD matrices (deutan/protan/tritan; HIGH when min CIEDE2000 < 7.0).",
+    description="Hard gate evaluating plotted semantic palette hexes under all 3 Machado CVD matrices (deutan/protan/tritan; HIGH when min CIEDE2000 < 8.0).",
 )
 def check_cvd_deutan_unsafe_palette(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
     fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
@@ -54,7 +54,7 @@ def check_cvd_deutan_unsafe_palette(scene: Mapping[str, Any]) -> List[Dict[str, 
         mode_min = 999.0
         for i in range(len(uniq)):
             for j in range(i + 1, len(uniq)):
-                if float(de_norm[i, j]) < 12.0:
+                if float(de_norm[i, j]) < 10.0:
                     continue
                 val = float(de_sim[i, j])
                 if val < mode_min:

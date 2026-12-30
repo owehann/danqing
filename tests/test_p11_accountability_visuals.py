@@ -162,7 +162,7 @@ def test_p11_fix7b_naked_boxplot_no_points_live_and_ast(tmp_path: Path) -> None:
 
     # Live clean control: boxplot WITH overlaid individual scatter points
     fig_ok, ax_ok = plt.subplots(figsize=(9.2, 4.5), dpi=120)
-    ax_ok.boxplot(data, patch_artist=True, showfliers=False)
+    ax_ok.boxplot(data, patch_artist=True, showfliers=False, medianprops={"color": "#0F172A", "linewidth": 1.5})
     ax_ok.scatter([1] * len(data[0]) + [2] * len(data[1]), data[0] + data[1], color="#4E79A7", s=24, zorder=3)
     ax_ok.set_xticklabels(["Arm A", "Arm B"])
     ax_ok.set_title("Boxplot With Individual Observations", fontsize=10.5, fontweight="bold")

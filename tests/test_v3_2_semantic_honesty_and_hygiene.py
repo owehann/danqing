@@ -20,7 +20,7 @@ from danqing.visual_hygiene import audit_plotting_script, verify_figure_provenan
 
 
 def test_v3_2_version_and_table_polarity_and_control_harking() -> None:
-    assert danqing.__version__ == "5.2.1"
+    assert danqing.__version__ == "5.3.0"
 
     rows = [
         {

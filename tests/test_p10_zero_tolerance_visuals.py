@@ -342,12 +342,21 @@ def test_p10_gate6_semantic_polarity_lopo_and_fc_conflation(tmp_path: Path) -> N
     bind_claim(ax_fc, "CLM_FC", metric="linear_fc", value=4.09, scale="linear_fc")
     with pytest.raises(ValueError, match="LOG2FC_LINEAR_FC_CONFLATION"):
         savefig_verified(fig_fc, tmp_path / "fc_bad.png", target_width_in=9.2, strict=True)
-    # Explicit allow_p10_warnings=True overrides while keeping hits recorded in manifest
+    # v5.3.0: TIER1_HARD_BLOCK_PROVEN HIGH entries (like LOG2FC_LINEAR_FC_CONFLATION)
+    # cannot be silenced even when allow_p10_warnings=True.
+    with pytest.raises(ValueError, match="LOG2FC_LINEAR_FC_CONFLATION"):
+        savefig_verified(
+            fig_fc,
+            tmp_path / "fc_override.png",
+            target_width_in=9.2,
+            strict=True,
+            allow_p10_warnings=True,
+        )
     m_over = savefig_verified(
         fig_fc,
-        tmp_path / "fc_override.png",
+        tmp_path / "fc_override_non_strict.png",
         target_width_in=9.2,
-        strict=True,
+        strict=False,
         allow_p10_warnings=True,
     )
     plt.close(fig_fc)

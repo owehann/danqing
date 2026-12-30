@@ -1,4 +1,4 @@
-"""Full-canvas vector geometry physics & matrix/ratio/contrast integrity rules (Danqing v5.2.0)."""
+"""Full-canvas vector geometry physics & matrix/ratio/contrast integrity rules (Danqing v5.3.0)."""
 from __future__ import annotations
 
 import math
@@ -151,7 +151,9 @@ def check_cross_panel_text_or_spine_intrusion(scene: Mapping[str, Any]) -> List[
         ax_bb = ax.get("axes_bbox_pt") or []
         if not _bbox_valid(ax_bb):
             continue
-        vis_spines = set(str(s).lower() for s in (ax.get("visible_spines") or []))
+        raw_vis_spines = ax.get("visible_spines")
+        has_vis_spines = isinstance(raw_vis_spines, list)
+        vis_spines = {str(s).lower() for s in raw_vis_spines} if has_vis_spines else set()
         for tn in ax.get("text_nodes") or []:
             txt = str(tn.get("text") or "").strip()
             if not txt:
@@ -232,7 +234,7 @@ def check_cross_panel_text_or_spine_intrusion(scene: Mapping[str, Any]) -> List[
                 horiz_inside = float(t_bb[2]) > float(ax_bb[0]) + 1.0 and float(t_bb[0]) < float(ax_bb[2]) - 1.0
                 if vert_inside:
                     for side, s_x in (("left", float(ax_bb[0])), ("right", float(ax_bb[2]))):
-                        if vis_spines and side not in vis_spines:
+                        if has_vis_spines and side not in vis_spines:
                             continue
                         crosses = (float(t_bb[0]) < s_x - 2.0) and (float(t_bb[2]) > s_x + 2.0)
                         if crosses:
@@ -257,7 +259,7 @@ def check_cross_panel_text_or_spine_intrusion(scene: Mapping[str, Any]) -> List[
                                 })
                 if horiz_inside:
                     for side, s_y in (("bottom", float(ax_bb[1])), ("top", float(ax_bb[3]))):
-                        if vis_spines and side not in vis_spines:
+                        if has_vis_spines and side not in vis_spines:
                             continue
                         crosses = (float(t_bb[1]) < s_y - 2.0) and (float(t_bb[3]) > s_y + 2.0)
                         if crosses:
@@ -292,7 +294,7 @@ def check_cross_panel_text_or_spine_intrusion(scene: Mapping[str, Any]) -> List[
 def check_data_marker_collision(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
     hits: List[Dict[str, Any]] = []
     fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
-    cat_archetypes = {"horizontal_forest_or_lollipop", "bar_or_grouped_bar", "box_violin_strip"}
+    cat_archetypes = {"horizontal_forest_or_lollipop", "vertical_bar_or_waterfall", "butterfly_or_diverging"}
     for ax in scene.get("axes") or []:
         arch = str(ax.get("chart_archetype") or "")
         if arch == "umap_or_embedding":
@@ -861,12 +863,15 @@ def check_paired_subpanel_row_drift(scene: Mapping[str, Any]) -> List[Dict[str, 
                 isinstance(a_yl, list) and isinstance(b_yl, list) and len(a_yl) == 2 and len(b_yl) == 2
                 and abs(float(a_yl[0]) - float(b_yl[0])) <= 1e-3 and abs(float(a_yl[1]) - float(b_yl[1])) <= 1e-3
             )
+            a_lbl_s = str(a.get("ylabel") or "").strip().lower()
+            b_lbl_s = str(b.get("ylabel") or "").strip().lower()
+            share_y_intent = same_ylim and bool((a_lbl_s and a_lbl_s == b_lbl_s) or (not a_lbl_s and not b_lbl_s and (not a.get("title") or not b.get("title"))))
             if (
                 oy >= 0.65 * min(ah, bh)
                 and abs(max(float(abb[0]) - float(bbb[2]), float(bbb[0]) - float(abb[2]))) <= 80.0
                 and len(a_rows) >= 3
                 and len(a_rows) == len(b_rows)
-                and (_is_paired_row_axis(a) or _is_paired_row_axis(b) or same_ylim)
+                and (_is_paired_row_axis(a) or _is_paired_row_axis(b) or share_y_intent)
             ):
                 max_drift = max(abs(ya - yb) for ya, yb in zip(a_rows, b_rows))
                 if max_drift > PAIRED_ROW_DRIFT_TOL_PT:
@@ -1163,26 +1168,28 @@ def check_svg_elbow_corner_discontinuity(scene: Mapping[str, Any]) -> List[Dict[
     fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
     for ax in scene.get("axes") or []:
         ax_idx = int(ax.get("axes_index") or 0)
-        segs: List[Tuple[Tuple[float, float], Tuple[float, float], str]] = []
+        segs: List[Tuple[Tuple[float, float], Tuple[float, float], str, str]] = []
         for ar in ax.get("arrows") or []:
             sp, ep = ar.get("start_pt"), ar.get("end_pt")
             if isinstance(sp, (list, tuple)) and len(sp) == 2 and isinstance(ep, (list, tuple)) and len(ep) == 2:
-                segs.append(((float(sp[0]), float(sp[1])), (float(ep[0]), float(ep[1])), "arrow"))
+                segs.append(((float(sp[0]), float(sp[1])), (float(ep[0]), float(ep[1])), "arrow", str(ar.get("color_hex") or "").upper()))
         for el in ax.get("elbow_segments_pt") or []:
             sp, ep = el.get("p0_pt"), el.get("p1_pt")
             if isinstance(sp, (list, tuple)) and len(sp) == 2 and isinstance(ep, (list, tuple)) and len(ep) == 2:
-                segs.append(((float(sp[0]), float(sp[1])), (float(ep[0]), float(ep[1])), str(el.get("kind") or "line")))
+                segs.append(((float(sp[0]), float(sp[1])), (float(ep[0]), float(ep[1])), str(el.get("kind") or "line"), str(el.get("color_hex") or "").upper()))
         if len(segs) < 2:
             continue
         emitted = 0
         for i in range(len(segs)):
-            p0, p1, k1 = segs[i]
+            p0, p1, k1, c1 = segs[i]
             dx1, dy1 = abs(p1[0] - p0[0]), abs(p1[1] - p0[1])
             is_h1, is_v1 = (dy1 <= 0.6 and dx1 >= 3.0), (dx1 <= 0.6 and dy1 >= 3.0)
             if not (is_h1 or is_v1):
                 continue
             for j in range(i + 1, len(segs)):
-                q0, q1, k2 = segs[j]
+                q0, q1, k2, c2 = segs[j]
+                if c1 and c2 and c1 != c2:
+                    continue
                 dx2, dy2 = abs(q1[0] - q0[0]), abs(q1[1] - q0[1])
                 is_h2, is_v2 = (dy2 <= 0.6 and dx2 >= 3.0), (dx2 <= 0.6 and dy2 >= 3.0)
                 if not ((is_h1 and is_v2) or (is_v1 and is_h2)):
@@ -1200,6 +1207,7 @@ def check_svg_elbow_corner_discontinuity(scene: Mapping[str, Any]) -> List[Dict[
                         "line": 1,
                         "file": fname,
                         "axes_index": ax_idx,
+                        "color_hex": c1 or c2 or "UNSPECIFIED",
                         "gap_pt": round(min_gap, 2),
                         "detail": (
                             f"Axes[{ax_idx}] orthogonal {k1}-{k2} elbow corner has a "
@@ -1213,19 +1221,366 @@ def check_svg_elbow_corner_discontinuity(scene: Mapping[str, Any]) -> List[Dict[
     return hits
 
 
+# --- v5.3.0 R97 Blindspot Gates (N1, N2, N3, N5) ---
+
+def _is_white_or_near_white(hx: str) -> bool:
+    s = str(hx or "").strip().upper()
+    if s in ("", "NONE", "TRANSPARENT"):
+        return False
+    if s == "#FFFFFF":
+        return True
+    if len(s) == 7 and s.startswith("#"):
+        try:
+            r, g, b = int(s[1:3], 16), int(s[3:5], 16), int(s[5:7], 16)
+            return min(r, g, b) >= 242
+        except ValueError:
+            return False
+    return False
+
+
+@register_visual_rule(
+    "STACKED_BAR_ON_LOG_SCALE",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag stacked bar segments (BarContainer or Rectangle boxes sharing the same categorical bin with non-zero stacking offset) rendered on a log-scale axis.",
+)
+def check_stacked_bar_on_log_scale(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    for ax in scene.get("axes") or []:
+        ax_idx = int(ax.get("axes_index") or 0)
+        y_is_log = str(ax.get("yscale") or "linear").lower() == "log"
+        x_is_log = str(ax.get("xscale") or "linear").lower() == "log"
+        if not (y_is_log or x_is_log):
+            continue
+        # Combine explicit bars_pt and non-bar boxes (e.g. manual mpatches.Rectangle stacked bars like S15!)
+        rects = [
+            r for r in (list(ax.get("bars_pt") or []) + list(ax.get("boxes") or []))
+            if _bbox_valid(r.get("bbox_pt")) and float(r.get("alpha", 1.0)) > 0.05
+        ]
+        if len(rects) < 2:
+            continue
+        if y_is_log:
+            # Group rects sharing >=60% horizontal overlap (same x categorical bar)
+            cols: List[List[Mapping[str, Any]]] = []
+            for r in rects:
+                x0, y0, x1, y1 = (float(v) for v in r["bbox_pt"])
+                rw = max(x1 - x0, 1e-6)
+                placed = False
+                for grp in cols:
+                    gx0, _gy0, gx1, _gy1 = (float(v) for v in grp[0]["bbox_pt"])
+                    gw = max(gx1 - gx0, 1e-6)
+                    ox = min(x1, gx1) - max(x0, gx0)
+                    if ox >= 0.60 * min(rw, gw):
+                        grp.append(r)
+                        placed = True
+                        break
+                if not placed:
+                    cols.append([r])
+            for grp in cols:
+                if len(grp) < 2:
+                    continue
+                grp_s = sorted(grp, key=lambda it: float(it["bbox_pt"][1]))
+                y0_first = float(grp_s[0]["bbox_pt"][1])
+                stacked_pairs = 0
+                for k in range(1, len(grp_s)):
+                    prev_y1 = float(grp_s[k - 1]["bbox_pt"][3])
+                    cur_y0 = float(grp_s[k]["bbox_pt"][1])
+                    if cur_y0 >= y0_first + 1.0 and abs(cur_y0 - prev_y1) <= 2.0:
+                        stacked_pairs += 1
+                if stacked_pairs >= 1:
+                    hits.append({
+                        "rule_code": "STACKED_BAR_ON_LOG_SCALE",
+                        "severity": "HIGH",
+                        "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                        "line": 1,
+                        "file": fname,
+                        "axes_index": ax_idx,
+                        "axis": "y",
+                        "stacked_segments": len(grp_s),
+                        "detail": (
+                            f"Axes[{ax_idx}] renders {len(grp_s)} stacked vertical bar segments "
+                            f"on a log y-axis (distorts additive proportions on log scale)."
+                        ),
+                    })
+                    break
+        if x_is_log:
+            rows: List[List[Mapping[str, Any]]] = []
+            for r in rects:
+                x0, y0, x1, y1 = (float(v) for v in r["bbox_pt"])
+                rh = max(y1 - y0, 1e-6)
+                placed = False
+                for grp in rows:
+                    _gx0, gy0, _gx1, gy1 = (float(v) for v in grp[0]["bbox_pt"])
+                    gh = max(gy1 - gy0, 1e-6)
+                    oy = min(y1, gy1) - max(y0, gy0)
+                    if oy >= 0.60 * min(rh, gh):
+                        grp.append(r)
+                        placed = True
+                        break
+                if not placed:
+                    rows.append([r])
+            for grp in rows:
+                if len(grp) < 2:
+                    continue
+                grp_s = sorted(grp, key=lambda it: float(it["bbox_pt"][0]))
+                x0_first = float(grp_s[0]["bbox_pt"][0])
+                stacked_pairs = 0
+                for k in range(1, len(grp_s)):
+                    prev_x1 = float(grp_s[k - 1]["bbox_pt"][2])
+                    cur_x0 = float(grp_s[k]["bbox_pt"][0])
+                    if cur_x0 >= x0_first + 1.0 and abs(cur_x0 - prev_x1) <= 2.0:
+                        stacked_pairs += 1
+                if stacked_pairs >= 1:
+                    hits.append({
+                        "rule_code": "STACKED_BAR_ON_LOG_SCALE",
+                        "severity": "HIGH",
+                        "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                        "line": 1,
+                        "file": fname,
+                        "axes_index": ax_idx,
+                        "axis": "x",
+                        "stacked_segments": len(grp_s),
+                        "detail": (
+                            f"Axes[{ax_idx}] renders {len(grp_s)} stacked horizontal bar segments "
+                            f"on a log x-axis (distorts additive proportions on log scale)."
+                        ),
+                    })
+                    break
+    return hits
+
+
+@register_visual_rule(
+    "CROSS_AXES_XTICK_TITLE_COLLISION",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag when any axis's xticklabel or xlabel bbox overlaps (>0.5 pt in both X and Y) a sibling axis's title or text_node bbox.",
+)
+def check_cross_axes_xtick_title_collision(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    axes = list(scene.get("axes") or [])
+    seen: set[Tuple[int, int, str, str]] = set()
+    for i, ax_a in enumerate(axes):
+        a_idx = int(ax_a.get("axes_index") if ax_a.get("axes_index") is not None else i)
+        x_nodes = [
+            tn for tn in (ax_a.get("text_nodes") or [])
+            if str(tn.get("role") or "") in {"xticklabel", "xlabel"}
+            and str(tn.get("text") or "").strip()
+            and _bbox_valid(tn.get("bbox_pt"))
+        ]
+        if not x_nodes:
+            continue
+        for j, ax_b in enumerate(axes):
+            if i == j:
+                continue
+            b_idx = int(ax_b.get("axes_index") if ax_b.get("axes_index") is not None else j)
+            b_targets = [
+                tn for tn in (ax_b.get("text_nodes") or [])
+                if str(tn.get("role") or "") in {"title", "axes_text"}
+                and str(tn.get("text") or "").strip()
+                and _bbox_valid(tn.get("bbox_pt"))
+            ]
+            for xn in x_nodes:
+                xt_txt = str(xn.get("text") or "").strip()
+                xbb = xn["bbox_pt"]
+                for bt in b_targets:
+                    bt_txt = str(bt.get("text") or "").strip()
+                    bt_role = str(bt.get("role") or "")
+                    bbb = bt["bbox_pt"]
+                    ox, oy = _overlap_dims(xbb, bbb)
+                    if ox > 0.5 and oy > 0.5:
+                        key = (a_idx, b_idx, xt_txt[:24], bt_txt[:24])
+                        if key in seen:
+                            continue
+                        seen.add(key)
+                        hits.append({
+                            "rule_code": "CROSS_AXES_XTICK_TITLE_COLLISION",
+                            "severity": "HIGH",
+                            "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                            "line": 1,
+                            "file": fname,
+                            "axes_index": a_idx,
+                            "sibling_axes_index": b_idx,
+                            "xtick_role": str(xn.get("role") or ""),
+                            "xtick_text": xt_txt[:40],
+                            "target_role": bt_role,
+                            "target_text": bt_txt[:50],
+                            "overlap_x_pt": round(ox, 2),
+                            "overlap_y_pt": round(oy, 2),
+                            "detail": (
+                                f"Axes[{a_idx}] {xn.get('role')} {xt_txt!r} collides with sibling "
+                                f"Axes[{b_idx}] {bt_role} {bt_txt!r} (overlap {ox:.2f}x{oy:.2f} pt > 0.5 pt)."
+                            ),
+                        })
+    return hits
+
+
+@register_visual_rule(
+    "FOOTER_LINE_STRIKETHROUGH",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag horizontal figure-level divider lines (fig.lines) slicing through the vertical interior of any figure text/footer bbox.",
+)
+def check_footer_line_strikethrough(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    fig_lines = list(scene.get("figure_lines") or [])
+    fig_texts = list(scene.get("figure_texts") or [])
+    if not fig_lines or not fig_texts:
+        return []
+    for fl in fig_lines:
+        p0 = fl.get("p0_pt") or []
+        p1 = fl.get("p1_pt") or []
+        if len(p0) != 2 or len(p1) != 2:
+            continue
+        x0_l, y0_l = float(p0[0]), float(p0[1])
+        x1_l, y1_l = float(p1[0]), float(p1[1])
+        if abs(y1_l - y0_l) > 0.8 or abs(x1_l - x0_l) < 10.0:
+            continue
+        y_line = 0.5 * (y0_l + y1_l)
+        lx_lo, lx_hi = min(x0_l, x1_l), max(x0_l, x1_l)
+        for ft in fig_texts:
+            fbb = ft.get("bbox_pt") or []
+            if not _bbox_valid(fbb):
+                continue
+            tx0, ty0, tx1, ty1 = (float(v) for v in fbb)
+            th = ty1 - ty0
+            ox = min(lx_hi, tx1) - max(lx_lo, tx0)
+            if ox > 2.0 and (ty0 + 0.10 * th < y_line < ty1 - 0.10 * th):
+                txt_s = str(ft.get("text") or "").strip()[:60]
+                hits.append({
+                    "rule_code": "FOOTER_LINE_STRIKETHROUGH",
+                    "severity": "HIGH",
+                    "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                    "line": 1,
+                    "file": fname,
+                    "line_y_pt": round(y_line, 2),
+                    "text_bbox_pt": [round(v, 2) for v in fbb],
+                    "text": txt_s,
+                    "detail": (
+                        f"Figure divider line at y={y_line:.2f} pt strikes through the vertical interior "
+                        f"of figure text {txt_s!r} bbox [{ty0:.2f}, {ty1:.2f}] pt."
+                    ),
+                })
+    return hits
+
+
+@register_visual_rule(
+    "WCAG_NONTEXT_STROKE_CONTRAST_LOW",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag thin colored non-text strokes/markers with WCAG contrast < 3.0:1 against background (HIGH < 2.6, WARNING 2.6-3.0).",
+)
+def check_wcag_nontext_stroke_contrast_low(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    for ax in scene.get("axes") or []:
+        ax_idx = int(ax.get("axes_index") or 0)
+        seen_nt: set[Tuple[str, str, str]] = set()
+        for item in ax.get("nontext_stroke_contrasts") or []:
+            cr = item.get("contrast_ratio")
+            if not isinstance(cr, (int, float)) or float(cr) >= 3.0:
+                continue
+            cr_f = float(cr)
+            shx = str(item.get("stroke_hex") or "")
+            bg = str(item.get("bg_hex") or "#FFFFFF")
+            kind = str(item.get("kind") or "stroke")
+            key = (kind, shx, bg)
+            if key in seen_nt:
+                continue
+            seen_nt.add(key)
+            is_high = cr_f < 2.6
+            hits.append({
+                "rule_code": "WCAG_NONTEXT_STROKE_CONTRAST_LOW",
+                "severity": "HIGH" if is_high else "WARNING",
+                "evidence_tier": (
+                    "TIER1_HARD_BLOCK_PROVEN"
+                    if is_high
+                    else "TIER2_CONTEXTUAL_CANDIDATE_FOR_PRO_SEAT"
+                ),
+                "line": 1,
+                "file": fname,
+                "axes_index": ax_idx,
+                "kind": kind,
+                "stroke_hex": shx,
+                "bg_hex": bg,
+                "contrast_ratio": round(cr_f, 2),
+                "detail": (
+                    f"Axes[{ax_idx}] non-text {kind} stroke ({shx} on {bg}) has WCAG contrast "
+                    f"{cr_f:.2f}:1 < 3.0:1 ({'HIGH <2.6' if is_high else 'WARN 2.6-3.0'})."
+                ),
+            })
+    return hits
+
+
+@register_visual_rule(
+    "TEXT_HALO_WHISKER_OCCLUSION",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag opaque white-halo text bboxes overlapping CI/errorbar whisker segments.",
+)
+def check_text_halo_whisker_occlusion(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    for ax in scene.get("axes") or []:
+        ax_idx = int(ax.get("axes_index") or 0)
+        whiskers = list(ax.get("whisker_segments_pt") or [])
+        if not whiskers:
+            continue
+        for tn in ax.get("text_nodes") or []:
+            if str(tn.get("role") or "") != "axes_text":
+                continue
+            if not bool(tn.get("has_bbox")) or float(tn.get("bbox_alpha", 0.0)) <= 0.15:
+                continue
+            bfc = str(tn.get("bbox_facecolor_hex") or tn.get("bg_hex") or "")
+            if not _is_white_or_near_white(bfc):
+                continue
+            t_bb = tn.get("bbox_pt") or []
+            if not _bbox_valid(t_bb):
+                continue
+            txt = str(tn.get("text") or "").strip()[:40]
+            for ws in whiskers:
+                p0 = ws.get("p0_pt") or []
+                p1 = ws.get("p1_pt") or []
+                if len(p0) == 2 and len(p1) == 2:
+                    if _segment_intersects_bbox((float(p0[0]), float(p0[1])), (float(p1[0]), float(p1[1])), t_bb, shrink=0.3):
+                        hits.append({
+                            "rule_code": "TEXT_HALO_WHISKER_OCCLUSION",
+                            "severity": "HIGH",
+                            "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                            "line": 1,
+                            "file": fname,
+                            "axes_index": ax_idx,
+                            "text": txt,
+                            "bbox_facecolor_hex": bfc,
+                            "detail": (
+                                f"Axes[{ax_idx}] opaque white-halo text box {txt!r} ({bfc}) "
+                                f"slices across a CI/errorbar whisker segment."
+                            ),
+                        })
+                        break
+    return hits
+
+
 __all__ = [
     "check_bidirectional_legend_completeness",
+    "check_cross_axes_xtick_title_collision",
     "check_cross_panel_text_or_spine_intrusion",
     "check_data_marker_collision",
     "check_empty_matrix_column",
     "check_errorbar_or_whisker_spine_clipping",
+    "check_footer_line_strikethrough",
     "check_label_or_legend_curve_rug_occlusion",
     "check_linear_zero_bar_for_ratio_or_hr",
     "check_nd_cell_indistinguishable",
     "check_paired_subpanel_row_drift",
     "check_panel_header_or_footer_margin_collision",
     "check_schematic_arrow_pierces_box",
+    "check_stacked_bar_on_log_scale",
     "check_subpanel_x_or_edge_alignment_drift",
     "check_svg_elbow_corner_discontinuity",
+    "check_text_halo_whisker_occlusion",
+    "check_wcag_nontext_stroke_contrast_low",
     "check_wcag_text_contrast_failure",
 ]

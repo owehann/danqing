@@ -5516,7 +5516,7 @@ def audit_visual_bundle(
             failing_modes = {
                 m: round(float(v), 2)
                 for m, v in modes_vals.items()
-                if isinstance(v, (int, float)) and float(v) < 7.0
+                if isinstance(v, (int, float)) and float(v) < 8.0
             }
             if failing_modes:
                 worst_m = min(failing_modes, key=lambda k: failing_modes[k])
@@ -5534,7 +5534,7 @@ def audit_visual_bundle(
                         "min_de2000_tritan": modes_vals.get("tritan"),
                         "detail": (
                             f"Companion SVG '{svg_p.name}' fails Machado 3-CVD safety ({worst_m}): "
-                            f"min_de2000={failing_modes[worst_m]:.2f} < 7.0 (modes={modes_vals})."
+                            f"min_de2000={failing_modes[worst_m]:.2f} < 8.0 (modes={modes_vals})."
                         ),
                     }
                 )
