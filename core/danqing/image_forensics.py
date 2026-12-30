@@ -1343,7 +1343,10 @@ def verify_pptx_media_sync(
                         rid = rel.attrib.get("Id") or ""
                         tgt = rel.attrib.get("Target") or ""
                         if rid and tgt:
-                            norm = posixpath.normpath(posixpath.join("ppt/slides", tgt))
+                            if tgt.startswith("/"):
+                                norm = posixpath.normpath(tgt).lstrip("/")
+                            else:
+                                norm = posixpath.normpath(posixpath.join("ppt/slides", tgt)).lstrip("/")
                             rid_to_media[rid] = norm
                 sroot = ET.fromstring(zf.read(sxml))
                 # Extract top-band native slide title text shapes for redundant-inner-title checks
@@ -1374,6 +1377,20 @@ def verify_pptx_media_sync(
                     rid = blip.attrib.get(r_embed_attr) or ""
                     mpath = rid_to_media.get(rid)
                     if not mpath or mpath not in media_sha:
+                        if rid:
+                            unmatched_count += 1
+                            findings.append({
+                                "rule_code": "PPTX_MEDIA_TARGET_UNRESOLVED",
+                                "severity": "CRITICAL",
+                                "slide_num": sn,
+                                "file": f"{pp.name}:slide_{sn:02d}",
+                                "rel_id": rid,
+                                "resolved_target": mpath or "",
+                                "detail": (
+                                    f"Slide {sn:02d} references <a:blip r:embed='{rid}'> whose resolved "
+                                    f"target '{mpath or '<unmapped>'}' is missing from PPTX media archive."
+                                ),
+                            })
                         continue
                     try:
                         x_in = (float(off.attrib.get("x") or 0) / emu_per_in) if off is not None else 0.0

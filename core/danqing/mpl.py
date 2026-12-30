@@ -3887,13 +3887,18 @@ def savefig_verified(
             if isinstance(f, _Mapping) and f.get("fact_id")
         }
         non_sig = set(NON_SIG_SIGNIFICANCE_CALLS) | {"SUGGESTIVE_BH_010"}
+        seen_unknown_fids: set[str] = set()
         for bfid in scene_graph_obj.get("bound_fact_ids") or []:
-            if bfid not in f_index:
+            if bfid not in f_index and bfid not in seen_unknown_fids:
+                seen_unknown_fids.add(bfid)
                 fg_errors.append({"rule_code": "FACT_GRAPH_UNKNOWN_BOUND_ID", "severity": "CRITICAL", "fact_id": bfid, "detail": f"Bound fact_id {bfid!r} absent from fact_graph."})
         for pm in scene_graph_obj.get("plotted_fact_markers") or []:
             fid_m = str(pm.get("fact_id") or "").strip()
             fact_m = f_index.get(fid_m)
             if not fact_m:
+                if fid_m and fid_m not in seen_unknown_fids:
+                    seen_unknown_fids.add(fid_m)
+                    fg_errors.append({"rule_code": "FACT_GRAPH_UNKNOWN_BOUND_ID", "severity": "CRITICAL", "fact_id": fid_m, "detail": f"Plotted gid='fact:{fid_m}' marker absent from fact_graph."})
                 continue
             sig_m = str(fact_m.get("significance_call") or "").upper()
             if sig_m in non_sig and bool(pm.get("filled")):
@@ -3941,7 +3946,7 @@ def savefig_verified(
                     "fact_id": fid_m,
                     "detail": f"Fact {fid_m!r} claims SUGGESTIVE_BH_010 with q_bh={q_bh_m!r}.",
                 })
-            elif sig_m in {"NS", "NULL_VERIFIED", "MANDATORY_NULL"} and q_ok_m and float(q_bh_m) < 0.05:
+            elif sig_m in {"NS", "NULL_VERIFIED", "MANDATORY_NULL", "DESCRIPTIVE_CAVEAT"} and q_ok_m and float(q_bh_m) < 0.05:
                 fg_errors.append({
                     "rule_code": "FACT_SIG_CALL_CONTRADICTS_Q_BH",
                     "severity": "CRITICAL",
@@ -3998,8 +4003,11 @@ def savefig_verified(
                     vec_cands.append(tmp_out)
                 else:
                     vec_cands.extend([out_p.with_suffix(".pdf"), out_p.with_suffix(".svg")])
+                tmp_mtime = tmp_out.stat().st_mtime
                 for vc in vec_cands:
                     if vc.is_file():
+                        if vc != tmp_out and vc.stat().st_mtime < tmp_mtime - 2.0:
+                            continue
                         vb = measure_vector_bold_ratio(vc)
                         v_ratio = vb.get("bold_ratio")
                         if v_ratio is not None and (manifest.get("bold_ratio_observed") is None or float(v_ratio) > 0.0):

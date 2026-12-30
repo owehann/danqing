@@ -2123,6 +2123,8 @@ def extract_scene_graph_v1(
                     curve_polylines_pt.append({
                         "label": lbl,
                         "points_pt": pts_pt_ln[:250],
+                        "points_total_count": len(pts_pt_ln),
+                        "points_truncated": len(pts_pt_ln) > 250,
                         "color_hex": lc_hex_p,
                         "linestyle": ls_ln,
                     })
@@ -2334,9 +2336,10 @@ def extract_scene_graph_v1(
             })
 
         # 7. Text nodes & Annotation arrow_patch
-        ax_bg_hex, _ = _rgba_to_hex(ax.get_facecolor())
+        ax_bg_hex, ax_bg_a = _rgba_to_hex(ax.get_facecolor())
         if ax_bg_hex == "NONE":
             ax_bg_hex = "#FFFFFF"
+            ax_bg_a = 0.0
         text_pairs: List[Tuple[str, Any]] = [
             ("title", ax.title),
             ("xlabel", ax.xaxis.label),
@@ -2465,6 +2468,8 @@ def extract_scene_graph_v1(
                 except (TypeError, ValueError, IndexError):
                     yc_data = None
             bbox_patch_tx = tx.get_bbox_patch()
+            if bbox_patch_tx is not None and not bbox_patch_tx.get_visible():
+                bbox_patch_tx = None
             bbox_alpha_tx = 0.0
             bbox_fc_hex = "NONE"
             tx_xc = 0.5 * (bx0 + bx1)
@@ -2623,6 +2628,7 @@ def extract_scene_graph_v1(
                 "axes_index": ax_idx,
                 "axes_zorder": round(ax_zorder, 2),
                 "axes_bg_hex": ax_bg_hex,
+                "axes_bg_alpha": round(float(ax_bg_a), 3),
                 "title": str(ax.get_title() or ""),
                 "xlabel": str(ax.get_xlabel() or ""),
                 "ylabel": str(ax.get_ylabel() or ""),
@@ -2723,30 +2729,43 @@ def extract_scene_graph_v1(
         except (TypeError, ValueError, RuntimeError):
             continue
 
-    # [P0-3 v5.4.0]: Second-pass background compositing across fig_bg_patches + overlapping sibling axes patches
+    # [P0-3 v5.4.0; P1-9 v5.12.0]: Painter's-order background compositing:
+    # opaque ax.patch occludes fig_bg_patches and earlier sibling axes patches underneath it!
     if fig_bg_patches or len(all_ax_bg_entries) > 1:
         for ax_obj in axes_payload:
             ai = int(ax_obj["axes_index"])
             az = float(ax_obj.get("axes_zorder") or 0.0)
             base_bg = str(ax_obj.get("axes_bg_hex") or "#FFFFFF")
+            ax_a_val = float(ax_obj.get("axes_bg_alpha") if ax_obj.get("axes_bg_alpha") is not None else 1.0)
+            ax_is_opaque = ax_a_val >= 0.99
             ct_list = ax_obj.setdefault("colored_text_contrasts", [])
             for (tn_entry, ct_entry, txc, tyc, tz, raw_col, eff_a, bp_a, bp_fc) in ax_text_meta_by_idx.get(ai, ()):
-                cands: List[Tuple[float, float, int, str, float]] = []
-                for (fz0, pz0, ord0, pbb0, pfc0, pa0) in fig_bg_patches:
-                    if len(pbb0) == 4 and pbb0[0] <= txc <= pbb0[2] and pbb0[1] <= tyc <= pbb0[3]:
-                        cands.append((fz0, pz0, ord0, pfc0, pa0))
+                behind_cands: List[Tuple[float, float, int, str, float]] = []
+                own_cands: List[Tuple[float, float, int, str, float]] = []
+                if not ax_is_opaque:
+                    for (fz0, pz0, ord0, pbb0, pfc0, pa0) in fig_bg_patches:
+                        if len(pbb0) == 4 and pbb0[0] <= txc <= pbb0[2] and pbb0[1] <= tyc <= pbb0[3]:
+                            behind_cands.append((fz0, pz0, ord0, pfc0, pa0))
                 for sib_i, sib_list in all_ax_bg_entries.items():
                     for (sz, spz, sord, spbb, spfc, spa) in sib_list:
                         if sib_i == ai:
                             if spz <= tz and len(spbb) == 4 and spbb[0] <= txc <= spbb[2] and spbb[1] <= tyc <= spbb[3]:
-                                cands.append((sz, spz, sib_i * 100000 + sord, spfc, spa))
-                        else:
+                                own_cands.append((sz, spz, sib_i * 100000 + sord, spfc, spa))
+                        elif not ax_is_opaque:
                             # Equal-zorder sibling axes respect Matplotlib draw order: sib_i < ai lies behind ai.
                             if (sz < az or (sz == az and sib_i < ai)) and len(spbb) == 4 and spbb[0] <= txc <= spbb[2] and spbb[1] <= tyc <= spbb[3]:
-                                cands.append((sz, spz, sib_i * 100000 + sord, spfc, spa))
-                cands.sort(key=lambda it: (it[0], it[1], it[2]))
-                eff_under = base_bg
-                for _z1, _z2, _o, pfc_c, pa_c in cands:
+                                behind_cands.append((sz, spz, sib_i * 100000 + sord, spfc, spa))
+                if ax_is_opaque:
+                    eff_under = base_bg
+                else:
+                    behind_cands.sort(key=lambda it: (it[0], it[1], it[2]))
+                    eff_under = "#FFFFFF"
+                    for _z1, _z2, _o, pfc_c, pa_c in behind_cands:
+                        eff_under = _alpha_composite_hex(pfc_c, pa_c, eff_under)
+                    if ax_a_val > 0.001:
+                        eff_under = _alpha_composite_hex(base_bg, ax_a_val, eff_under)
+                own_cands.sort(key=lambda it: (it[0], it[1], it[2]))
+                for _z1, _z2, _o, pfc_c, pa_c in own_cands:
                     eff_under = _alpha_composite_hex(pfc_c, pa_c, eff_under)
                 if bp_fc not in ("", "NONE") and bp_a > 0.15:
                     eff_local = _alpha_composite_hex(bp_fc, bp_a, eff_under)

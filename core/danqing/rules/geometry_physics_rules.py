@@ -3695,13 +3695,407 @@ def check_leader_crosses_whisker_shaft(scene: Mapping[str, Any]) -> List[Dict[st
     return hits
 
 
+_SOLID_LS_TOKENS = frozenset({"-", "solid", ""})
+
+
+def _seg_endpoints(seg: Mapping[str, Any]) -> Tuple[float, float, float, float] | None:
+    p0, p1 = seg.get("p0_pt"), seg.get("p1_pt")
+    if isinstance(p0, (list, tuple)) and isinstance(p1, (list, tuple)) and len(p0) == 2 and len(p1) == 2:
+        return float(p0[0]), float(p0[1]), float(p1[0]), float(p1[1])
+    if all(k in seg for k in ("x0_pt", "y0_pt", "x1_pt", "y1_pt")):
+        return float(seg["x0_pt"]), float(seg["y0_pt"]), float(seg["x1_pt"]), float(seg["y1_pt"])
+    return None
+
+
+@register_visual_rule(
+    "COLLINEAR_WHISKER_CONTINUATION_INFLATES_CI",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag short vertical/horizontal segments abutting a same-hue CI whisker endpoint (regardless of role/is_leader) that extend collinearly >= 2.0 pt beyond the tip into an orthogonal elbow or text label.",
+)
+def check_collinear_whisker_continuation_inflates_ci(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    svg_vb_h = 0.0
+    svg_segs: Optional[List[Tuple[float, float, float, float, float]]] = None
+
+    def _get_lw(seg: Mapping[str, Any], coords: Tuple[float, float, float, float]) -> float:
+        nonlocal svg_vb_h, svg_segs
+        raw_lw = seg.get("linewidth_pt")
+        if isinstance(raw_lw, (int, float)) and not isinstance(raw_lw, bool) and float(raw_lw) > 0.0:
+            return float(raw_lw)
+        if svg_segs is None:
+            svg_vb_h, svg_segs = _load_svg_line_widths(str(scene.get("_svg_path") or ""))
+        if not svg_segs or svg_vb_h <= 0.0:
+            return 0.0
+        x0, y0, x1, y1 = coords
+        sx0, sy0 = x0, svg_vb_h - y0
+        sx1, sy1 = x1, svg_vb_h - y1
+        for ax0, ay0, ax1, ay1, sw in svg_segs:
+            d_fwd = max(abs(ax0 - sx0), abs(ay0 - sy0), abs(ax1 - sx1), abs(ay1 - sy1))
+            d_rev = max(abs(ax1 - sx0), abs(ay1 - sy0), abs(ax0 - sx1), abs(ay0 - sy1))
+            if min(d_fwd, d_rev) <= 0.35:
+                return sw
+        return 0.0
+
+    for i, ax in enumerate(scene.get("axes") or []):
+        ax_idx = int(ax.get("axes_index") if ax.get("axes_index") is not None else i)
+        raw_segs: List[Mapping[str, Any]] = list(ax.get("whisker_segments_pt") or [])
+        for ld in ax.get("leader_line_segments") or []:
+            if isinstance(ld, Mapping):
+                raw_segs.append(ld)
+        if len(raw_segs) < 2:
+            continue
+        ax_text_bbs = [
+            t["bbox_pt"] for t in (ax.get("text_nodes") or [])
+            if isinstance(t, Mapping) and str(t.get("role") or "") == "axes_text" and _bbox_valid(t.get("bbox_pt"))
+        ]
+        # Build orthogonal segment pool for elbow detection
+        ortho_pool: List[Tuple[str, float, float, float, float, str]] = []
+        hv_segs: List[Tuple[int, Mapping[str, Any], str, Tuple[float, float, float, float], str, float, bool]] = []
+        for s_i, seg in enumerate(raw_segs):
+            if not isinstance(seg, Mapping):
+                continue
+            raw_a = seg.get("alpha")
+            if isinstance(raw_a, (int, float)) and not isinstance(raw_a, bool) and float(raw_a) <= 0.05:
+                continue
+            col_s = str(seg.get("color_hex") or "").strip().upper()
+            if col_s in ("", "NONE", "TRANSPARENT"):
+                continue
+            coords = _seg_endpoints(seg)
+            if coords is None:
+                continue
+            x0, y0, x1, y1 = coords
+            dx, dy = abs(x1 - x0), abs(y1 - y0)
+            if dx <= 0.8 and dy >= 1.5:
+                ori = "v"
+            elif dy <= 0.8 and dx >= 1.5:
+                ori = "h"
+            else:
+                continue
+            ortho_pool.append((ori, x0, y0, x1, y1, col_s))
+            lw = _get_lw(seg, coords)
+            ls = str(seg.get("linestyle") or "-").strip().lower()
+            is_ci_candidate = (
+                ls in _SOLID_LS_TOKENS
+                and not bool(seg.get("is_leader"))
+                and str(seg.get("role") or "").strip().lower() != "leader"
+                and math.hypot(dx, dy) >= 6.0
+            )
+            hv_segs.append((s_i, seg, ori, coords, col_s, lw, is_ci_candidate))
+        for es in ax.get("elbow_segments_pt") or []:
+            if not isinstance(es, Mapping):
+                continue
+            ec_s = str(es.get("color_hex") or "").strip().upper()
+            ec = _seg_endpoints(es)
+            if ec is None or ec_s in ("", "NONE", "TRANSPARENT"):
+                continue
+            ex0, ey0, ex1, ey1 = ec
+            if abs(ex1 - ex0) <= 0.8 and abs(ey1 - ey0) >= 1.5:
+                ortho_pool.append(("v", ex0, ey0, ex1, ey1, ec_s))
+            elif abs(ey1 - ey0) <= 0.8 and abs(ex1 - ex0) >= 1.5:
+                ortho_pool.append(("h", ex0, ey0, ex1, ey1, ec_s))
+
+        seen_pairs: set[Tuple[int, int]] = set()
+        for m_i, m_seg, m_ori, m_c, m_col, m_lw, m_is_ci in hv_segs:
+            if not m_is_ci:
+                continue
+            mx0, my0, mx1, my1 = m_c
+            m_perp = 0.5 * (mx0 + mx1) if m_ori == "v" else 0.5 * (my0 + my1)
+            m_lo = min(my0, my1) if m_ori == "v" else min(mx0, mx1)
+            m_hi = max(my0, my1) if m_ori == "v" else max(mx0, mx1)
+            for e_i, e_seg, e_ori, e_c, e_col, e_lw, _e_is_ci in hv_segs:
+                if e_i == m_i or e_ori != m_ori:
+                    continue
+                if (m_i, e_i) in seen_pairs or (e_i, m_i) in seen_pairs:
+                    continue
+                if _delta_e_oklab_hex(m_col, e_col) >= 15.0:
+                    continue
+                if m_lw > 0.0 and e_lw > 0.0 and e_lw > m_lw + 0.05:
+                    continue
+                ex0, ey0, ex1, ey1 = e_c
+                e_perp = 0.5 * (ex0 + ex1) if e_ori == "v" else 0.5 * (ey0 + ey1)
+                if abs(m_perp - e_perp) > 1.0:
+                    continue
+                e_lo = min(ey0, ey1) if e_ori == "v" else min(ex0, ex1)
+                e_hi = max(ey0, ey1) if e_ori == "v" else max(ex0, ex1)
+                # Extension must abut one whisker tip and extend strictly outward >= 2.0 pt
+                ext_pt = 0.0
+                far_pt: Tuple[float, float] | None = None
+                if abs(e_hi - m_lo) <= 1.5 and (m_lo - e_lo) >= 2.0:
+                    ext_pt = m_lo - e_lo
+                    far_pt = (e_perp, e_lo) if e_ori == "v" else (e_lo, e_perp)
+                elif abs(e_lo - m_hi) <= 1.5 and (e_hi - m_hi) >= 2.0:
+                    ext_pt = e_hi - m_hi
+                    far_pt = (e_perp, e_hi) if e_ori == "v" else (e_hi, e_perp)
+                if far_pt is None or ext_pt < 2.0:
+                    continue
+                fx, fy = far_pt
+                want_ortho = "h" if e_ori == "v" else "v"
+                has_elbow = any(
+                    o_ori == want_ortho
+                    and _delta_e_oklab_hex(e_col, o_col) < 15.0
+                    and (
+                        (abs(ox0 - fx) <= 1.5 and abs(oy0 - fy) <= 1.5)
+                        or (abs(ox1 - fx) <= 1.5 and abs(oy1 - fy) <= 1.5)
+                    )
+                    for (o_ori, ox0, oy0, ox1, oy1, o_col) in ortho_pool
+                )
+                near_text = any(_pt_to_bbox_dist(fx, fy, bb) <= 12.0 for bb in ax_text_bbs)
+                if not (has_elbow or near_text):
+                    continue
+                seen_pairs.add((m_i, e_i))
+                hits.append({
+                    "rule_code": "COLLINEAR_WHISKER_CONTINUATION_INFLATES_CI",
+                    "severity": "HIGH",
+                    "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                    "line": 1,
+                    "file": fname,
+                    "axes_index": ax_idx,
+                    "orientation": m_ori,
+                    "whisker_label": str(m_seg.get("label") or ""),
+                    "continuation_label": str(e_seg.get("label") or ""),
+                    "extension_pt": round(ext_pt, 2),
+                    "has_orthogonal_elbow": bool(has_elbow),
+                    "near_text_label": bool(near_text),
+                    "color_hex": e_col,
+                    "detail": (
+                        f"Axes[{ax_idx}] {m_ori}-segment {e_seg.get('label') or e_i!r} attaches collinearly "
+                        f"to whisker {m_seg.get('label') or m_i!r} (color={e_col}, lw={e_lw:.2f} vs {m_lw:.2f} pt) "
+                        f"and extends {ext_pt:.2f} pt (>=2.0 pt) past the CI bound into "
+                        f"{'an orthogonal elbow' if has_elbow else 'a text label'}."
+                    ),
+                })
+    return hits
+
+
+@register_visual_rule(
+    "ARROW_MASKS_CI_WHISKER_BOUND",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag axis-aligned arrows sharing the same coordinate and hue (deltaE < 18) as a solid CI whisker that extend >= 2.5 pt past either whisker endpoint without an orthogonal endcap.",
+)
+def check_arrow_masks_ci_whisker_bound(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    for i, ax in enumerate(scene.get("axes") or []):
+        ax_idx = int(ax.get("axes_index") if ax.get("axes_index") is not None else i)
+        arrows = list(ax.get("arrows") or [])
+        raw_whiskers = list(ax.get("whisker_segments_pt") or [])
+        if not arrows or not raw_whiskers:
+            continue
+        solid_whiskers: List[Tuple[int, Mapping[str, Any], str, float, float, float, str]] = []
+        endcaps: List[Tuple[str, float, float, float]] = []
+        for w_i, ws in enumerate(raw_whiskers):
+            if not _is_active_whisker_seg(ws):
+                continue
+            coords = _seg_endpoints(ws)
+            if coords is None:
+                continue
+            x0, y0, x1, y1 = coords
+            dx, dy = abs(x1 - x0), abs(y1 - y0)
+            if dy <= 0.8 and dx >= 1.5:
+                ori = "h"
+                endcaps.append(("h", 0.5 * (y0 + y1), min(x0, x1), max(x0, x1)))
+            elif dx <= 0.8 and dy >= 1.5:
+                ori = "v"
+                endcaps.append(("v", 0.5 * (x0 + x1), min(y0, y1), max(y0, y1)))
+            else:
+                continue
+            raw_wa = ws.get("alpha")
+            wa = float(raw_wa) if isinstance(raw_wa, (int, float)) and not isinstance(raw_wa, bool) else 1.0
+            ls = str(ws.get("linestyle") or "-").strip().lower()
+            w_col = str(ws.get("color_hex") or "").strip().upper()
+            if ls not in _SOLID_LS_TOKENS or wa <= 0.25 or w_col in ("", "NONE", "TRANSPARENT"):
+                continue
+            perp = 0.5 * (y0 + y1) if ori == "h" else 0.5 * (x0 + x1)
+            lo = min(x0, x1) if ori == "h" else min(y0, y1)
+            hi = max(x0, x1) if ori == "h" else max(y0, y1)
+            if hi - lo >= 4.0:
+                solid_whiskers.append((w_i, ws, ori, perp, lo, hi, w_col))
+        if not solid_whiskers:
+            continue
+        for a_i, ar in enumerate(arrows):
+            if not isinstance(ar, Mapping):
+                continue
+            raw_aa = ar.get("alpha")
+            if isinstance(raw_aa, (int, float)) and not isinstance(raw_aa, bool) and float(raw_aa) <= 0.05:
+                continue
+            a_col = str(ar.get("color_hex") or "").strip().upper()
+            if a_col in ("", "NONE", "TRANSPARENT"):
+                continue
+            sp, ep = ar.get("start_pt"), ar.get("end_pt")
+            if not (isinstance(sp, (list, tuple)) and isinstance(ep, (list, tuple)) and len(sp) == 2 and len(ep) == 2):
+                continue
+            sx, sy, ex, ey = float(sp[0]), float(sp[1]), float(ep[0]), float(ep[1])
+            dx, dy = abs(ex - sx), abs(ey - sy)
+            if dy <= 1.0 and dx >= 4.0:
+                a_ori = "h"
+                a_perp = 0.5 * (sy + ey)
+                a_lo, a_hi = min(sx, ex), max(sx, ex)
+            elif dx <= 1.0 and dy >= 4.0:
+                a_ori = "v"
+                a_perp = 0.5 * (sx + ex)
+                a_lo, a_hi = min(sy, ey), max(sy, ey)
+            else:
+                continue
+            cap_ori = "v" if a_ori == "h" else "h"
+            for w_i, ws, w_ori, w_perp, w_lo, w_hi, w_col in solid_whiskers:
+                if w_ori != a_ori or abs(a_perp - w_perp) > 1.5:
+                    continue
+                if _delta_e_oklab_hex(a_col, w_col) >= 18.0:
+                    continue
+                if min(a_hi, w_hi) <= max(a_lo, w_lo):
+                    continue
+                prot_lo = w_lo - a_lo
+                prot_hi = a_hi - w_hi
+                if max(prot_lo, prot_hi) < 2.5:
+                    continue
+                side = "lo" if prot_lo >= prot_hi else "hi"
+                bound_pos = w_lo if side == "lo" else w_hi
+                prot_val = prot_lo if side == "lo" else prot_hi
+                has_endcap = any(
+                    c_ori == cap_ori
+                    and abs(c_perp - bound_pos) <= 1.0
+                    and c_lo <= w_perp - 1.5
+                    and c_hi >= w_perp + 1.5
+                    for (c_ori, c_perp, c_lo, c_hi) in endcaps
+                )
+                if has_endcap:
+                    continue
+                hits.append({
+                    "rule_code": "ARROW_MASKS_CI_WHISKER_BOUND",
+                    "severity": "HIGH",
+                    "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                    "line": 1,
+                    "file": fname,
+                    "axes_index": ax_idx,
+                    "arrow_index": a_i,
+                    "whisker_index": w_i,
+                    "orientation": a_ori,
+                    "protruded_side": side,
+                    "protrusion_pt": round(prot_val, 2),
+                    "arrow_color_hex": a_col,
+                    "whisker_color_hex": w_col,
+                    "detail": (
+                        f"Axes[{ax_idx}] {a_ori}-arrow[{a_i}] ({a_lo:.2f}..{a_hi:.2f}, color={a_col}) "
+                        f"masks solid CI whisker[{w_i}] ({w_lo:.2f}..{w_hi:.2f}, color={w_col}) by "
+                        f"extending {prot_val:.2f} pt past the {side} CI bound without an orthogonal endcap."
+                    ),
+                })
+    return hits
+
+
+@register_visual_rule(
+    "LEADER_PIERCES_DATA_MARKER",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag explicit annotation/leader segments pointing to a text label that pierce any non-endpoint scatter marker (dist < 0.70 * r_pt).",
+)
+def check_leader_pierces_data_marker(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    for i, ax in enumerate(scene.get("axes") or []):
+        ax_idx = int(ax.get("axes_index") if ax.get("axes_index") is not None else i)
+        raw_ldrs = list(ax.get("leader_line_segments") or [])
+        pts_non_curve = [
+            p for p in (ax.get("plotted_points") or [])
+            if isinstance(p, Mapping)
+            and not bool(p.get("from_curve"))
+            and float(p.get("r_pt") or 0.0) > 0.2
+            and not (isinstance(p.get("alpha"), (int, float)) and not isinstance(p.get("alpha"), bool) and float(p["alpha"]) <= 0.05)
+            and isinstance(p.get("x_pt"), (int, float))
+            and isinstance(p.get("y_pt"), (int, float))
+        ]
+        if not raw_ldrs or not pts_non_curve:
+            continue
+        ax_text_bbs = [
+            t["bbox_pt"] for t in (ax.get("text_nodes") or [])
+            if isinstance(t, Mapping) and str(t.get("role") or "") == "axes_text" and _bbox_valid(t.get("bbox_pt"))
+        ]
+        if not ax_text_bbs:
+            continue
+        diag_ldrs: List[Tuple[int, Mapping[str, Any], float, float, float, float, bool]] = []
+        for l_i, ld in enumerate(raw_ldrs):
+            if not isinstance(ld, Mapping):
+                continue
+            raw_la = ld.get("alpha")
+            if isinstance(raw_la, (int, float)) and not isinstance(raw_la, bool) and float(raw_la) <= 0.05:
+                continue
+            coords = _seg_endpoints(ld)
+            if coords is None:
+                continue
+            lx0, ly0, lx1, ly1 = coords
+            if math.hypot(lx1 - lx0, ly1 - ly0) < 8.0:
+                continue
+            explicit_ldr = bool(ld.get("is_leader")) or str(ld.get("role") or "").strip().lower() == "leader"
+            if not explicit_ldr and (abs(lx1 - lx0) <= 1.5 or abs(ly1 - ly0) <= 1.5):
+                continue
+            diag_ldrs.append((l_i, ld, lx0, ly0, lx1, ly1, explicit_ldr))
+        if not diag_ldrs:
+            continue
+        has_explicit = any(t[6] for t in diag_ldrs)
+        if len(diag_ldrs) > 15 and not has_explicit:
+            continue
+        for l_i, ld, lx0, ly0, lx1, ly1, explicit_ldr in diag_ldrs:
+            d0p = min((math.hypot(lx0 - float(p["x_pt"]), ly0 - float(p["y_pt"])) for p in pts_non_curve), default=1e9)
+            d1p = min((math.hypot(lx1 - float(p["x_pt"]), ly1 - float(p["y_pt"])) for p in pts_non_curve), default=1e9)
+            d0t = min((_pt_to_bbox_dist(lx0, ly0, bb) for bb in ax_text_bbs), default=1e9)
+            d1t = min((_pt_to_bbox_dist(lx1, ly1, bb) for bb in ax_text_bbs), default=1e9)
+            is_point_to_text = (d0p <= 6.0 and d1t <= 12.0) or (d1p <= 6.0 and d0t <= 12.0)
+            is_trajectory_pair = d0p <= 3.0 and d1p <= 3.0
+            if explicit_ldr:
+                if not (d0t <= 12.0 or d1t <= 12.0):
+                    continue
+                if is_trajectory_pair and not (d0t <= 6.0 or d1t <= 6.0):
+                    continue
+            else:
+                if is_trajectory_pair or not is_point_to_text:
+                    continue
+            pierced: List[Dict[str, Any]] = []
+            for p_idx, p in enumerate(pts_non_curve):
+                px, py, r_pt = float(p["x_pt"]), float(p["y_pt"]), float(p["r_pt"])
+                excl_r = max(2.2 * r_pt, 3.5)
+                if math.hypot(px - lx0, py - ly0) <= excl_r or math.hypot(px - lx1, py - ly1) <= excl_r:
+                    continue
+                dist = _point_to_seg_dist(px, py, lx0, ly0, lx1, ly1)
+                if dist < 0.70 * r_pt:
+                    pierced.append({
+                        "point_index": p_idx,
+                        "pt": [round(px, 2), round(py, 2)],
+                        "r_pt": round(r_pt, 2),
+                        "dist_pt": round(dist, 3),
+                        "label": str(p.get("label") or ""),
+                    })
+            if pierced:
+                hits.append({
+                    "rule_code": "LEADER_PIERCES_DATA_MARKER",
+                    "severity": "HIGH",
+                    "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                    "line": 1,
+                    "file": fname,
+                    "axes_index": ax_idx,
+                    "leader_index": l_i,
+                    "leader_label": str(ld.get("label") or ""),
+                    "pierced_count": len(pierced),
+                    "pierced_markers": pierced[:10],
+                    "detail": (
+                        f"Axes[{ax_idx}] callout leader[{l_i}] ({lx0:.2f}, {ly0:.2f})->({lx1:.2f}, {ly1:.2f}) "
+                        f"pierces {len(pierced)} non-endpoint scatter marker(s) (min dist={min(m['dist_pt'] for m in pierced):.2f} pt < 0.70*r_pt)."
+                    ),
+                })
+    return hits
+
+
 __all__ = [
     "check_adjacent_xtick_fusion",
+    "check_arrow_masks_ci_whisker_bound",
     "check_arrow_occluded_by_text_bbox",
     "check_bidirectional_legend_completeness",
     "check_broken_axis_undisclosed_scale_distortion",
     "check_ci_whisker_buried_under_marker",
     "check_collinear_leader_inflates_errorbar",
+    "check_collinear_whisker_continuation_inflates_ci",
     "check_colorbar_title_tick_collision",
     "check_cross_axes_xtick_title_collision",
     "check_cross_panel_text_or_spine_intrusion",
@@ -3714,6 +4108,7 @@ __all__ = [
     "check_leader_crosses_whisker_shaft",
     "check_leader_crosses_whisker_tip",
     "check_leader_endpoint_text_center_collision",
+    "check_leader_pierces_data_marker",
     "check_legend_hatch_fill_parity_mismatch",
     "check_legend_reference_line_collision",
     "check_linear_zero_bar_for_ratio_or_hr",

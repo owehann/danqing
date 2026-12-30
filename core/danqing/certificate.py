@@ -113,7 +113,7 @@ def build_fidelity_certificate(
     metadata: dict[str, Any] | None = None,
     aesthetic_dna_manifest: dict[str, Any] | None = None,
     base_dir: str | Path | None = None,
-    danqing_version: str = "5.11.0",
+    danqing_version: str = "5.12.0",
 ) -> dict[str, Any]:
     """Build a self-verifying Danqing Fidelity Certificate across Figure, Layout, Table, or Bundle."""
     norm_inputs = _normalize_artifacts(inputs, default_role="input", base_dir=base_dir)
@@ -206,6 +206,11 @@ def verify_fidelity_certificate(
 
     files_verified = True
     checked_count = 0
+    inputs_list = list(cert.get("inputs") or [])
+    outputs_list = list(cert.get("outputs") or [])
+    if not inputs_list and not outputs_list:
+        files_verified = False
+        errors.append("CERTIFICATE_VACUOUS_EMPTY_ARTIFACTS: certificate declares empty inputs=[] and outputs=[].")
     if check_files:
         for bucket in ("inputs", "outputs"):
             for item in cert.get(bucket) or []:

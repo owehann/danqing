@@ -35,7 +35,7 @@ _PAIRED_N_RE = re.compile(r"(?i)\bn\s*=\s*(\d+)\s*(?:paired|patients?|donors?|mi
 _ND_LABEL_RE = re.compile(r"(?i)\b(?:nd|na|n/a|missing|unmeasured)\b")
 
 _DANQING_ESCAPE_RE = re.compile(
-    r"#\s*(DANQING_INTERNAL_ONLY|DIVERGING_NORM_VERIFIED|MIXED_UNIT_AXIS_VERIFIED)\b([^\n]*)"
+    r"#\s*(DANQING_INTERNAL_ONLY|DIVERGING_NORM_VERIFIED|MIXED_UNIT_AXIS_VERIFIED|CLIPPING_OPT_OUT_VERIFIED)\b([^\n]*)"
 )
 def _build_hardcoded_entity_stat_re() -> re.Pattern[str]:
     dp_lists = load_merged_domain_pack_lists()
@@ -91,14 +91,18 @@ def audit_script_v350_anti_gaming(
 
     # Check bare escape comments
     valid_internal_comment = False
+    valid_clipping_opt_out = False
     for ln_no, raw_ln in enumerate(src.splitlines(), 1):
         m_esc = _DANQING_ESCAPE_RE.search(raw_ln)
         if m_esc:
             tag = m_esc.group(1)
             tail = m_esc.group(2).lstrip(" :-\t").strip()
-            if tag == "DANQING_INTERNAL_ONLY":
+            has_rationale = len(tail) >= 8
+            if tag == "DANQING_INTERNAL_ONLY" and has_rationale:
                 valid_internal_comment = True
-            if not is_test and len(tail) < 8:
+            elif tag == "CLIPPING_OPT_OUT_VERIFIED" and has_rationale:
+                valid_clipping_opt_out = True
+            if not is_test and not has_rationale:
                 findings.append(
                     {
                         "rule_code": "UNVERIFIED_MAGIC_ESCAPE_COMMENT",
@@ -111,11 +115,14 @@ def audit_script_v350_anti_gaming(
                     }
                 )
 
-    # 1A. Per-call BARE_SAVEFIG_WITHOUT_VERIFIED (closes mixed pdf-verified / png-bare bypass!)
+    # 1A. Per-call BARE_SAVEFIG_WITHOUT_VERIFIED (closes mixed pdf-verified / png-bare & bare savefig() imports!)
     is_internal = allow_bare_savefig or valid_internal_comment or ("DANQING_OUT_STEM" in src)
     if not is_internal:
         for node in ast.walk(tree):
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "savefig":
+            if isinstance(node, ast.Call) and (
+                (isinstance(node.func, ast.Attribute) and node.func.attr == "savefig")
+                or (isinstance(node.func, ast.Name) and node.func.id == "savefig")
+            ):
                 ln = getattr(node, "lineno", 1)
                 if ln in internal_wrapper_lines:
                     continue
@@ -126,15 +133,14 @@ def audit_script_v350_anti_gaming(
                         "line": ln,
                         "file": fname,
                         "detail": (
-                            f"Line {ln} calls bare .savefig() directly instead of danqing.savefig_verified; "
+                            f"Line {ln} calls bare savefig() directly instead of danqing.savefig_verified; "
                             "every rendered output (.png/.pdf/.svg) must go through savefig_verified."
                         ),
                     }
                 )
-                break
 
     # 1B. CLIPPING_GATE_DISABLED (blocks allow_axis_clipping=True / allow_p10_warnings=True in production scripts)
-    if not is_test and "# CLIPPING_OPT_OUT_VERIFIED:" not in src:
+    if not is_test and not valid_clipping_opt_out:
         for node in ast.walk(tree):
             if not isinstance(node, ast.Call):
                 continue
@@ -157,7 +163,6 @@ def audit_script_v350_anti_gaming(
                                 ),
                             }
                         )
-                        break
 
     # 1C. HARDCODED_STAT_LITERAL_IN_PLOT (static literal stat readout in data-loading plotter)
     if not is_test and _DATA_LOADER_RE.search(src):
