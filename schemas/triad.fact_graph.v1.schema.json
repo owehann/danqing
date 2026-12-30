@@ -61,7 +61,7 @@
           "expected_direction": { "type": "string", "enum": ["positive", "negative", "neutral", "unspecified"] },
           "notes": { "type": "string" },
           "caveat_note": { "type": ["string", "null"] },
-          "n_patients": { "type": ["integer", "number", "null"] },
+          "n_patients": { "type": ["integer", "number", "null"], "minimum": 0 },
           "source_tsv": { "type": "string", "minLength": 1 },
           "row_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
         },

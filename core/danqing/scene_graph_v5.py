@@ -248,6 +248,14 @@ def _ensure_renderer(fig: Any) -> Any:
         return canvas.get_renderer()
 
 
+def _eff_artist_alpha(artist: Any, rgba_alpha: float) -> float:
+    raw_a = getattr(artist, "get_alpha", lambda: None)()
+    return float(rgba_alpha) * (float(raw_a) if raw_a is not None else 1.0)
+
+
+_LEADER_ROLE_TOKENS = frozenset({"leader", "leader_line", "callout_leader"})
+
+
 def _colorbar_lookup(fig: Any) -> Dict[int, str]:
     """Map `id(mappable)` -> colorbar extend string across all figure axes."""
     cb_map: Dict[int, str] = {}
@@ -1418,13 +1426,16 @@ def extract_scene_graph_v1(
                         verts_p = path_p.vertices
                         sp_disp = tr_p.transform(verts_p[0])
                         ep_disp = tr_p.transform(verts_p[-1])
-                    a_col_p, _ = _rgba_to_hex(p.get_edgecolor())
+                    a_col_p, a_ca_p = _rgba_to_hex(p.get_edgecolor())
+                    eff_ap_p = _eff_artist_alpha(p, a_ca_p)
                     arrows.append(
                         {
                             "start_pt": [round(float(sp_disp[0]) * px_to_pt, 2), round(float(sp_disp[1]) * px_to_pt, 2)],
                             "end_pt": [round(float(ep_disp[0]) * px_to_pt, 2), round(float(ep_disp[1]) * px_to_pt, 2)],
                             "label": lbl,
                             "color_hex": a_col_p,
+                            "alpha": round(eff_ap_p, 3),
+                            "zorder": round(float(p.get_zorder() or 0.0), 2),
                         }
                     )
                 except (RuntimeError, ValueError, TypeError, IndexError):
@@ -1537,7 +1548,11 @@ def extract_scene_graph_v1(
                 )
                 for blc in (barlinecols or ()):
                     eb_lc_ids.add(id(blc))
-                    lc_hex_eb, _ = _first_color_hex(blc.get_colors()) if hasattr(blc, "get_colors") else ("NONE", 0.0)
+                    lc_hex_eb, lc_ca_eb = _first_color_hex(blc.get_colors()) if hasattr(blc, "get_colors") else ("NONE", 0.0)
+                    eff_eb_a = _eff_artist_alpha(blc, lc_ca_eb)
+                    eb_z = float(blc.get_zorder() or 0.0)
+                    eb_lws = blc.get_linewidths() if hasattr(blc, "get_linewidths") else ()
+                    eb_lw_pt = round(float(eb_lws[0]), 3) if len(eb_lws) > 0 else 0.0
                     for seg in (blc.get_segments() if hasattr(blc, "get_segments") else ()):
                         if len(seg) < 2:
                             continue
@@ -1559,6 +1574,11 @@ def extract_scene_graph_v1(
                                 "side": hside,
                                 "label": clbl,
                                 "color_hex": lc_hex_eb,
+                                "alpha": round(eff_eb_a, 3),
+                                "zorder": round(eb_z, 2),
+                                "linewidth_pt": eb_lw_pt,
+                                "is_leader": False,
+                                "role": "whisker",
                             })
                 continue
             if clbl and not clbl.startswith("_") and len(cont) > 0:
@@ -1708,8 +1728,11 @@ def extract_scene_graph_v1(
                                 r_pt = 0.0
                         else:
                             r_pt = 0.0
-                        p_fc, _ = _first_color_hex(fcs_arr[row_i : row_i + 1]) if len(fcs_arr) > row_i else (fc_hex, fc_a)
-                        p_ec, _ = _first_color_hex(ecs_arr[row_i : row_i + 1]) if len(ecs_arr) > row_i else (ec_hex, ec_a)
+                        p_fc, p_fca = _first_color_hex(fcs_arr[row_i : row_i + 1]) if len(fcs_arr) > row_i else (fc_hex, fc_a)
+                        p_ec, p_eca = _first_color_hex(ecs_arr[row_i : row_i + 1]) if len(ecs_arr) > row_i else (ec_hex, ec_a)
+                        eff_pt_a = _eff_artist_alpha(col, max(float(p_fca), float(p_eca)))
+                        col_lws = col.get_linewidths() if hasattr(col, "get_linewidths") else ()
+                        pt_lw = float(col_lws[row_i]) if len(col_lws) > row_i else (float(col_lws[0]) if len(col_lws) else 0.0)
                         _add_palette(p_fc)
                         p_lbl = ""
                         if isinstance(pt_labels, (list, tuple)) and row_i < len(pt_labels):
@@ -1728,6 +1751,9 @@ def extract_scene_graph_v1(
                                 "marker": mk_col,
                                 "facecolor_hex": p_fc,
                                 "edgecolor_hex": p_ec,
+                                "alpha": round(eff_pt_a, 3),
+                                "zorder": round(float(col.get_zorder() or 0.0), 2),
+                                "linewidth_pt": round(pt_lw, 3),
                             }
                         )
             if lbl and not lbl.startswith("_"):
@@ -2035,7 +2061,11 @@ def extract_scene_graph_v1(
                                 "kind": "line2d",
                                 "color_hex": lc_hex_p,
                             })
-                        # [N2 v5.4.0]: Capture BOTH solid AND dashed/dotted unmarked 2-pt data whiskers (incl. Fine-Gray CI!)
+                        # [N2 v5.4.0; V4 P0-2 v5.10.0]: Capture BOTH solid AND dashed/dotted unmarked 2-pt data whiskers (incl. Fine-Gray CI!) with zorder, linewidth & explicit role
+                        ln_role_tag = str(getattr(ln, "_danqing_role", "") or ln.get_gid() or "").strip().lower()
+                        ln_is_ldr = ln_role_tag in _LEADER_ROLE_TOKENS
+                        ln_z = float(ln.get_zorder() or 0.0)
+                        ln_lw_pt = float(ln.get_linewidth() or 0.0)
                         if mk in ("None", "none", "", " ") and ls_ln in ("-", "--", ":", "-.") and seg_len_ln >= 2.0 and span_frac_h < 0.75 and span_frac_v < 0.75 and eff_ln_a > 0.05:
                             hit_w, hside_w = _check_spine_hit(px0, py0, px1, py1, orient_ln)
                             whisker_segments_pt.append({
@@ -2048,13 +2078,23 @@ def extract_scene_graph_v1(
                                 "color_hex": lc_hex_p,
                                 "linestyle": ls_ln,
                                 "alpha": round(eff_ln_a, 3),
+                                "zorder": round(ln_z, 2),
+                                "linewidth_pt": round(ln_lw_pt, 3),
+                                "is_leader": bool(ln_is_ldr),
+                                "role": "leader" if ln_is_ldr else "whisker",
                             })
                     elif not is_ref_line and ls_ln not in ("None", "none", "", " "):
+                        ln_role_tag = str(getattr(ln, "_danqing_role", "") or ln.get_gid() or "").strip().lower()
+                        ln_is_ldr = ln_role_tag in _LEADER_ROLE_TOKENS
                         leader_line_segments.append({
                             "p0_pt": [px0, py0],
                             "p1_pt": [px1, py1],
                             "color_hex": lc_hex_p,
                             "label": lbl,
+                            "alpha": round(eff_ln_a, 3),
+                            "zorder": round(float(ln.get_zorder() or 0.0), 2),
+                            "is_leader": bool(ln_is_ldr),
+                            "role": "leader" if ln_is_ldr else "connector",
                         })
                 # Detect marginal rug ticks plotted via Line2D marker='|' or '_'
                 if mk in ("|", "_") and len(pts_pt_ln) >= 3:
@@ -2126,6 +2166,9 @@ def extract_scene_graph_v1(
                                 "marker": m_norm,
                                 "facecolor_hex": fc_hex,
                                 "edgecolor_hex": ec_hex,
+                                "alpha": round(_eff_artist_alpha(ln, max(float(fc_a), float(ec_a))), 3),
+                                "zorder": round(float(ln.get_zorder() or 0.0), 2),
+                                "linewidth_pt": round(float(ln.get_markeredgewidth() or 0.0), 3),
                                 "from_curve": bool(len(xd_ln) >= 2 and ls_ln not in ("None", "none", "", " ")),
                             }
                         )
@@ -2222,13 +2265,19 @@ def extract_scene_graph_v1(
                         vp = ap.get_path().vertices
                         sp_d = tr_a.transform(vp[0])
                         ep_d = tr_a.transform(vp[-1])
-                    a_col_ap, _ = _rgba_to_hex(ap.get_edgecolor())
+                    a_col_ap, a_ca_ap = _rgba_to_hex(ap.get_edgecolor())
+                    eff_ap_a = _eff_artist_alpha(ap, a_ca_ap)
+                    ap_z = float(ap.get_zorder() or 0.0)
+                    sp_pt_a = [round(float(sp_d[0]) * px_to_pt, 2), round(float(sp_d[1]) * px_to_pt, 2)]
+                    ep_pt_a = [round(float(ep_d[0]) * px_to_pt, 2), round(float(ep_d[1]) * px_to_pt, 2)]
                     arrows.append(
                         {
-                            "start_pt": [round(float(sp_d[0]) * px_to_pt, 2), round(float(sp_d[1]) * px_to_pt, 2)],
-                            "end_pt": [round(float(ep_d[0]) * px_to_pt, 2), round(float(ep_d[1]) * px_to_pt, 2)],
+                            "start_pt": sp_pt_a,
+                            "end_pt": ep_pt_a,
                             "label": str(tx.get_text() or "")[:40],
                             "color_hex": a_col_ap,
+                            "alpha": round(eff_ap_a, 3),
+                            "zorder": round(ap_z, 2),
                         }
                     )
                     try:
@@ -2239,22 +2288,41 @@ def extract_scene_graph_v1(
                             round(float(tx_bb_a.x1) * px_to_pt, 2),
                             round(float(tx_bb_a.y1) * px_to_pt, 2),
                         ]
-                        a_col_hex, _ = _rgba_to_hex(ap.get_edgecolor())
                         annotation_arrows_pt.append({
                             "text": str(tx.get_text() or "").strip()[:60],
-                            "tail_pt": [round(float(sp_d[0]) * px_to_pt, 2), round(float(sp_d[1]) * px_to_pt, 2)],
-                            "head_pt": [round(float(ep_d[0]) * px_to_pt, 2), round(float(ep_d[1]) * px_to_pt, 2)],
+                            "tail_pt": sp_pt_a,
+                            "head_pt": ep_pt_a,
                             "bbox_pt": tx_bb_pt_a,
                             "has_bbox": tx.get_bbox_patch() is not None,
-                            "color_hex": a_col_hex,
+                            "color_hex": a_col_ap,
+                            "alpha": round(eff_ap_a, 3),
+                            "zorder": round(ap_z, 2),
                         })
                         leader_line_segments.append({
-                            "p0_pt": [round(float(sp_d[0]) * px_to_pt, 2), round(float(sp_d[1]) * px_to_pt, 2)],
-                            "p1_pt": [round(float(ep_d[0]) * px_to_pt, 2), round(float(ep_d[1]) * px_to_pt, 2)],
-                            "color_hex": a_col_hex,
+                            "p0_pt": sp_pt_a,
+                            "p1_pt": ep_pt_a,
+                            "color_hex": a_col_ap,
                             "label": str(tx.get_text() or "").strip()[:40],
                             "kind": "annotation_arrow",
+                            "is_leader": True,
+                            "role": "leader",
+                            "alpha": round(eff_ap_a, 3),
+                            "zorder": round(ap_z, 2),
                         })
+                        if abs(ep_pt_a[0] - sp_pt_a[0]) <= 0.5 and abs(ep_pt_a[1] - sp_pt_a[1]) > 0.5 and eff_ap_a > 0.05:
+                            whisker_segments_pt.append({
+                                "orientation": "v",
+                                "p0_pt": sp_pt_a,
+                                "p1_pt": ep_pt_a,
+                                "hits_spine_lim": False,
+                                "side": "",
+                                "label": str(tx.get_text() or "").strip()[:40],
+                                "color_hex": a_col_ap,
+                                "alpha": round(eff_ap_a, 3),
+                                "zorder": round(ap_z, 2),
+                                "is_leader": True,
+                                "role": "leader",
+                            })
                     except (RuntimeError, ValueError):
                         pass
                 except (RuntimeError, ValueError, TypeError, IndexError):
@@ -2314,12 +2382,15 @@ def extract_scene_graph_v1(
             for _pz, _pord, pfc, pa in containing:
                 under_bg = _alpha_composite_hex(pfc, pa, under_bg)
             local_bg_hex = under_bg
+            bbox_zorder_tx = tx_z
             if bbox_patch_tx is not None:
                 bp_fc, bp_a = _rgba_to_hex(bbox_patch_tx.get_facecolor())
-                bbox_alpha_tx = float(bp_a)
+                bbox_alpha_tx = _eff_artist_alpha(bbox_patch_tx, bp_a)
                 bbox_fc_hex = bp_fc
-                if bp_fc != "NONE" and bp_a > 0.15:
-                    local_bg_hex = _alpha_composite_hex(bp_fc, bp_a, under_bg)
+                # Matplotlib renders Text._bbox_patch inside Text.draw(), so its effective z-order is always tx.get_zorder().
+                bbox_zorder_tx = tx_z
+                if bp_fc != "NONE" and bbox_alpha_tx > 0.15:
+                    local_bg_hex = _alpha_composite_hex(bp_fc, bbox_alpha_tx, under_bg)
             tx_col_hex, tx_col_a = _rgba_to_hex(tx.get_color())
             if tx_col_hex == "NONE":
                 tx_col_hex = "#000000"
@@ -2355,10 +2426,14 @@ def extract_scene_graph_v1(
                 "bbox_pt": [round(bx0, 2), round(by0, 2), round(bx1, 2), round(by1, 2)],
                 "eff_font_pt": round(float(tx.get_fontsize() or 0.0) * scale, 2),
                 "weight": str(tx.get_fontweight() or "normal"),
+                "rotation": round(float(tx.get_rotation() or 0.0), 2),
+                "alpha": round(eff_tx_a, 3),
+                "zorder": round(tx_z, 2),
                 "color_hex": eff_tx_col_hex,
                 "bg_hex": local_bg_hex,
                 "has_bbox": bbox_patch_tx is not None,
                 "bbox_alpha": round(bbox_alpha_tx, 3),
+                "bbox_zorder": round(bbox_zorder_tx, 2),
                 "bbox_facecolor_hex": bbox_fc_hex,
             }
             text_nodes.append(tn_entry)
@@ -2517,6 +2592,7 @@ def extract_scene_graph_v1(
                 "bbox_pt": fb_pt,
                 "eff_font_pt": round(float(ftx.get_fontsize() or 0.0) * scale, 2),
                 "weight": str(ftx.get_fontweight() or "normal"),
+                "rotation": round(float(ftx.get_rotation() or 0.0), 2),
             }
         )
 

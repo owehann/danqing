@@ -1,7 +1,7 @@
 {
   "schema_version": "triad.cli_capabilities.v1",
-  "contract_version": "5.9.0",
-  "supported_contract_versions": ["4.0.0", "5.0.0", "5.1.0", "5.2.0", "5.2.1", "5.3.0", "5.4.0", "5.5.0", "5.5.1", "5.6.0", "5.7.0", "5.8.0", "5.9.0"],
+  "contract_version": "5.10.0",
+  "supported_contract_versions": ["4.0.0", "5.0.0", "5.1.0", "5.2.0", "5.2.1", "5.3.0", "5.4.0", "5.5.0", "5.5.1", "5.6.0", "5.7.0", "5.8.0", "5.9.0", "5.10.0"],
   "plugins": {
     "gewu": {
       "required_flags": ["--contract-version", "--capabilities-json"],

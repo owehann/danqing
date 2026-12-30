@@ -1355,7 +1355,7 @@ def check_stacked_bar_on_log_scale(scene: Mapping[str, Any]) -> List[Dict[str, A
     "CROSS_AXES_XTICK_TITLE_COLLISION",
     tier="TIER1_HARD_BLOCK_PROVEN",
     stage="scene_graph",
-    description="Flag when any axis's xticklabel or xlabel bbox overlaps (>0.5 pt in both X and Y) a sibling axis's title or text_node bbox.",
+    description="Flag when any axis's xticklabel, yticklabel, or xlabel bbox overlaps (>0.5 pt in both X and Y) a sibling axis's title, axes_text, ylabel, or xlabel bbox.",
 )
 def check_cross_axes_xtick_title_collision(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
     hits: List[Dict[str, Any]] = []
@@ -1366,7 +1366,7 @@ def check_cross_axes_xtick_title_collision(scene: Mapping[str, Any]) -> List[Dic
         a_idx = int(ax_a.get("axes_index") if ax_a.get("axes_index") is not None else i)
         x_nodes = [
             tn for tn in (ax_a.get("text_nodes") or [])
-            if str(tn.get("role") or "") in {"xticklabel", "xlabel"}
+            if str(tn.get("role") or "") in {"xticklabel", "yticklabel", "xlabel"}
             and str(tn.get("text") or "").strip()
             and _bbox_valid(tn.get("bbox_pt"))
         ]
@@ -1393,16 +1393,19 @@ def check_cross_axes_xtick_title_collision(scene: Mapping[str, Any]) -> List[Dic
             b_idx = int(ax_b.get("axes_index") if ax_b.get("axes_index") is not None else j)
             b_targets = [
                 tn for tn in (ax_b.get("text_nodes") or [])
-                if str(tn.get("role") or "") in {"title", "axes_text"}
+                if str(tn.get("role") or "") in {"title", "axes_text", "ylabel", "xlabel"}
                 and str(tn.get("text") or "").strip()
                 and _bbox_valid(tn.get("bbox_pt"))
             ]
             for xn in x_nodes:
                 xt_txt = str(xn.get("text") or "").strip()
+                xt_role = str(xn.get("role") or "")
                 xbb = xn["bbox_pt"]
                 for bt in b_targets:
                     bt_txt = str(bt.get("text") or "").strip()
                     bt_role = str(bt.get("role") or "")
+                    if xt_role == "xlabel" and bt_role == "xlabel" and i > j:
+                        continue
                     bbb = bt["bbox_pt"]
                     ox, oy = _overlap_dims(xbb, bbb)
                     if ox > 0.5 and oy > 0.5:
@@ -1418,14 +1421,14 @@ def check_cross_axes_xtick_title_collision(scene: Mapping[str, Any]) -> List[Dic
                             "file": fname,
                             "axes_index": a_idx,
                             "sibling_axes_index": b_idx,
-                            "xtick_role": str(xn.get("role") or ""),
+                            "xtick_role": xt_role,
                             "xtick_text": xt_txt[:40],
                             "target_role": bt_role,
                             "target_text": bt_txt[:50],
                             "overlap_x_pt": round(ox, 2),
                             "overlap_y_pt": round(oy, 2),
                             "detail": (
-                                f"Axes[{a_idx}] {xn.get('role')} {xt_txt!r} collides with sibling "
+                                f"Axes[{a_idx}] {xt_role} {xt_txt!r} collides with sibling "
                                 f"Axes[{b_idx}] {bt_role} {bt_txt!r} (overlap {ox:.2f}x{oy:.2f} pt > 0.5 pt)."
                             ),
                         })
@@ -1911,7 +1914,7 @@ def check_legend_hatch_fill_parity_mismatch(scene: Mapping[str, Any]) -> List[Di
                     "mismatch_kind": "legend_missing_plotted_hatch",
                     "detail": (
                         f"Axes[{ax_idx}] legend handle {lbl!r} ('{lh.get('marker')}', fc={l_fc}, ec={l_ec}, hatch='') "
-                        f"omits hatch {p_ht!r} carried by all matching plotted artists."
+                        f"omits hatch {p_ht!r} carried by matching plotted artists."
                     ),
                 })
     return hits
@@ -2787,7 +2790,17 @@ def check_collinear_leader_inflates_errorbar(scene: Mapping[str, Any]) -> List[D
     for i, ax in enumerate(scene.get("axes") or []):
         ax_idx = int(ax.get("axes_index") if ax.get("axes_index") is not None else i)
         vsegs: List[Tuple[float, float, float, str, str, bool]] = []
-        for ws in ax.get("whisker_segments_pt") or []:
+        seen_seg_keys: set[Tuple[float, float, float, str, bool]] = set()
+        raw_sources = list(ax.get("whisker_segments_pt") or [])
+        for ld_seg in ax.get("leader_line_segments") or []:
+            if not isinstance(ld_seg, Mapping):
+                continue
+            ld_is_ldr = bool(ld_seg.get("is_leader")) or (
+                str(ld_seg.get("role") or ld_seg.get("kind") or "").strip().lower() in _leader_roles
+            )
+            if ld_is_ldr:
+                raw_sources.append(ld_seg)
+        for ws in raw_sources:
             if not isinstance(ws, Mapping):
                 continue
             # [V4 P1-4 v5.9.0]: Skip transparent (alpha <= 0.05) and colorless segments.
@@ -2811,6 +2824,12 @@ def check_collinear_leader_inflates_errorbar(scene: Mapping[str, Any]) -> List[D
                 str(ws.get("role") or ws.get("kind") or "").strip().lower() in _leader_roles
             )
             if abs(x1 - x0) <= 0.5 and abs(y1 - y0) > 0.5:
+                xm = round(0.5 * (x0 + x1), 2)
+                ym0, ym1 = round(min(y0, y1), 2), round(max(y0, y1), 2)
+                skey = (xm, ym0, ym1, col_s, is_ldr)
+                if skey in seen_seg_keys:
+                    continue
+                seen_seg_keys.add(skey)
                 vsegs.append((
                     0.5 * (x0 + x1),
                     min(y0, y1),
@@ -2946,6 +2965,11 @@ def check_leader_crosses_whisker_tip(scene: Mapping[str, Any]) -> List[Dict[str,
         for l_i, ld in enumerate(leaders):
             if not isinstance(ld, Mapping):
                 continue
+            raw_la = ld.get("alpha")
+            if isinstance(raw_la, (int, float)) and not isinstance(raw_la, bool) and float(raw_la) <= 0.05:
+                continue
+            if str(ld.get("role") or "").strip().lower() == "connector" and ld.get("is_leader") is False:
+                continue
             lp0 = ld.get("p0_pt")
             lp1 = ld.get("p1_pt")
             if not (isinstance(lp0, (list, tuple)) and isinstance(lp1, (list, tuple)) and len(lp0) == 2 and len(lp1) == 2):
@@ -2959,6 +2983,9 @@ def check_leader_crosses_whisker_tip(scene: Mapping[str, Any]) -> List[Dict[str,
                 continue
             for w_i, ws in enumerate(whiskers):
                 if not isinstance(ws, Mapping):
+                    continue
+                raw_wa = ws.get("alpha")
+                if isinstance(raw_wa, (int, float)) and not isinstance(raw_wa, bool) and float(raw_wa) <= 0.05:
                     continue
                 wp0 = ws.get("p0_pt")
                 wp1 = ws.get("p1_pt")
@@ -3081,6 +3108,12 @@ def check_arrow_occluded_by_text_bbox(scene: Mapping[str, Any]) -> List[Dict[str
         for ar_i, ar in enumerate(arrows):
             if not isinstance(ar, Mapping):
                 continue
+            # [V4 P0-2 v5.10.0]: Skip invisible arrows (alpha <= 0.05) and arrows drawn ABOVE the text bbox
+            raw_aa = ar.get("alpha")
+            if isinstance(raw_aa, (int, float)) and not isinstance(raw_aa, bool) and float(raw_aa) <= 0.05:
+                continue
+            raw_az = ar.get("zorder")
+            ar_z = float(raw_az) if isinstance(raw_az, (int, float)) and not isinstance(raw_az, bool) else None
             sp, ep = ar.get("start_pt"), ar.get("end_pt")
             if not (isinstance(sp, (list, tuple)) and isinstance(ep, (list, tuple)) and len(sp) == 2 and len(ep) == 2):
                 continue
@@ -3089,6 +3122,10 @@ def check_arrow_occluded_by_text_bbox(scene: Mapping[str, Any]) -> List[Dict[str
             if seg_len < 10.0:
                 continue
             for tn, t_bb, ba_val in opaque_tns:
+                raw_tz = tn.get("zorder") if tn.get("zorder") is not None else tn.get("bbox_zorder")
+                tn_z = float(raw_tz) if isinstance(raw_tz, (int, float)) and not isinstance(raw_tz, bool) else None
+                if ar_z is not None and tn_z is not None and ar_z > tn_z:
+                    continue
                 clipped = _liang_barsky_clip(x0, y0, x1, y1, t_bb)
                 if clipped is None:
                     continue
@@ -3117,6 +3154,194 @@ def check_arrow_occluded_by_text_bbox(scene: Mapping[str, Any]) -> List[Dict[str
     return hits
 
 
+def _load_svg_line_widths(svg_path: str) -> Tuple[float, List[Tuple[float, float, float, float, float]]]:
+    """Return `(vb_h_pt, [(x0_svg, y0_svg, x1_svg, y1_svg, stroke_width_pt), ...])` for legacy scene graphs."""
+    from pathlib import Path
+    import xml.etree.ElementTree as ET
+
+    if not svg_path:
+        return 0.0, []
+    sp = Path(svg_path)
+    if not sp.is_file():
+        return 0.0, []
+    try:
+        root = ET.fromstring(sp.read_bytes())
+    except (OSError, ET.ParseError):
+        return 0.0, []
+    vb_parts = str(root.get("viewBox") or "").split()
+    vb_h = float(vb_parts[3]) if len(vb_parts) == 4 else 0.0
+    segs: List[Tuple[float, float, float, float, float]] = []
+    for el in root.iter():
+        if el.tag.split("}", 1)[-1] != "path":
+            continue
+        d_s = str(el.get("d") or "")
+        st = str(el.get("style") or "")
+        msw = re.search(r"stroke-width:\s*([0-9.]+)", st)
+        if not msw:
+            continue
+        m_ln = re.fullmatch(
+            r"\s*M\s*(-?[0-9.]+)\s+(-?[0-9.]+)\s*L\s*(-?[0-9.]+)\s+(-?[0-9.]+)\s*",
+            d_s,
+        )
+        if not m_ln:
+            continue
+        segs.append((
+            float(m_ln.group(1)),
+            float(m_ln.group(2)),
+            float(m_ln.group(3)),
+            float(m_ln.group(4)),
+            float(msw.group(1)),
+        ))
+    return vb_h, segs
+
+
+@register_visual_rule(
+    "MARKER_OCCLUDES_ADJACENT_CI_WHISKER",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag opaque/edged point markers (r_pt >= 1.5 pt) intruding > 0.5 pt into a different data point's CI whisker (excluding shared-axis stacked dotplots/beeswarms).",
+)
+def check_marker_occludes_adjacent_ci_whisker(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    svg_vb_h = 0.0
+    svg_segs: Optional[List[Tuple[float, float, float, float, float]]] = None
+
+    def _lookup_w_lw(ws: Mapping[str, Any]) -> float:
+        nonlocal svg_vb_h, svg_segs
+        raw_lw = ws.get("linewidth_pt")
+        if isinstance(raw_lw, (int, float)) and not isinstance(raw_lw, bool) and float(raw_lw) > 0.0:
+            return float(raw_lw)
+        if svg_segs is None:
+            svg_vb_h, svg_segs = _load_svg_line_widths(str(scene.get("_svg_path") or ""))
+        if not svg_segs or svg_vb_h <= 0.0:
+            return 0.0
+        p0, p1 = ws["p0_pt"], ws["p1_pt"]
+        sx0, sy0 = float(p0[0]), svg_vb_h - float(p0[1])
+        sx1, sy1 = float(p1[0]), svg_vb_h - float(p1[1])
+        for ax0, ay0, ax1, ay1, sw in svg_segs:
+            d_fwd = max(abs(ax0 - sx0), abs(ay0 - sy0), abs(ax1 - sx1), abs(ay1 - sy1))
+            d_rev = max(abs(ax1 - sx0), abs(ay1 - sy0), abs(ax0 - sx1), abs(ay0 - sy1))
+            if min(d_fwd, d_rev) <= 0.35:
+                return sw
+        return 0.0
+
+    for i, ax in enumerate(scene.get("axes") or []):
+        ax_idx = int(ax.get("axes_index") if ax.get("axes_index") is not None else i)
+        whiskers_raw = list(ax.get("whisker_segments_pt") or [])
+        pts_raw = list(ax.get("plotted_points") or [])
+        if not whiskers_raw or not pts_raw:
+            continue
+        whiskers = []
+        for w_i, ws in enumerate(whiskers_raw):
+            if not isinstance(ws, Mapping):
+                continue
+            raw_wa = ws.get("alpha")
+            if isinstance(raw_wa, (int, float)) and not isinstance(raw_wa, bool) and float(raw_wa) <= 0.05:
+                continue
+            if bool(ws.get("is_leader")):
+                continue
+            p0, p1 = ws.get("p0_pt"), ws.get("p1_pt")
+            if not (isinstance(p0, (list, tuple)) and isinstance(p1, (list, tuple)) and len(p0) == 2 and len(p1) == 2):
+                continue
+            whiskers.append((w_i, ws, float(p0[0]), float(p0[1]), float(p1[0]), float(p1[1])))
+        if not whiskers:
+            continue
+        pts_valid = []
+        for pt in pts_raw:
+            if not isinstance(pt, Mapping):
+                continue
+            if bool(pt.get("from_curve")) or str(pt.get("marker") or "") in ("|", "_"):
+                continue
+            raw_pa = pt.get("alpha")
+            if isinstance(raw_pa, (int, float)) and not isinstance(raw_pa, bool) and float(raw_pa) <= 0.05:
+                continue
+            fc = str(pt.get("facecolor_hex") or "NONE").strip().upper()
+            ec = str(pt.get("edgecolor_hex") or "NONE").strip().upper()
+            if fc in ("", "NONE", "TRANSPARENT") and ec in ("", "NONE", "TRANSPARENT"):
+                continue
+            r_pt = float(pt.get("r_pt") or 0.0)
+            if r_pt < 1.5:
+                continue
+            pts_valid.append(pt)
+        if not pts_valid:
+            continue
+        for pt in pts_valid:
+            cx, cy, r_pt = float(pt["x_pt"]), float(pt["y_pt"]), float(pt["r_pt"])
+            raw_pz = pt.get("zorder")
+            pt_z = float(raw_pz) if isinstance(raw_pz, (int, float)) and not isinstance(raw_pz, bool) else None
+            # Detect shared-axis stacked dotplot / beeswarm (>= 3 markers sharing same x or y)
+            n_shared_x = sum(1 for o in pts_valid if abs(float(o["x_pt"]) - cx) <= 1.0)
+            n_shared_y = sum(1 for o in pts_valid if abs(float(o["y_pt"]) - cy) <= 1.0)
+            for w_i, ws, x0, y0, x1, y1 in whiskers:
+                raw_wz = ws.get("zorder")
+                w_z = float(raw_wz) if isinstance(raw_wz, (int, float)) and not isinstance(raw_wz, bool) else None
+                if pt_z is not None and w_z is not None and pt_z < w_z:
+                    continue
+                ori = str(ws.get("orientation") or "")
+                is_v = ori == "v" or (ori != "h" and abs(x1 - x0) <= 0.8 and abs(y1 - y0) > 1.0)
+                is_h = ori == "h" or (ori != "v" and abs(y1 - y0) <= 0.8 and abs(x1 - x0) > 1.0)
+                if is_v:
+                    if n_shared_x >= 3:
+                        continue
+                    wx = 0.5 * (x0 + x1)
+                    wy0, wy1 = min(y0, y1), max(y0, y1)
+                    d_perp = abs(cx - wx)
+                    w_half = 0.5 * _lookup_w_lw(ws)
+                    breach = (r_pt + w_half) - d_perp
+                    if d_perp > 0.5 and breach > 0.5 and (wy0 - r_pt + 0.5) <= cy <= (wy1 + r_pt - 0.5):
+                        hits.append({
+                            "rule_code": "MARKER_OCCLUDES_ADJACENT_CI_WHISKER",
+                            "severity": "HIGH",
+                            "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                            "line": 1,
+                            "file": fname,
+                            "axes_index": ax_idx,
+                            "whisker_index": w_i,
+                            "orientation": "v",
+                            "marker_pt": [round(cx, 2), round(cy, 2)],
+                            "marker_radius_pt": round(r_pt, 2),
+                            "whisker_x_pt": round(wx, 2),
+                            "distance_perp_pt": round(d_perp, 2),
+                            "breach_pt": round(breach, 2),
+                            "detail": (
+                                f"Axes[{ax_idx}] marker at ({cx:.2f}, {cy:.2f}) pt (r={r_pt:.2f} pt) "
+                                f"occludes adjacent vertical whisker[{w_i}] at x={wx:.2f} pt "
+                                f"(clearance breach={breach:.2f} pt > 0.5 pt)."
+                            ),
+                        })
+                elif is_h:
+                    if n_shared_y >= 3:
+                        continue
+                    wy = 0.5 * (y0 + y1)
+                    wx0, wx1 = min(x0, x1), max(x0, x1)
+                    d_perp = abs(cy - wy)
+                    w_half = 0.5 * _lookup_w_lw(ws)
+                    breach = (r_pt + w_half) - d_perp
+                    if d_perp > 0.5 and breach > 0.5 and (wx0 - r_pt + 0.5) <= cx <= (wx1 + r_pt - 0.5):
+                        hits.append({
+                            "rule_code": "MARKER_OCCLUDES_ADJACENT_CI_WHISKER",
+                            "severity": "HIGH",
+                            "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                            "line": 1,
+                            "file": fname,
+                            "axes_index": ax_idx,
+                            "whisker_index": w_i,
+                            "orientation": "h",
+                            "marker_pt": [round(cx, 2), round(cy, 2)],
+                            "marker_radius_pt": round(r_pt, 2),
+                            "whisker_y_pt": round(wy, 2),
+                            "distance_perp_pt": round(d_perp, 2),
+                            "breach_pt": round(breach, 2),
+                            "detail": (
+                                f"Axes[{ax_idx}] marker at ({cx:.2f}, {cy:.2f}) pt (r={r_pt:.2f} pt) "
+                                f"occludes adjacent horizontal whisker[{w_i}] at y={wy:.2f} pt "
+                                f"(clearance breach={breach:.2f} pt > 0.5 pt)."
+                            ),
+                        })
+    return hits
+
+
 __all__ = [
     "check_adjacent_xtick_fusion",
     "check_arrow_occluded_by_text_bbox",
@@ -3138,6 +3363,7 @@ __all__ = [
     "check_legend_reference_line_collision",
     "check_linear_zero_bar_for_ratio_or_hr",
     "check_marker_apex_overlap",
+    "check_marker_occludes_adjacent_ci_whisker",
     "check_nd_cell_indistinguishable",
     "check_paired_subpanel_row_drift",
     "check_panel_header_or_footer_margin_collision",

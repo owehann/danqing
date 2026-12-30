@@ -656,15 +656,17 @@ def check_legend_size_key_scale_mismatch(scene: Mapping[str, Any]) -> List[Dict[
 def check_legend_diamond_aspect_parity(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
     hits: List[Dict[str, Any]] = []
     fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
-    live_checked_count_by_ax: Dict[int, int] = {}
-    live_fig_checked_count = 0
+    live_checked_bboxes_by_ax: Dict[int, List[Tuple[float, float]]] = {}
+    live_fig_checked_bboxes: List[Tuple[float, float]] = []
 
-    def _check_handles(handles: List[Mapping[str, Any]], scope: str, ax_idx: int) -> int:
-        checked_n = 0
+    def _check_handles(handles: List[Mapping[str, Any]], scope: str, ax_idx: int) -> List[Tuple[float, float]]:
+        checked_centers: List[Tuple[float, float]] = []
         for lh in handles:
             ar = lh.get("marker_aspect_ratio")
             if isinstance(ar, (int, float)) and not isinstance(ar, bool):
-                checked_n += 1
+                dbb = lh.get("diamond_bbox_pt")
+                if isinstance(dbb, (list, tuple)) and len(dbb) == 4:
+                    checked_centers.append((0.5 * (float(dbb[0]) + float(dbb[2])), 0.5 * (float(dbb[1]) + float(dbb[3]))))
                 ar_f = float(ar)
                 if ar_f > 1.15 or ar_f < 0.87:
                     hits.append({
@@ -682,15 +684,15 @@ def check_legend_diamond_aspect_parity(scene: Mapping[str, Any]) -> List[Dict[st
                             f"W/H={ar_f:.3f} (allowed [0.87, 1.15])."
                         ),
                     })
-        return checked_n
+        return checked_centers
 
     for ax in scene.get("axes") or []:
         ax_idx_d = int(ax.get("axes_index") or 0)
-        cn = _check_handles(list(ax.get("legend_handles") or []), f"Axes[{ax_idx_d}]", ax_idx_d)
-        if cn > 0:
-            live_checked_count_by_ax[ax_idx_d] = live_checked_count_by_ax.get(ax_idx_d, 0) + cn
+        cc = _check_handles(list(ax.get("legend_handles") or []), f"Axes[{ax_idx_d}]", ax_idx_d)
+        if cc:
+            live_checked_bboxes_by_ax.setdefault(ax_idx_d, []).extend(cc)
     for fl_i, fl in enumerate(scene.get("figure_legends") or []):
-        live_fig_checked_count += _check_handles(list(fl.get("handles") or []), f"figure_legend[{fl_i}]", -1)
+        live_fig_checked_bboxes.extend(_check_handles(list(fl.get("handles") or []), f"figure_legend[{fl_i}]", -1))
 
     def _parse_svg_poly_pts(d_s: str) -> List[Tuple[float, float]]:
         pts: List[Tuple[float, float]] = []
@@ -720,6 +722,8 @@ def check_legend_diamond_aspect_parity(scene: Mapping[str, Any]) -> List[Dict[st
 
     svg_root = _svg_load_root(str(scene.get("_svg_path") or ""))
     if svg_root is not None:
+        vb_parts = str(svg_root.get("viewBox") or "").split()
+        vb_h = float(vb_parts[3]) if len(vb_parts) == 4 else 0.0
         owner_map: Dict[int, int] = {}
         for ax_el in _iter_svg_desc(svg_root):
             agid = str(ax_el.get("id") or "")
@@ -731,9 +735,9 @@ def check_legend_diamond_aspect_parity(scene: Mapping[str, Any]) -> List[Dict[st
                 for sub_el in _iter_svg_desc(ax_el):
                     if _svg_tag(sub_el) == "g" and str(sub_el.get("id") or "").startswith("legend_"):
                         owner_map[id(sub_el)] = svg_ax_i
-        # [V4 P2-8 v5.9.0]: Track per-handle SVG diamond count vs live checked count so 1 live handle never masks an unchecked SVG diamond!
-        svg_seen_by_ax: Dict[int, int] = {}
-        svg_seen_fig = 0
+        # [V4 P2-2 v5.10.0]: Match SVG diamonds against live-checked handles strictly by bbox/centroid proximity (never blind index slicing!)
+        used_ax_live: Dict[int, set[int]] = {}
+        used_fig_live: set[int] = set()
         for el in _iter_svg_desc(svg_root):
             lgid = str(el.get("id") or "")
             if _svg_tag(el) != "g" or not lgid.startswith("legend_"):
@@ -758,16 +762,24 @@ def check_legend_diamond_aspect_parity(scene: Mapping[str, Any]) -> List[Dict[st
                 nv_d = sum(1 for x, y in pts if abs(x - mx_d) < 0.15 * w_d and abs(y - my_d) > 0.35 * h_d)
                 nh_d = sum(1 for x, y in pts if abs(y - my_d) < 0.15 * h_d and abs(x - mx_d) > 0.35 * w_d)
                 if nv_d == 2 and nh_d == 2:
+                    cx_mpl = mx_d
+                    cy_mpl = (vb_h - my_d) if vb_h > 0.0 else my_d
                     if own_ax >= 0:
-                        idx_svg_d = svg_seen_by_ax.get(own_ax, 0)
-                        svg_seen_by_ax[own_ax] = idx_svg_d + 1
-                        if idx_svg_d < live_checked_count_by_ax.get(own_ax, 0):
-                            continue
+                        live_list = live_checked_bboxes_by_ax.get(own_ax, [])
+                        used_set = used_ax_live.setdefault(own_ax, set())
                     else:
-                        idx_svg_d = svg_seen_fig
-                        svg_seen_fig += 1
-                        if idx_svg_d < live_fig_checked_count:
+                        live_list = live_fig_checked_bboxes
+                        used_set = used_fig_live
+                    matched_idx = None
+                    for li, (lx, ly) in enumerate(live_list):
+                        if li in used_set:
                             continue
+                        if math.hypot(lx - cx_mpl, ly - cy_mpl) <= 2.5:
+                            matched_idx = li
+                            break
+                    if matched_idx is not None:
+                        used_set.add(matched_idx)
+                        continue
                     ar_f = w_d / h_d
                     if ar_f > 1.15 or ar_f < 0.87:
                         hits.append({
@@ -786,4 +798,220 @@ def check_legend_diamond_aspect_parity(scene: Mapping[str, Any]) -> List[Dict[st
                                 f"W/H={ar_f:.3f} (W={w_d:.2f} pt, H={h_d:.2f} pt; allowed [0.87, 1.15])."
                             ),
                         })
+    return hits
+
+
+def _sample_svg_path_poly_dense(d_s: str) -> List[Tuple[float, float]]:
+    tokens = re.findall(r"[MLHVCZmlhvcz]|-?[0-9.eE+-]+", d_s)
+    pts: List[Tuple[float, float]] = []
+    idx = 0
+    cmd = ""
+    cx = cy = sx = sy = 0.0
+    while idx < len(tokens):
+        if tokens[idx].isalpha():
+            cmd = tokens[idx]
+            idx += 1
+            if cmd in ("Z", "z"):
+                cx, cy = sx, sy
+            continue
+        if cmd in ("M", "L") and idx + 1 < len(tokens):
+            cx, cy = float(tokens[idx]), float(tokens[idx + 1])
+            idx += 2
+            if cmd == "M":
+                sx, sy = cx, cy
+                cmd = "L"
+            pts.append((cx, cy))
+        elif cmd in ("m", "l") and idx + 1 < len(tokens):
+            cx += float(tokens[idx])
+            cy += float(tokens[idx + 1])
+            idx += 2
+            if cmd == "m":
+                sx, sy = cx, cy
+                cmd = "l"
+            pts.append((cx, cy))
+        elif cmd in ("H", "h"):
+            v = float(tokens[idx])
+            idx += 1
+            cx = (cx + v) if cmd == "h" else v
+            pts.append((cx, cy))
+        elif cmd in ("V", "v"):
+            v = float(tokens[idx])
+            idx += 1
+            cy = (cy + v) if cmd == "v" else v
+            pts.append((cx, cy))
+        elif cmd in ("C", "c") and idx + 5 < len(tokens):
+            vals = [float(tokens[idx + k]) for k in range(6)]
+            idx += 6
+            if cmd == "c":
+                x1, y1, x2, y2, x3, y3 = cx + vals[0], cy + vals[1], cx + vals[2], cy + vals[3], cx + vals[4], cy + vals[5]
+            else:
+                x1, y1, x2, y2, x3, y3 = vals
+            for step in range(1, 6):
+                t = step / 5.0
+                mt = 1.0 - t
+                pts.append((
+                    mt**3 * cx + 3 * mt**2 * t * x1 + 3 * mt * t**2 * x2 + t**3 * x3,
+                    mt**3 * cy + 3 * mt**2 * t * y1 + 3 * mt * t**2 * y2 + t**3 * y3,
+                ))
+            cx, cy = x3, y3
+        else:
+            idx += 1
+    dedup: List[Tuple[float, float]] = []
+    for px, py in pts:
+        if not dedup or math.hypot(px - dedup[-1][0], py - dedup[-1][1]) > 1e-6:
+            dedup.append((px, py))
+    if len(dedup) >= 2 and math.hypot(dedup[0][0] - dedup[-1][0], dedup[0][1] - dedup[-1][1]) <= 1e-6:
+        dedup.pop()
+    return dedup
+
+
+def _inset_convex_half_planes(poly: List[Tuple[float, float]], inset: float) -> List[Tuple[float, float, float]]:
+    n = len(poly)
+    area2 = sum(poly[i][0] * poly[(i + 1) % n][1] - poly[(i + 1) % n][0] * poly[i][1] for i in range(n))
+    sgn = 1.0 if area2 >= 0.0 else -1.0
+    planes: List[Tuple[float, float, float]] = []
+    for i in range(n):
+        x0, y0 = poly[i]
+        x1, y1 = poly[(i + 1) % n]
+        dx, dy = x1 - x0, y1 - y0
+        ln = math.hypot(dx, dy)
+        if ln < 1e-9:
+            continue
+        nx, ny = sgn * (-dy / ln), sgn * (dx / ln)
+        planes.append((nx, ny, nx * x0 + ny * y0 + inset))
+    return planes
+
+
+def _seg_len_in_half_planes(x0: float, y0: float, x1: float, y1: float, planes: List[Tuple[float, float, float]]) -> float:
+    dx, dy = x1 - x0, y1 - y0
+    ln = math.hypot(dx, dy)
+    if ln < 1e-9:
+        return 0.0
+    t0, t1 = 0.0, 1.0
+    for nx, ny, c in planes:
+        num = c - (nx * x0 + ny * y0)
+        den = nx * dx + ny * dy
+        if abs(den) < 1e-12:
+            if num > 0.0:
+                return 0.0
+        elif den > 0.0:
+            t0 = max(t0, num / den)
+        else:
+            t1 = min(t1, num / den)
+        if t0 > t1:
+            return 0.0
+    return (t1 - t0) * ln
+
+
+@register_visual_rule(
+    "LEGEND_HATCH_PHASE_INVISIBLE_SWATCH",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag hatched legend swatches filled with userSpaceOnUse SVG line patterns where 0 interior hatch lines cross the swatch interior inset by border half-width + 0.5 pt.",
+)
+def check_legend_hatch_phase_invisible_swatch(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    svg_root = _svg_load_root(str(scene.get("_svg_path") or ""))
+    if svg_root is None:
+        return hits
+
+    patterns: Dict[str, Tuple[float, float, List[Tuple[float, float, float, float]]]] = {}
+    for el in _iter_svg_desc(svg_root):
+        if _svg_tag(el) == "pattern" and el.get("patternUnits") == "userSpaceOnUse":
+            pid = str(el.get("id") or "")
+            if not pid:
+                continue
+            try:
+                pw = float(el.get("width") or 0.0)
+                ph = float(el.get("height") or 0.0)
+            except ValueError:
+                continue
+            if pw <= 0.0 or ph <= 0.0:
+                continue
+            psegs: List[Tuple[float, float, float, float]] = []
+            for ch in _iter_svg_desc(el):
+                if _svg_tag(ch) == "path":
+                    d_p = str(ch.get("d") or "")
+                    for m_seg in re.finditer(
+                        r"M\s*(-?[0-9.eE+-]+)\s+(-?[0-9.eE+-]+)\s*L\s*(-?[0-9.eE+-]+)\s+(-?[0-9.eE+-]+)",
+                        d_p,
+                    ):
+                        psegs.append((float(m_seg.group(1)), float(m_seg.group(2)), float(m_seg.group(3)), float(m_seg.group(4))))
+            if psegs:
+                patterns[pid] = (pw, ph, psegs)
+    if not patterns:
+        return hits
+
+    parent_map = {c: p for p in svg_root.iter() for c in p}
+    for el in _iter_svg_desc(svg_root):
+        if _svg_tag(el) != "path":
+            continue
+        style = str(el.get("style") or "")
+        m_url = re.search(r"url\(#([^)]+)\)", style)
+        if not m_url or m_url.group(1) not in patterns:
+            continue
+        cur = el
+        leg_id = ""
+        ax_idx = -1
+        while cur in parent_map:
+            cur = parent_map[cur]
+            gid = str(cur.get("id") or "")
+            if not leg_id and gid.startswith("legend_"):
+                leg_id = gid
+            if gid.startswith("axes_"):
+                try:
+                    ax_idx = int(gid.split("_", 1)[1]) - 1
+                except ValueError:
+                    ax_idx = 0
+                break
+        if not leg_id:
+            continue
+        pid = m_url.group(1)
+        pw, ph, psegs = patterns[pid]
+        poly = _sample_svg_path_poly_dense(str(el.get("d") or ""))
+        if len(poly) < 3:
+            continue
+        xs = [p[0] for p in poly]
+        ys = [p[1] for p in poly]
+        w_s, h_s = max(xs) - min(xs), max(ys) - min(ys)
+        if w_s > 24.0 or h_s > 24.0 or min(w_s, h_s) < 1.0:
+            continue
+        msw = re.search(r"stroke-width:\s*([0-9.]+)", style)
+        sw = float(msw.group(1)) if msw else 0.5
+        planes = _inset_convex_half_planes(poly, 0.5 * sw + 0.5)
+        k0x, k1x = int(math.floor(min(xs) / pw)), int(math.floor(max(xs) / pw))
+        k0y, k1y = int(math.floor(min(ys) / ph)), int(math.floor(max(ys) / ph))
+        n_hits = 0
+        tot_len = 0.0
+        for kx in range(k0x, k1x + 1):
+            ox = kx * pw
+            for ky in range(k0y, k1y + 1):
+                oy = ky * ph
+                for sx0, sy0, sx1, sy1 in psegs:
+                    ln_in = _seg_len_in_half_planes(sx0 + ox, sy0 + oy, sx1 + ox, sy1 + oy, planes)
+                    if ln_in > 0.0:
+                        n_hits += 1
+                        tot_len += ln_in
+        if n_hits == 0:
+            patch_gid = str(parent_map.get(el, el).get("id") or "")
+            hits.append({
+                "rule_code": "LEGEND_HATCH_PHASE_INVISIBLE_SWATCH",
+                "severity": "HIGH",
+                "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                "line": 1,
+                "file": fname,
+                "axes_index": ax_idx,
+                "legend_id": leg_id,
+                "patch_id": patch_gid,
+                "pattern_id": pid,
+                "swatch_bbox_svg_pt": [round(min(xs), 2), round(min(ys), 2), round(max(xs), 2), round(max(ys), 2)],
+                "stroke_width_pt": round(sw, 3),
+                "interior_hatch_lines": 0,
+                "interior_hatch_len_pt": round(tot_len, 3),
+                "detail": (
+                    f"{leg_id} {patch_gid or 'swatch'} (pattern={pid}, {w_s:.2f}x{h_s:.2f} pt, sw={sw:.2f} pt) "
+                    f"shows 0 interior userSpaceOnUse hatch lines inside border inset."
+                ),
+            })
     return hits

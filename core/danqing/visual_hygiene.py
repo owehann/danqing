@@ -5043,11 +5043,40 @@ def verify_figure_provenance_bundle(
                 seen_child_manifest_paths.add(cp_p)
                 try:
                     cm_obj = json.loads(cp_p.read_text(encoding="utf-8"))
-                    if isinstance(cm_obj, dict):
-                        child_canvas_manifests.append(cm_obj)
-                        for cp_rec in cm_obj.get("cutpoint_records") or []:
-                            if isinstance(cp_rec, dict):
-                                all_bundle_cutpoints.append({**cp_rec, "file": cp_p.name})
+                    if not isinstance(cm_obj, dict):
+                        findings.append(
+                            {
+                                "rule_code": "UNREADABLE_CHILD_CANVAS_MANIFEST",
+                                "severity": "HIGH",
+                                "line": 1,
+                                "file": cp_p.name,
+                                "detail": f"Child canvas manifest '{cp_p}' is not a JSON object.",
+                            }
+                        )
+                    else:
+                        _st_cm_sha = str(cm_obj.get("manifest_sha256") or "").strip().lower()
+                        _clean_cm = {k: v for k, v in cm_obj.items() if k not in ("manifest_sha256", "manifest_path")}
+                        _calc_cm_sha = hashlib.sha256(
+                            json.dumps(_clean_cm, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                        ).hexdigest()
+                        if len(_st_cm_sha) != 64 or _calc_cm_sha != _st_cm_sha:
+                            findings.append(
+                                {
+                                    "rule_code": "CANVAS_MANIFEST_SHA_MISMATCH",
+                                    "severity": "CRITICAL",
+                                    "line": 1,
+                                    "file": cp_p.name,
+                                    "detail": (
+                                        f"Child canvas manifest '{cp_p.name}' manifest_sha256 missing or tampered: "
+                                        f"stored={_st_cm_sha[:12] or 'MISSING'} computed={_calc_cm_sha[:12]}."
+                                    ),
+                                }
+                            )
+                        else:
+                            child_canvas_manifests.append(cm_obj)
+                            for cp_rec in cm_obj.get("cutpoint_records") or []:
+                                if isinstance(cp_rec, dict):
+                                    all_bundle_cutpoints.append({**cp_rec, "file": cp_p.name})
                 except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
                     findings.append(
                         {
