@@ -902,8 +902,8 @@ def _extract_art_direction_for_ax(
                 w_frac = max(0.0, float(pbb.width)) / ax_w_px
                 h_frac = max(0.0, float(pbb.height)) / ax_h_px
                 area_frac_ax = w_frac * h_frac
-        except (RuntimeError, ValueError):
-            pass
+        except (AttributeError, RuntimeError, ValueError, TypeError) as exc_art_p:
+            sys.stderr.write(f"[danqing.scene_graph_v5] art-direction patch extent failed ({cls_name}): {exc_art_p}\n")
         if isinstance(p, Rectangle):
             if w_frac >= 0.85 and h_frac >= 0.85:
                 continue
@@ -1583,12 +1583,17 @@ def extract_scene_graph_v1(
                             continue
                     sp_x, sp_y = float(sp_disp[0]), float(sp_disp[1])
                     ep_x, ep_y = float(ep_disp[0]), float(ep_disp[1])
-                    disp_finite = math.isfinite(sp_x) and math.isfinite(sp_y) and math.isfinite(ep_x) and math.isfinite(ep_y)
+                    sp_x_pt, sp_y_pt = sp_x * px_to_pt, sp_y * px_to_pt
+                    ep_x_pt, ep_y_pt = ep_x * px_to_pt, ep_y * px_to_pt
+                    disp_finite = all(
+                        math.isfinite(v)
+                        for v in (sp_x, sp_y, ep_x, ep_y, sp_x_pt, sp_y_pt, ep_x_pt, ep_y_pt)
+                    )
                     a_col_p, a_ca_p = _rgba_to_hex(p.get_edgecolor())
                     eff_ap_p = _eff_artist_alpha(p, a_ca_p)
                     ar_entry: Dict[str, Any] = {
-                        "start_pt": [round(sp_x * px_to_pt, 2), round(sp_y * px_to_pt, 2)] if disp_finite else None,
-                        "end_pt": [round(ep_x * px_to_pt, 2), round(ep_y * px_to_pt, 2)] if disp_finite else None,
+                        "start_pt": [round(sp_x_pt, 2), round(sp_y_pt, 2)] if disp_finite else None,
+                        "end_pt": [round(ep_x_pt, 2), round(ep_y_pt, 2)] if disp_finite else None,
                         "label": lbl,
                         "color_hex": a_col_p,
                         "alpha": round(eff_ap_p, 3),
@@ -1681,7 +1686,7 @@ def extract_scene_graph_v1(
                                 ar_entry["shaft_check_error"] = str(exc_ar)
                                 ar_entry["shaft_inverted_or_collapsed"] = True
                     arrows.append(ar_entry)
-                except (RuntimeError, ValueError, TypeError, IndexError) as exc_outer_ar:
+                except (AttributeError, RuntimeError, ValueError, TypeError, IndexError) as exc_outer_ar:
                     if not p_gid:
                         try:
                             p_gid = str(p.get_gid() or "").strip()

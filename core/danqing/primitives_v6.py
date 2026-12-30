@@ -354,6 +354,9 @@ def draw_paired_transition(
 
     # Post-layout adaptive FancyArrowPatch recomputes shrinkA/shrinkB/mutation_scale at draw time
     # so even if set_xlim()/set_xscale() runs AFTER draw_paired_transition(), shrinkA+shrinkB < 0.50*dist_pt.
+    arrow_lw_f = _require_finite(arrow_lw, "arrow_lw")
+    if arrow_lw_f <= 0.0:
+        raise ValueError(f"draw_paired_transition requires arrow_lw > 0, got {arrow_lw_f!r}.")
     dist_pt = _data_dist_pt(ax, (xf, y_from), (xt, y_to))
     eff_shrink = min(4.2, 0.22 * dist_pt) if dist_pt > 0.0 else 0.0
 
@@ -365,7 +368,7 @@ def draw_paired_transition(
         base_shrink_b=4.2,
         base_mutation_scale=8.0,
         color=arrow_color,
-        linewidth=_require_finite(arrow_lw, "arrow_lw"),
+        linewidth=arrow_lw_f,
         zorder=base_arrow_z,
         **arrow_kwargs,
     )
@@ -396,13 +399,23 @@ def draw_callout_leader(
     yt = _require_finite(xy_text[1], "xy_text[1]")
     _check_log_axis_pos(ax, xd, yd, "draw_callout_leader(xy_data)")
     _check_log_axis_pos(ax, xt, yt, "draw_callout_leader(xy_text)")
+    lw_f = _require_finite(lw, "lw")
+    if lw_f <= 0.0:
+        raise ValueError(f"draw_callout_leader requires lw > 0, got {lw_f!r}.")
+    fs_f = _require_finite(fontsize, "fontsize")
+    if fs_f <= 0.0:
+        raise ValueError(f"draw_callout_leader requires fontsize > 0, got {fs_f!r}.")
     eff_shrink_a = max(_require_finite(shrinkA, "shrinkA"), 4.0)
     eff_shrink_b = max(_require_finite(shrinkB, "shrinkB"), 2.0)
     ann_kwargs: Dict[str, Any] = dict(kwargs)
     arrowprops = dict(ann_kwargs.pop("arrowprops", {}) or {})
     arrowprops.setdefault("arrowstyle", "-")
     arrowprops.setdefault("color", color)
-    arrowprops.setdefault("lw", _require_finite(lw, "lw"))
+    arrowprops.setdefault("lw", lw_f)
+    ap_lw_f = _require_finite(arrowprops.get("lw", lw_f), "lw")
+    if ap_lw_f <= 0.0:
+        raise ValueError(f"draw_callout_leader requires arrowprops['lw'] > 0, got {ap_lw_f!r}.")
+    arrowprops["lw"] = ap_lw_f
     arrowprops["shrinkA"] = max(_require_finite(arrowprops.get("shrinkA", eff_shrink_a), "shrinkA"), 4.0)
     arrowprops["shrinkB"] = max(_require_finite(arrowprops.get("shrinkB", eff_shrink_b), "shrinkB"), 2.0)
     ann = ax.annotate(
@@ -410,7 +423,7 @@ def draw_callout_leader(
         xy=(xd, yd),
         xytext=(xt, yt),
         color=text_color,
-        fontsize=_require_finite(fontsize, "fontsize"),
+        fontsize=fs_f,
         arrowprops=arrowprops,
         **ann_kwargs,
     )
