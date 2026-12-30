@@ -4973,15 +4973,21 @@ def verify_figure_provenance_bundle(
     fdirs = _normalize_figures_dirs(figures_dir)
     fdir = fdirs[0] if fdirs else Path("").resolve()
     findings: list[dict[str, Any]] = []
+    missing_fdirs = [d for d in fdirs if not (d.exists() and d.is_dir())]
     valid_fdirs = [d for d in fdirs if d.exists() and d.is_dir()]
+    for md in missing_fdirs:
+        findings.append(
+            {
+                "rule_code": "FIGURES_DIR_NOT_FOUND",
+                "severity": "CRITICAL",
+                "line": 1,
+                "file": str(md),
+                "detail": f"Figures directory does not exist: {md}",
+            }
+        )
     if not valid_fdirs:
-        return {
-            "status": "PROVENANCE-REJECTED",
-            "passed": False,
-            "figures_dir": str(fdir),
-            "total_images": 0,
-            "verified_count": 0,
-            "findings": [
+        if not findings:
+            findings.append(
                 {
                     "rule_code": "FIGURES_DIR_NOT_FOUND",
                     "severity": "CRITICAL",
@@ -4989,23 +4995,44 @@ def verify_figure_provenance_bundle(
                     "file": str(fdir),
                     "detail": f"Figures directory does not exist: {fdir}",
                 }
-            ],
+            )
+        return {
+            "status": "PROVENANCE-REJECTED",
+            "passed": False,
+            "figures_dir": str(fdir),
+            "total_images": 0,
+            "verified_count": 0,
+            "findings": findings,
         }
 
     pngs: list[Path] = []
     seen_png: set[Path] = set()
     for fd in valid_fdirs:
         loc_pngs = sorted(
-            p for p in fd.iterdir() if p.is_file() and p.suffix.lower() == ".png" and not p.name.startswith(".")
+            p for p in fd.rglob("*.png") if p.is_file() and not p.name.startswith(".")
         )
-        if not loc_pngs:
-            loc_pngs = sorted(
-                p for p in fd.rglob("*.png") if p.is_file() and not p.name.startswith(".")
-            )
         for p in loc_pngs:
             if p not in seen_png:
                 seen_png.add(p)
                 pngs.append(p)
+    if not pngs:
+        findings.append(
+            {
+                "rule_code": "EMPTY_FIGURES_DIR",
+                "severity": "CRITICAL",
+                "line": 1,
+                "file": str(fdir),
+                "detail": f"Zero PNG images found under figures_dir '{fdir}'.",
+            }
+        )
+        return {
+            "status": "PROVENANCE-EMPTY",
+            "passed": False,
+            "figures_dir": str(fdir),
+            "total_images": 0,
+            "verified_count": 0,
+            "findings": findings,
+        }
     verified_count = 0
     child_canvas_manifests: list[dict[str, Any]] = []
     seen_child_manifest_paths: set[Path] = set()
@@ -5356,6 +5383,7 @@ def audit_visual_bundle(
     # v5.7.0: Infer truthful target_width_in from *.canvas.json manifests when not explicitly supplied
     _inferred_widths: list[float] = []
     _discovered_dir_pngs: list[Path] = []
+    _corrupt_canvas_seen: set[Path] = set()
     if _fdirs_audit:
         _seen_dp: set[Path] = set()
         for _fd in _fdirs_audit:
@@ -5380,7 +5408,18 @@ def audit_visual_bundle(
                             _tw = _cobj.get("target_width_in")
                             if isinstance(_tw, (int, float)) and not isinstance(_tw, bool) and math.isfinite(float(_tw)) and float(_tw) > 0:
                                 _inferred_widths.append(float(_tw))
-                except (OSError, json.JSONDecodeError, ValueError):
+                except (OSError, json.JSONDecodeError, ValueError) as exc_cj:
+                    _rcj = _cj.resolve()
+                    if _rcj not in _corrupt_canvas_seen:
+                        _corrupt_canvas_seen.add(_rcj)
+                        all_findings.append({
+                            "rule_code": "CORRUPT_CANVAS_SIDECAR",
+                            "severity": "CRITICAL",
+                            "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                            "line": 1,
+                            "file": _cj.name,
+                            "detail": f"Corrupt or unreadable canvas sidecar '{_cj.name}': {exc_cj}",
+                        })
                     continue
 
     # v3.6.2: Ground target_width_in and host slide titles against real PPTX when --pptx is provided
@@ -5579,7 +5618,18 @@ def audit_visual_bundle(
                 continue
             try:
                 cj_obj = json.loads(cj_p.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError, ValueError):
+            except (OSError, json.JSONDecodeError, ValueError) as exc_cj2:
+                _rcj2 = cj_p.resolve()
+                if _rcj2 not in _corrupt_canvas_seen:
+                    _corrupt_canvas_seen.add(_rcj2)
+                    all_findings.append({
+                        "rule_code": "CORRUPT_CANVAS_SIDECAR",
+                        "severity": "CRITICAL",
+                        "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                        "line": 1,
+                        "file": cj_p.name,
+                        "detail": f"Corrupt or unreadable canvas sidecar '{cj_p.name}': {exc_cj2}",
+                    })
                 continue
             if not isinstance(cj_obj, dict):
                 continue
@@ -5664,7 +5714,18 @@ def audit_visual_bundle(
         for cj_p in sorted({cp for fd in _fdirs_audit if fd.is_dir() for cp in fd.rglob("*.canvas.json")}):
             try:
                 cj_data = json.loads(cj_p.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError, ValueError):
+            except (OSError, json.JSONDecodeError, ValueError) as exc_cj3:
+                _rcj3 = cj_p.resolve()
+                if _rcj3 not in _corrupt_canvas_seen:
+                    _corrupt_canvas_seen.add(_rcj3)
+                    all_findings.append({
+                        "rule_code": "CORRUPT_CANVAS_SIDECAR",
+                        "severity": "CRITICAL",
+                        "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                        "line": 1,
+                        "file": cj_p.name,
+                        "detail": f"Corrupt or unreadable canvas sidecar '{cj_p.name}': {exc_cj3}",
+                    })
                 continue
             if not isinstance(cj_data, dict):
                 continue
@@ -5767,7 +5828,18 @@ def audit_visual_bundle(
                 continue
             try:
                 cj_data_w = json.loads(cj_p.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError, ValueError):
+            except (OSError, json.JSONDecodeError, ValueError) as exc_cj4:
+                _rcj4 = cj_p.resolve()
+                if _rcj4 not in _corrupt_canvas_seen:
+                    _corrupt_canvas_seen.add(_rcj4)
+                    all_findings.append({
+                        "rule_code": "CORRUPT_CANVAS_SIDECAR",
+                        "severity": "CRITICAL",
+                        "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                        "line": 1,
+                        "file": cj_p.name,
+                        "detail": f"Corrupt or unreadable canvas sidecar '{cj_p.name}': {exc_cj4}",
+                    })
                 continue
             if not isinstance(cj_data_w, dict):
                 continue

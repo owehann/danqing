@@ -298,10 +298,16 @@ def _artist_fact_ids(artist: Any) -> List[str]:
             if str(x).strip():
                 out.append(str(x).strip())
     gid = getattr(artist, "get_gid", lambda: None)()
-    if isinstance(gid, str) and gid.startswith("fact:"):
-        tok = gid[5:].strip()
-        if tok:
-            out.append(tok)
+    if isinstance(gid, str):
+        gs = gid.strip()
+        if gs.startswith("fact:"):
+            tok = gs[5:].strip()
+            if tok:
+                out.append(tok)
+        elif gs.startswith("dq:"):
+            parts = gs.split(":", 2)
+            if len(parts) == 3 and parts[2].strip():
+                out.append(parts[2].strip())
     return out
 
 
@@ -1544,29 +1550,49 @@ def extract_scene_graph_v1(
                 )
             if isinstance(p, (FancyArrowPatch, ConnectionPatch)):
                 try:
+                    p_is_ldr, p_dq_role = _parse_dq_gid_role(p)
+                    p_gid = str(p.get_gid() or "").strip()
+                    tr_p = p.get_transform()
+                    path_verts_p = p.get_path().vertices if p.get_path() is not None else None
                     if hasattr(p, "_posA_posB") and p._posA_posB is not None:
                         pA, pB = p._posA_posB
-                        tr_p = p.get_transform()
                         sp_disp = tr_p.transform(pA)
                         ep_disp = tr_p.transform(pB)
+                    elif path_verts_p is not None and len(path_verts_p) >= 2:
+                        sp_disp = tr_p.transform(path_verts_p[0])
+                        ep_disp = tr_p.transform(path_verts_p[-1])
                     else:
-                        path_p = p.get_path()
-                        tr_p = p.get_transform()
-                        verts_p = path_p.vertices
-                        sp_disp = tr_p.transform(verts_p[0])
-                        ep_disp = tr_p.transform(verts_p[-1])
+                        continue
                     a_col_p, a_ca_p = _rgba_to_hex(p.get_edgecolor())
                     eff_ap_p = _eff_artist_alpha(p, a_ca_p)
-                    arrows.append(
-                        {
-                            "start_pt": [round(float(sp_disp[0]) * px_to_pt, 2), round(float(sp_disp[1]) * px_to_pt, 2)],
-                            "end_pt": [round(float(ep_disp[0]) * px_to_pt, 2), round(float(ep_disp[1]) * px_to_pt, 2)],
-                            "label": lbl,
-                            "color_hex": a_col_p,
-                            "alpha": round(eff_ap_p, 3),
-                            "zorder": round(float(p.get_zorder() or 0.0), 2),
-                        }
-                    )
+                    ar_entry: Dict[str, Any] = {
+                        "start_pt": [round(float(sp_disp[0]) * px_to_pt, 2), round(float(sp_disp[1]) * px_to_pt, 2)],
+                        "end_pt": [round(float(ep_disp[0]) * px_to_pt, 2), round(float(ep_disp[1]) * px_to_pt, 2)],
+                        "label": lbl,
+                        "color_hex": a_col_p,
+                        "alpha": round(eff_ap_p, 3),
+                        "zorder": round(float(p.get_zorder() or 0.0), 2),
+                        "gid": p_gid,
+                        "role": p_dq_role or ("leader" if p_is_ldr else "arrow"),
+                        "is_leader": bool(p_is_ldr),
+                    }
+                    # Check shaft inversion / collapse for FancyArrowPatch transitions using rendered path in display pts
+                    if p_dq_role == "transition_arrow" and path_verts_p is not None and len(path_verts_p) >= 2:
+                        try:
+                            dp_path = p.get_path_in_displaycoord()
+                            dv = dp_path.vertices if dp_path is not None else None
+                            if dv is not None and len(dv) >= 2:
+                                ux = float(ep_disp[0]) - float(sp_disp[0])
+                                uy = float(ep_disp[1]) - float(sp_disp[1])
+                                rx = float(dv[-1][0]) - float(dv[0][0])
+                                ry = float(dv[-1][1]) - float(dv[0][1])
+                                r_len_pt = math.hypot(rx, ry) * px_to_pt
+                                dot = ux * rx + uy * ry
+                                ar_entry["rendered_length_pt"] = round(r_len_pt, 3)
+                                ar_entry["shaft_inverted_or_collapsed"] = bool((r_len_pt < 0.5) or (dot < -1e-6))
+                        except (AttributeError, TypeError, ValueError, RuntimeError):
+                            ar_entry["shaft_inverted_or_collapsed"] = False
+                    arrows.append(ar_entry)
                 except (RuntimeError, ValueError, TypeError, IndexError):
                     pass
             elif isinstance(p, (FancyBboxPatch, Rectangle, Polygon)):
@@ -1708,6 +1734,7 @@ def extract_scene_graph_v1(
                                 "linewidth_pt": eb_lw_pt,
                                 "is_leader": False,
                                 "role": "whisker",
+                                "from_errorbar_container": True,
                             })
                 continue
             if clbl and not clbl.startswith("_") and len(cont) > 0:
@@ -2398,6 +2425,7 @@ def extract_scene_graph_v1(
                     a_col_ap, a_ca_ap = _rgba_to_hex(ap.get_edgecolor())
                     eff_ap_a = _eff_artist_alpha(ap, a_ca_ap)
                     ap_z = float(ap.get_zorder() or 0.0)
+                    ap_is_ldr, ap_dq_role = _parse_dq_gid_role(ap)
                     sp_pt_a = [round(float(sp_d[0]) * px_to_pt, 2), round(float(sp_d[1]) * px_to_pt, 2)]
                     ep_pt_a = [round(float(ep_d[0]) * px_to_pt, 2), round(float(ep_d[1]) * px_to_pt, 2)]
                     arrows.append(
@@ -2408,6 +2436,9 @@ def extract_scene_graph_v1(
                             "color_hex": a_col_ap,
                             "alpha": round(eff_ap_a, 3),
                             "zorder": round(ap_z, 2),
+                            "gid": str(ap.get_gid() or "").strip(),
+                            "role": ap_dq_role or ("leader" if ap_is_ldr else "annotation_arrow"),
+                            "is_leader": bool(ap_is_ldr or True),
                         }
                     )
                     try:

@@ -285,8 +285,25 @@ def audit_deck_diversity(figures_dir: str | Path) -> Dict[str, Any]:
     findings: List[Dict[str, Any]] = []
     from ..scene_graph_v5 import verify_scene_graph_integrity
 
+    if not dirs:
+        findings.append({
+            "rule_code": "MISSING_OR_EMPTY_FIGURES_DIR",
+            "severity": "CRITICAL",
+            "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+            "line": 1,
+            "file": raw_arg or "<figures_dir>",
+            "detail": "No figures_dir provided to audit_deck_diversity.",
+        })
     for d in dirs:
-        if not d.is_dir():
+        if not d.exists() or not d.is_dir():
+            findings.append({
+                "rule_code": "MISSING_OR_EMPTY_FIGURES_DIR",
+                "severity": "CRITICAL",
+                "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                "line": 1,
+                "file": str(d),
+                "detail": f"Figures directory does not exist or is not a directory: {d}",
+            })
             continue
         for sg_p in sorted(d.rglob("*.scene_graph.v1.json")):
             rp = sg_p.resolve()
@@ -346,12 +363,30 @@ def audit_deck_diversity(figures_dir: str | Path) -> Dict[str, Any]:
     rules_executed.update(deck_rep.get("rules_executed") or [])
     findings.extend(deck_rep.get("findings") or [])
 
+    if int(deck_rep.get("plate_count") or 0) == 0 and not any(
+        f.get("rule_code") == "MISSING_OR_EMPTY_FIGURES_DIR" for f in findings
+    ):
+        findings.append({
+            "rule_code": "MISSING_OR_EMPTY_FIGURES_DIR",
+            "severity": "CRITICAL",
+            "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+            "line": 1,
+            "file": raw_arg or "<figures_dir>",
+            "detail": f"No valid *.scene_graph.v1.json plates found under figures_dir '{raw_arg}' (plate_count=0).",
+        })
+
     blocking = [f for f in findings if str(f.get("severity") or "HIGH").upper() != "WARNING"]
     warnings = [f for f in findings if str(f.get("severity") or "HIGH").upper() == "WARNING"]
+    has_missing_or_empty = any(f.get("rule_code") == "MISSING_OR_EMPTY_FIGURES_DIR" for f in findings)
+    verdict_d = (
+        "DECK-DIVERSITY-UNVERIFIED"
+        if has_missing_or_empty
+        else ("DECK-DIVERSE-CLEAN" if not findings else "DECK-ART-DIRECTION-FINDINGS")
+    )
     return {
         "schema_version": "danqing.deck_diversity_audit.v1",
-        "verdict": "DECK-DIVERSE-CLEAN" if not findings else "DECK-ART-DIRECTION-FINDINGS",
-        "passed": len(blocking) == 0,
+        "verdict": verdict_d,
+        "passed": len(blocking) == 0 and int(deck_rep.get("plate_count") or 0) > 0,
         "anomalies_detected": len(findings) > 0,
         "figures_dir": raw_arg,
         "scene_graph_files": scene_files,

@@ -38,7 +38,7 @@ from .visual_hygiene import audit_visual_bundle
 from .visual_kb import load_domain_knowledge_context
 from .vlm_forensics import audit_vlm_bundle
 
-DANQING_VERSION = "6.0.0"
+DANQING_VERSION = "6.1.0"
 DANQING_SUPPORTED_SCHEMAS = (
     "triad.envelope.v1",
     "triad.finding.v1",
@@ -1050,6 +1050,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 f"distinct={len(res_d['distinct_archetypes'])} dominant={res_d['dominant_archetype']} "
                 f"({res_d['dominant_share'] * 100:.1f}%) findings={len(res_d['findings'])}"
             )
+        if not bool(res_d.get("passed", False)):
+            return 1
         if bool(getattr(ns, "fail_on_anomaly", False)) and bool(res_d.get("anomalies_detected", False)):
             return 1
         return 0

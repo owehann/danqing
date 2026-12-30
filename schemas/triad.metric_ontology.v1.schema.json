@@ -36,7 +36,9 @@
           "observed_min": { "type": ["number", "null"] },
           "observed_max": { "type": ["number", "null"] },
           "source_table": { "type": "string" },
-          "source_column": { "type": "string" }
+          "source_column": { "type": "string" },
+          "source_filter_col": { "type": "string" },
+          "source_filter_val": { "type": "string" }
         }
       }
     }

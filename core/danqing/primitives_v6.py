@@ -13,8 +13,10 @@ by `scene_graph_v5.py`:
 """
 from __future__ import annotations
 
+import math
 from typing import Any, Dict, Optional, Tuple
 
+from matplotlib.colors import to_rgba
 import matplotlib.patches as mpatches
 import matplotlib.lines as mlines
 import numpy as np
@@ -25,27 +27,58 @@ GID_CALLOUT_LEADER = "dq:callout_leader"
 GID_HATCHED_PATCH = "dq:hatched_patch"
 
 
-def _hex_luminance(hex_color: str) -> float:
-    s = str(hex_color or "").strip().lstrip("#")
-    if len(s) == 3:
-        s = "".join(ch * 2 for ch in s)
-    if len(s) != 6:
-        return 0.5
+def _require_finite(val: Any, name: str) -> float:
+    if isinstance(val, bool):
+        raise ValueError(f"{name} must be a finite real number, got bool {val!r}.")
     try:
-        r, g, b = int(s[0:2], 16) / 255.0, int(s[2:4], 16) / 255.0, int(s[4:6], 16) / 255.0
-    except ValueError:
-        return 0.5
+        fv = float(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} must be a finite real number, got {val!r}.") from exc
+    if not math.isfinite(fv):
+        raise ValueError(f"{name} must be finite (NaN/Inf forbidden), got {val!r}.")
+    return fv
+
+
+def _check_log_axis_pos(ax: Any, x_val: Optional[float], y_val: Optional[float], label: str) -> None:
+    if x_val is not None and str(getattr(ax, "get_xscale", lambda: "linear")() or "linear").lower() == "log" and x_val <= 0.0:
+        raise ValueError(f"{label} x={x_val} must be strictly > 0 on a log-scaled x-axis.")
+    if y_val is not None and str(getattr(ax, "get_yscale", lambda: "linear")() or "linear").lower() == "log" and y_val <= 0.0:
+        raise ValueError(f"{label} y={y_val} must be strictly > 0 on a log-scaled y-axis.")
+
+
+def _color_luminance(color_spec: Any) -> float:
+    """Resolve any Matplotlib color (named, RGB/RGBA tuple, 3/4/6/8-digit hex) to WCAG luminance over white."""
+    r, g, b, a = to_rgba(color_spec)
+    # Composite alpha over white canvas
+    rc = a * r + (1.0 - a) * 1.0
+    gc = a * g + (1.0 - a) * 1.0
+    bc = a * b + (1.0 - a) * 1.0
 
     def _lin(c: float) -> float:
         return c / 12.92 if c <= 0.03928 else ((c + 0.055) / 1.055) ** 2.4
 
-    return 0.2126 * _lin(r) + 0.7152 * _lin(g) + 0.0722 * _lin(b)
+    return 0.2126 * _lin(rc) + 0.7152 * _lin(gc) + 0.0722 * _lin(bc)
 
 
-def _contrast_ratio(c1: str, c2: str) -> float:
-    l1, l2 = _hex_luminance(c1), _hex_luminance(c2)
+def _contrast_ratio(c1: Any, c2: Any) -> float:
+    l1, l2 = _color_luminance(c1), _color_luminance(c2)
     hi, lo = max(l1, l2), min(l1, l2)
     return (hi + 0.05) / (lo + 0.05)
+
+
+def _data_dist_pt(ax: Any, p0: Tuple[float, float], p1: Tuple[float, float]) -> float:
+    """Estimate rendered point distance between two data coordinates (safe pre-draw fallback)."""
+    try:
+        fig = ax.get_figure()
+        dpi = float(fig.get_dpi() or 72.0)
+        d0 = ax.transData.transform(p0)
+        d1 = ax.transData.transform(p1)
+        px_dist = math.hypot(float(d1[0]) - float(d0[0]), float(d1[1]) - float(d0[1]))
+        if math.isfinite(px_dist):
+            return px_dist * (72.0 / max(dpi, 1.0))
+    except (AttributeError, TypeError, ValueError, RuntimeError):
+        return 12.0
+    return 12.0
 
 
 def _stamp_artist(artist: Any, gid: str, role: str, claim_id: Optional[str] = None) -> None:
@@ -88,13 +121,28 @@ def draw_ci_whisker(
     orient = str(orientation or "h").strip().lower()
     if orient not in ("h", "v"):
         raise ValueError(f"orientation must be 'h' or 'v', got {orientation!r}")
-    lo_f, est_f, hi_f = float(ci_lo), float(est), float(ci_hi)
+    pos_f = _require_finite(pos, "pos")
+    lo_f = _require_finite(ci_lo, "ci_lo")
+    est_f = _require_finite(est, "est")
+    hi_f = _require_finite(ci_hi, "ci_hi")
+    capsize_f = _require_finite(capsize, "capsize")
+    capthick_f = _require_finite(capthick, "capthick")
+    lw_f = _require_finite(lw, "lw")
+    ms_f = _require_finite(markersize, "markersize")
+    if orient == "h":
+        _check_log_axis_pos(ax, lo_f, pos_f, "draw_ci_whisker")
+        _check_log_axis_pos(ax, est_f, pos_f, "draw_ci_whisker")
+        _check_log_axis_pos(ax, hi_f, pos_f, "draw_ci_whisker")
+    else:
+        _check_log_axis_pos(ax, pos_f, lo_f, "draw_ci_whisker")
+        _check_log_axis_pos(ax, pos_f, est_f, "draw_ci_whisker")
+        _check_log_axis_pos(ax, pos_f, hi_f, "draw_ci_whisker")
     if lo_f > hi_f:
         raise ValueError(f"Inverted CI bounds: ci_lo={lo_f} > ci_hi={hi_f}")
     if est_f < lo_f - 1e-9 or est_f > hi_f + 1e-9:
         raise ValueError(f"Point estimate est={est_f} lies outside CI [{lo_f}, {hi_f}]")
-    eff_capsize = max(float(capsize), 2.0)
-    eff_capthick = max(float(capthick), 0.7)
+    eff_capsize = max(capsize_f, 2.0)
+    eff_capthick = max(capthick_f, 0.7)
     err_lo = max(0.0, est_f - lo_f)
     err_hi = max(0.0, hi_f - est_f)
 
@@ -103,10 +151,10 @@ def draw_ci_whisker(
         fmt=marker,
         color=color,
         ecolor=color,
-        elinewidth=float(lw),
+        elinewidth=lw_f,
         capsize=eff_capsize,
         capthick=eff_capthick,
-        markersize=float(markersize),
+        markersize=ms_f,
         markerfacecolor=color if mfc is None else mfc,
         markeredgecolor=color if mec is None else mec,
         markeredgewidth=float(mew),
@@ -114,9 +162,9 @@ def draw_ci_whisker(
         label=label,
     )
     if orient == "h":
-        container = ax.errorbar([est_f], [float(pos)], xerr=[[err_lo], [err_hi]], **eb_kwargs)
+        container = ax.errorbar([est_f], [pos_f], xerr=[[err_lo], [err_hi]], **eb_kwargs)
     else:
-        container = ax.errorbar([float(pos)], [est_f], yerr=[[err_lo], [err_hi]], **eb_kwargs)
+        container = ax.errorbar([pos_f], [est_f], yerr=[[err_lo], [err_hi]], **eb_kwargs)
 
     data_line, cap_lines, bar_colls = container
     _stamp_artist(data_line, GID_CI_WHISKER, "whisker", claim_id)
@@ -152,11 +200,26 @@ def draw_paired_transition(
     claim_id: Optional[str] = None,
     **kwargs: Any,
 ) -> Dict[str, Any]:
-    """Correct-by-Construction paired dumbbell (`csHR ●` → `FG sHR ◇`) preventing arrow-over-CI occlusion."""
-    eff_stagger = max(abs(float(stagger)), 0.05)
-    y_from = float(y_center) + eff_stagger
-    y_to = float(y_center) - eff_stagger
-    xf, xt = float(x_from), float(x_to)
+    """Correct-by-Construction paired dumbbell (`csHR ●` → `FG sHR ◇`) preventing arrow-over-CI occlusion & shaft inversion."""
+    yc_f = _require_finite(y_center, "y_center")
+    eff_stagger = max(abs(_require_finite(stagger, "stagger")), 0.05)
+    y_from = yc_f + eff_stagger
+    y_to = yc_f - eff_stagger
+    xf = _require_finite(x_from, "x_from")
+    xt = _require_finite(x_to, "x_to")
+    _check_log_axis_pos(ax, xf, y_from, "draw_paired_transition(from)")
+    _check_log_axis_pos(ax, xt, y_to, "draw_paired_transition(to)")
+    if from_ci is not None:
+        if len(from_ci) != 2:
+            raise ValueError(f"from_ci must be a 2-tuple (lo, hi), got length {len(from_ci)}.")
+        from_ci = (_require_finite(from_ci[0], "from_ci[0]"), _require_finite(from_ci[1], "from_ci[1]"))
+    if to_ci is not None:
+        if len(to_ci) != 2:
+            raise ValueError(f"to_ci must be a 2-tuple (lo, hi), got length {len(to_ci)}.")
+        to_ci = (_require_finite(to_ci[0], "to_ci[0]"), _require_finite(to_ci[1], "to_ci[1]"))
+
+    base_marker_z = 4.0
+    base_arrow_z = max(float(kwargs.pop("zorder", base_marker_z + 2.0)), base_marker_z + 1.5)
 
     if from_ci is not None:
         from_art = draw_ci_whisker(
@@ -175,11 +238,12 @@ def draw_paired_transition(
             lw=lw,
             linestyle="-",
             capsize=capsize,
+            zorder=base_marker_z,
             label=from_label,
             claim_id=claim_id,
         )
     else:
-        (ln_f,) = ax.plot([xf], [y_from], marker=from_marker, color=from_color, mfc=from_color, mec="#FFFFFF", mew=0.6, ms=markersize, ls="none", label=from_label, zorder=4.0)
+        (ln_f,) = ax.plot([xf], [y_from], marker=from_marker, color=from_color, mfc=from_color, mec="#FFFFFF", mew=0.6, ms=markersize, ls="none", label=from_label, zorder=base_marker_z)
         _stamp_artist(ln_f, GID_CI_WHISKER, "whisker", claim_id)
         from_art = {"marker": ln_f, "caps": [], "bars": []}
 
@@ -200,30 +264,37 @@ def draw_paired_transition(
             lw=lw,
             linestyle=":",
             capsize=capsize,
+            zorder=base_marker_z,
             label=to_label,
             claim_id=claim_id,
         )
     else:
-        (ln_t,) = ax.plot([xt], [y_to], marker=to_marker, color=to_color, mfc="#FFFFFF", mec=to_color, mew=1.0, ms=markersize, ls="none", label=to_label, zorder=4.0)
+        (ln_t,) = ax.plot([xt], [y_to], marker=to_marker, color=to_color, mfc="#FFFFFF", mec=to_color, mew=1.0, ms=markersize, ls="none", label=to_label, zorder=base_marker_z)
         _stamp_artist(ln_t, GID_CI_WHISKER, "whisker", claim_id)
         to_art = {"marker": ln_t, "caps": [], "bars": []}
+
+    # Adapt shrinkA/shrinkB to actual segment length so shrinkA + shrinkB never exceeds dist_pt (zero shaft inversion!)
+    dist_pt = _data_dist_pt(ax, (xf, y_from), (xt, y_to))
+    eff_shrink = min(4.2, max(0.5, 0.25 * dist_pt)) if dist_pt > 2.0 else max(0.0, 0.2 * dist_pt)
+    head_len = min(3.6, max(1.8, 0.35 * dist_pt)) if dist_pt > 2.0 else 1.8
+    head_wid = min(2.2, max(1.2, 0.22 * dist_pt)) if dist_pt > 2.0 else 1.2
 
     arrow_kwargs: Dict[str, Any] = dict(kwargs)
     arrow_patch = mpatches.FancyArrowPatch(
         (xf, y_from),
         (xt, y_to),
-        arrowstyle="-|>,head_length=3.6,head_width=2.2",
+        arrowstyle=f"-|>,head_length={head_len:.2f},head_width={head_wid:.2f}",
         color=arrow_color,
-        linewidth=float(arrow_lw),
-        shrinkA=4.2,
-        shrinkB=4.2,
+        linewidth=_require_finite(arrow_lw, "arrow_lw"),
+        shrinkA=eff_shrink,
+        shrinkB=eff_shrink,
         mutation_scale=1.0,
-        zorder=3.2,
+        zorder=base_arrow_z,
         **arrow_kwargs,
     )
     _stamp_artist(arrow_patch, GID_TRANSITION_ARROW, "transition_arrow", claim_id)
     ax.add_patch(arrow_patch)
-    return {"from": from_art, "to": to_art, "arrow": arrow_patch, "y_from": y_from, "y_to": y_to}
+    return {"from": from_art, "to": to_art, "arrow": arrow_patch, "y_from": y_from, "y_to": y_to, "shrink_pt": eff_shrink}
 
 
 def draw_callout_leader(
@@ -242,21 +313,27 @@ def draw_callout_leader(
     **kwargs: Any,
 ) -> Any:
     """Correct-by-Construction annotation leader guaranteed `is_leader=True` in `scene_graph_v5`."""
-    eff_shrink_a = max(float(shrinkA), 4.0)
-    eff_shrink_b = max(float(shrinkB), 2.0)
+    xd = _require_finite(xy_data[0], "xy_data[0]")
+    yd = _require_finite(xy_data[1], "xy_data[1]")
+    xt = _require_finite(xy_text[0], "xy_text[0]")
+    yt = _require_finite(xy_text[1], "xy_text[1]")
+    _check_log_axis_pos(ax, xd, yd, "draw_callout_leader(xy_data)")
+    _check_log_axis_pos(ax, xt, yt, "draw_callout_leader(xy_text)")
+    eff_shrink_a = max(_require_finite(shrinkA, "shrinkA"), 4.0)
+    eff_shrink_b = max(_require_finite(shrinkB, "shrinkB"), 2.0)
     ann_kwargs: Dict[str, Any] = dict(kwargs)
     arrowprops = dict(ann_kwargs.pop("arrowprops", {}) or {})
     arrowprops.setdefault("arrowstyle", "-")
     arrowprops.setdefault("color", color)
-    arrowprops.setdefault("lw", float(lw))
-    arrowprops["shrinkA"] = max(float(arrowprops.get("shrinkA", eff_shrink_a)), 4.0)
-    arrowprops["shrinkB"] = max(float(arrowprops.get("shrinkB", eff_shrink_b)), 2.0)
+    arrowprops.setdefault("lw", _require_finite(lw, "lw"))
+    arrowprops["shrinkA"] = max(_require_finite(arrowprops.get("shrinkA", eff_shrink_a), "shrinkA"), 4.0)
+    arrowprops["shrinkB"] = max(_require_finite(arrowprops.get("shrinkB", eff_shrink_b), "shrinkB"), 2.0)
     ann = ax.annotate(
         str(text),
-        xy=(float(xy_data[0]), float(xy_data[1])),
-        xytext=(float(xy_text[0]), float(xy_text[1])),
+        xy=(xd, yd),
+        xytext=(xt, yt),
         color=text_color,
-        fontsize=float(fontsize),
+        fontsize=_require_finite(fontsize, "fontsize"),
         arrowprops=arrowprops,
         **ann_kwargs,
     )
@@ -279,21 +356,22 @@ def draw_hatched_patch(
     h_tok = str(hatch or "").strip()
     if not h_tok:
         raise ValueError("draw_hatched_patch requires a non-empty hatch pattern token (e.g. '///').")
-    if float(lw) <= 0.0:
+    lw_f = _require_finite(lw, "lw")
+    if lw_f <= 0.0:
         raise ValueError(f"draw_hatched_patch requires lw > 0, got {lw}.")
-    fc_s = str(facecolor or "").strip()
-    ec_s = str(edgecolor or "").strip()
-    if fc_s.startswith("#") and ec_s.startswith("#"):
-        cr = _contrast_ratio(fc_s, ec_s)
-        if cr < float(min_contrast):
-            raise ValueError(
-                f"Hatched patch contrast too low (facecolor={fc_s}, edgecolor={ec_s}, ratio={cr:.2f} < {min_contrast:.2f})."
-            )
+    min_cr = _require_finite(min_contrast, "min_contrast")
+    fc_rgba = to_rgba(facecolor)
+    ec_rgba = to_rgba(edgecolor)
+    cr = _contrast_ratio(fc_rgba, ec_rgba)
+    if cr < min_cr:
+        raise ValueError(
+            f"Hatched patch contrast too low (facecolor={facecolor!r}, edgecolor={edgecolor!r}, ratio={cr:.2f} < {min_cr:.2f})."
+        )
     patch = mpatches.Patch(
-        facecolor=fc_s,
-        edgecolor=ec_s,
+        facecolor=facecolor,
+        edgecolor=edgecolor,
         hatch=h_tok,
-        linewidth=float(lw),
+        linewidth=lw_f,
         label=str(label),
     )
     _stamp_artist(patch, GID_HATCHED_PATCH, "hatched_patch")

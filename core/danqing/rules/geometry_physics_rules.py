@@ -1068,16 +1068,79 @@ def check_label_or_legend_curve_rug_occlusion(scene: Mapping[str, Any]) -> List[
     return hits
 
 
-def _is_active_whisker_seg(ws: Any) -> bool:
-    """Exclude transparent (alpha <= 0.05) and callout-leader entries from CI whisker geometry checks."""
+def _is_active_whisker_seg(ws: Any, errorbar_spans: Sequence[Tuple[float, float, float, float]] = ()) -> bool:
+    """Exclude transparent (alpha <= 0.05) and genuine callout leaders — NEVER spoofed errorbar segments."""
     if not isinstance(ws, Mapping):
         return False
     raw_wa = ws.get("alpha")
     if isinstance(raw_wa, (int, float)) and not isinstance(raw_wa, bool) and float(raw_wa) <= 0.05:
         return False
+    if bool(ws.get("from_errorbar_container")):
+        return True
+    p0 = ws.get("p0_pt") or ()
+    p1 = ws.get("p1_pt") or ()
+    if errorbar_spans and len(p0) == 2 and len(p1) == 2:
+        try:
+            wx0, wy0, wx1, wy1 = float(p0[0]), float(p0[1]), float(p1[0]), float(p1[1])
+            for ex0, ey0, ex1, ey1 in errorbar_spans:
+                if (abs(wx0 - ex0) <= 0.5 and abs(wy0 - ey0) <= 0.5 and abs(wx1 - ex1) <= 0.5 and abs(wy1 - ey1) <= 0.5) or (
+                    abs(wx0 - ex1) <= 0.5 and abs(wy0 - ey1) <= 0.5 and abs(wx1 - ex0) <= 0.5 and abs(wy1 - ey0) <= 0.5
+                ):
+                    return True
+        except (TypeError, ValueError):
+            return True
     if bool(ws.get("is_leader")) or str(ws.get("role") or "").strip().lower() == "leader":
         return False
     return True
+
+
+def _collect_errorbar_spans(ax: Mapping[str, Any]) -> List[Tuple[float, float, float, float]]:
+    spans: List[Tuple[float, float, float, float]] = []
+    for w in ax.get("whisker_segments_pt") or []:
+        if not isinstance(w, Mapping) or not bool(w.get("from_errorbar_container")):
+            continue
+        p0 = w.get("p0_pt") or ()
+        p1 = w.get("p1_pt") or ()
+        if len(p0) == 2 and len(p1) == 2:
+            try:
+                spans.append((float(p0[0]), float(p0[1]), float(p1[0]), float(p1[1])))
+            except (TypeError, ValueError):
+                continue
+    return spans
+
+
+@register_visual_rule(
+    "TRANSITION_ARROW_INVERTED_OR_COLLAPSED",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag dq:transition_arrow shafts whose rendered length collapses <0.5 pt or inverts against (posA -> posB).",
+)
+def check_transition_arrow_inverted_or_collapsed(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    for ax in scene.get("axes") or []:
+        ax_idx = int(ax.get("axes_index") or 0)
+        for a_i, ar in enumerate(ax.get("arrows") or []):
+            if not isinstance(ar, Mapping):
+                continue
+            if str(ar.get("role") or "") != "transition_arrow" and not str(ar.get("gid") or "").startswith("dq:transition_arrow"):
+                continue
+            if bool(ar.get("shaft_inverted_or_collapsed")):
+                hits.append({
+                    "rule_code": "TRANSITION_ARROW_INVERTED_OR_COLLAPSED",
+                    "severity": "HIGH",
+                    "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                    "line": 1,
+                    "file": fname,
+                    "axes_index": ax_idx,
+                    "arrow_index": a_i,
+                    "rendered_length_pt": ar.get("rendered_length_pt"),
+                    "detail": (
+                        f"Axes[{ax_idx}] transition arrow[{a_i}] shaft collapsed or inverted "
+                        f"(rendered_length_pt={ar.get('rendered_length_pt')})."
+                    ),
+                })
+    return hits
 
 
 @register_visual_rule(
@@ -1093,7 +1156,8 @@ def check_errorbar_or_whisker_spine_clipping(scene: Mapping[str, Any]) -> List[D
         ax_idx = int(ax.get("axes_index") or 0)
         if bool(ax.get("clipping_disclosed")):
             continue
-        clipped = [w for w in (ax.get("whisker_segments_pt") or []) if _is_active_whisker_seg(w) and bool(w.get("hits_spine_lim"))]
+        eb_spans = _collect_errorbar_spans(ax)
+        clipped = [w for w in (ax.get("whisker_segments_pt") or []) if _is_active_whisker_seg(w, eb_spans) and bool(w.get("hits_spine_lim"))]
         if clipped:
             sides = sorted({str(w.get("side") or "edge") for w in clipped})
             hits.append({
@@ -3900,8 +3964,9 @@ def check_arrow_masks_ci_whisker_bound(scene: Mapping[str, Any]) -> List[Dict[st
             continue
         solid_whiskers: List[Tuple[int, Mapping[str, Any], str, float, float, float, str]] = []
         endcaps: List[Tuple[str, float, float, float]] = []
+        eb_spans = _collect_errorbar_spans(ax)
         for w_i, ws in enumerate(raw_whiskers):
-            if not _is_active_whisker_seg(ws):
+            if not _is_active_whisker_seg(ws, eb_spans):
                 continue
             coords = _seg_endpoints(ws)
             if coords is None:
