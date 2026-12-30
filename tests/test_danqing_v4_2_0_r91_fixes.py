@@ -25,10 +25,10 @@ from danqing.visual_hygiene import audit_visual_bundle  # noqa: E402
 
 
 def test_version_pins_v4_2_0() -> None:
-    assert danqing.__version__ == "5.0.0"
-    assert json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "5.0.0"
-    assert 'version = "5.0.0"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version: "5.0.0"' in (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
+    assert danqing.__version__ == "5.0.1"
+    assert json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "5.0.1"
+    assert 'version = "5.0.1"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version: "5.0.1"' in (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
 
 
 def test_cvd_deutan_unsafe_palette_wired_into_audit_visual_bundle(tmp_path: Path) -> None:

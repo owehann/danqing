@@ -61,6 +61,29 @@
         "properties": {
           "axes_index": { "type": "integer", "minimum": 0 },
           "title": { "type": "string" },
+          "axes_role": { "type": "string" },
+          "axes_area_frac": { "type": "number", "minimum": 0 },
+          "chart_archetype": {
+            "type": "string",
+            "enum": [
+              "horizontal_forest_or_lollipop",
+              "vertical_bar_or_waterfall",
+              "heatmap_or_bubble",
+              "scatter_or_contour",
+              "umap_or_embedding",
+              "curve_spline_or_km",
+              "slope_or_trajectory",
+              "butterfly_or_diverging",
+              "schematic_or_diagram",
+              "text_or_table_only"
+            ]
+          },
+          "data_primitive_count": { "type": "integer", "minimum": 0 },
+          "text_line_count": { "type": "integer", "minimum": 0 },
+          "bullet_line_count": { "type": "integer", "minimum": 0 },
+          "table_row_count": { "type": "integer", "minimum": 0 },
+          "row_spacing_pt": { "type": ["number", "null"] },
+          "short_header_tokens": { "type": "array", "items": { "type": "string" } },
           "axes_bbox_pt": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
           "hatched_patches": {
             "type": "array",

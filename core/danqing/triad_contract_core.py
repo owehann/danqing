@@ -18,7 +18,7 @@ import shutil
 import subprocess
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-SPEC_SHA256 = "b4a2e0f4def403018149416cfeff11806e5fa7e6b7ad1b5c30b48f40f9706913"
+SPEC_SHA256 = "abc6fd78a6eedda5ce1f8579de6d4cf651700ef59331f6372f7d6fd42b3e6825"
 CONTRACT_VERSION = "5.0.0"
 CONTRACT_MAJOR = 5
 SUPPORTED_CONTRACT_VERSIONS: Tuple[str, ...] = ("4.0.0", "5.0.0")

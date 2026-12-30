@@ -23,6 +23,7 @@
         "verify-slides-sync": ["--slides-dir", "--plates-dir", "--json"],
         "verify-pptx-media": ["--json"],
         "scan-slide-sentinels": ["--project-dir", "--json"],
+        "audit-deck-diversity": ["--figures-dir", "--json", "--fail-on-anomaly"],
         "council-visual-check": []
       }
     },

@@ -44,6 +44,7 @@ def register_visual_rule(
 
 def load_all_visual_rule_modules() -> None:
     """Import all declarative visual rule modules so every rule is deterministically registered."""
+    from . import art_direction_rules  # noqa: F401
     from . import cvd_rules  # noqa: F401
     from . import hatch_colorbar_rules  # noqa: F401
     from . import legend_alignment_rules  # noqa: F401
@@ -98,9 +99,38 @@ def evaluate_scene_graph(
     }
 
 
+def evaluate_deck_scene_graphs(
+    scene_graphs: Sequence[Mapping[str, Any]],
+    *,
+    figures_dir: str = "",
+) -> Dict[str, Any]:
+    """Evaluate all registered `stage='deck'` visual diversity rules across multiple `scene_graph.v1` dicts."""
+    from .art_direction_rules import collect_deck_diversity_metrics
+
+    ctx = collect_deck_diversity_metrics(scene_graphs, figures_dir=figures_dir)
+    findings, executed = run_registered_visual_rules(ctx, stage="deck")
+    blocking = [f for f in findings if str(f.get("severity") or "HIGH").upper() != "WARNING"]
+    return {
+        "schema_version": "danqing.deck_diversity_eval.v1",
+        "passed": len(blocking) == 0,
+        "rules_executed": executed,
+        "plate_count": ctx["plate_count"],
+        "data_panel_count": ctx["data_panel_count"],
+        "distinct_archetypes": ctx["distinct_archetypes"],
+        "dominant_archetype": ctx["dominant_archetype"],
+        "dominant_share": ctx["dominant_share"],
+        "archetype_counts": ctx["archetype_counts"],
+        "per_plate": ctx["per_plate"],
+        "blocking_count": len(blocking),
+        "warning_count": len(findings) - len(blocking),
+        "findings": findings,
+    }
+
+
 __all__ = [
     "RegisteredVisualRule",
     "VISUAL_RULE_REGISTRY",
+    "evaluate_deck_scene_graphs",
     "evaluate_scene_graph",
     "list_registered_visual_rules",
     "load_all_visual_rule_modules",

@@ -10,6 +10,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
+import re
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -17,6 +18,35 @@ import numpy as np
 from .color_science import srgb_to_oklab
 
 SCENE_GRAPH_SCHEMA = "triad.scene_graph.v1"
+
+CHART_ARCHETYPES: Tuple[str, ...] = (
+    "horizontal_forest_or_lollipop",
+    "vertical_bar_or_waterfall",
+    "heatmap_or_bubble",
+    "scatter_or_contour",
+    "umap_or_embedding",
+    "curve_spline_or_km",
+    "slope_or_trajectory",
+    "butterfly_or_diverging",
+    "schematic_or_diagram",
+    "text_or_table_only",
+)
+
+_DECORATIVE_PATCH_CLASSES = frozenset(
+    {"FancyBboxPatch", "FancyArrowPatch", "ConnectionPatch", "Arrow", "FancyArrow", "AnnotationBbox"}
+)
+_BULLET_LINE_RE = re.compile(
+    r"^\s*(?:[•·▪▸●○■□◆◇✓✔✗✘➤►→]\s*\S|[-*–—]\s+[A-Za-z\u4e00-\u9fff(]|\d+[.)]\s+[A-Za-z\u4e00-\u9fff])"
+)
+_SHORT_HDR_STOPWORDS = frozenset(
+    {"of", "in", "to", "at", "by", "on", "as", "an", "is", "or", "it", "we", "no", "vs", "if", "so", "be"}
+)
+_SHORT_HDR_TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9]?$")
+_EMBEDDING_TEXT_RE = re.compile(
+    r"\b(?:umap|t-?sne|pca|phate|embedding|mds|diffmap|wnn|pc[12]|umap\s*_?[12]|tsne\s*_?[12])\b",
+    re.IGNORECASE,
+)
+_MULTI_COL_SEP_RE = re.compile(r"(?:\t|\||\s{2,})")
 
 
 def _canon_sha256(obj: Mapping[str, Any], exclude_key: str = "scene_sha256") -> str:
@@ -401,6 +431,489 @@ def _extract_legend_style(handle: Any) -> Dict[str, Any]:
     }
 
 
+def _detect_axes_role(ax: Any) -> str:
+    role = getattr(ax, "_danqing_role", None)
+    if role:
+        return str(role).strip().lower()
+    gid = getattr(ax, "get_gid", lambda: None)()
+    if isinstance(gid, str) and gid.strip().lower().startswith("role:"):
+        return gid.strip().split(":", 1)[1].strip().lower()
+    return ""
+
+
+def _hex_luminance(hx: str) -> float:
+    if not hx or hx == "NONE" or len(hx) != 7:
+        return 1.0
+    rgb = _hex_to_rgb01(hx)
+    return float(0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2])
+
+
+def _is_short_header_token(tok: str) -> bool:
+    t = str(tok or "").strip(" :;,()[]{}/")
+    if not t or len(t) > 2:
+        return False
+    if t.lower() in _SHORT_HDR_STOPWORDS:
+        return False
+    if not _SHORT_HDR_TOKEN_RE.match(t):
+        return False
+    # Single lowercase letter usually is prose ("a") unless paired with uppercase header runs
+    return True
+
+
+def _longest_short_header_run(tokens: Sequence[str]) -> List[str]:
+    best: List[str] = []
+    cur: List[str] = []
+    for raw in tokens:
+        t = str(raw or "").strip(" :;,()[]{}/")
+        if _is_short_header_token(t):
+            cur.append(t)
+        else:
+            if len(cur) > len(best):
+                best = cur
+            cur = []
+    if len(cur) > len(best):
+        best = cur
+    # Reject single lowercase prose runs if no uppercase or digit-bearing token is present
+    if best and not any(any(ch.isupper() or ch.isdigit() for ch in tok) for tok in best):
+        return []
+    return best
+
+
+def _cluster_y_positions(items: Sequence[Tuple[float, float, float, str]], tol_pt: float = 2.5) -> List[List[Tuple[float, float, float, str]]]:
+    """Group `(y_pt, x0_pt, x1_pt, text)` items into horizontal rows within `tol_pt`."""
+    if not items:
+        return []
+    ordered = sorted(items, key=lambda it: -it[0])  # top -> bottom
+    rows: List[List[Tuple[float, float, float, str]]] = [[ordered[0]]]
+    row_means: List[float] = [ordered[0][0]]
+    for it in ordered[1:]:
+        if abs(it[0] - row_means[-1]) <= tol_pt:
+            rows[-1].append(it)
+            row_means[-1] = sum(r[0] for r in rows[-1]) / len(rows[-1])
+        else:
+            rows.append([it])
+            row_means.append(it[0])
+    return rows
+
+
+def _extract_art_direction_for_ax(
+    ax: Any,
+    renderer: Any,
+    px_to_pt: float,
+    ax_bb: Any,
+    fig_area_pt2: float,
+) -> Dict[str, Any]:
+    """Extract deterministic artist counts, text/table density, header runs, and chart archetype."""
+    from matplotlib.collections import LineCollection, PathCollection, PolyCollection, QuadMesh
+    from matplotlib.container import BarContainer
+    from matplotlib.patches import Rectangle
+
+    axes_role = _detect_axes_role(ax)
+    ax_w_px = max(0.0, float(getattr(ax_bb, "width", 0.0) or 0.0))
+    ax_h_px = max(0.0, float(getattr(ax_bb, "height", 0.0) or 0.0))
+    ax_area_pt2 = (ax_w_px * px_to_pt) * (ax_h_px * px_to_pt)
+    axes_area_frac = (ax_area_pt2 / fig_area_pt2) if fig_area_pt2 > 1e-6 else 0.0
+
+    # Collect BarContainer patches so real bars are never misclassified as decorative frames
+    bar_patches: set[int] = set()
+    has_barh = False
+    has_barv = False
+    barh_neg = False
+    barh_pos = False
+    bar_data_count = 0
+    for cont in getattr(ax, "containers", ()):
+        if isinstance(cont, BarContainer):
+            orient = str(getattr(cont, "orientation", "") or "")
+            if orient == "horizontal":
+                has_barh = True
+            elif orient == "vertical":
+                has_barv = True
+            for p in cont:
+                bar_patches.add(id(p))
+                if not p.get_visible():
+                    continue
+                try:
+                    x0 = float(p.get_x())
+                    w = float(p.get_width())
+                    h = float(p.get_height())
+                except (TypeError, ValueError):
+                    continue
+                if not (math.isfinite(x0) and math.isfinite(w) and math.isfinite(h)):
+                    continue
+                if abs(w) > 0 or abs(h) > 0:
+                    bar_data_count += 1
+                    if orient == "horizontal":
+                        if min(x0, x0 + w) < -1e-6:
+                            barh_neg = True
+                        if max(x0, x0 + w) > 1e-6:
+                            barh_pos = True
+
+    fancy_box_count = 0
+    fancy_arrow_count = 0
+    nonbar_rect_centers: List[Tuple[float, float]] = []
+    other_data_patches = 0
+    for p in ax.patches:
+        if id(p) in bar_patches or not p.get_visible():
+            continue
+        cls_name = p.__class__.__name__
+        if cls_name in _DECORATIVE_PATCH_CLASSES:
+            if "Arrow" in cls_name or "Connection" in cls_name:
+                fancy_arrow_count += 1
+            else:
+                fancy_box_count += 1
+            continue
+        fc_hex, _ = _rgba_to_hex(p.get_facecolor())
+        # Measure rendered patch fraction against axes bbox
+        w_frac = h_frac = area_frac_ax = 0.0
+        try:
+            pbb = p.get_window_extent(renderer=renderer)
+            if ax_w_px > 1e-6 and ax_h_px > 1e-6:
+                w_frac = max(0.0, float(pbb.width)) / ax_w_px
+                h_frac = max(0.0, float(pbb.height)) / ax_h_px
+                area_frac_ax = w_frac * h_frac
+        except (RuntimeError, ValueError):
+            pass
+        if isinstance(p, Rectangle):
+            if w_frac >= 0.85 and h_frac >= 0.85:
+                continue
+            if area_frac_ax >= 0.40 and (fc_hex == "NONE" or _hex_luminance(fc_hex) >= 0.88 or not ax.axison):
+                continue
+            if min(w_frac, h_frac) <= 0.015 and max(w_frac, h_frac) >= 0.50:
+                continue
+            try:
+                xc = float(p.get_x()) + 0.5 * float(p.get_width())
+                yc = float(p.get_y()) + 0.5 * float(p.get_height())
+                if math.isfinite(xc) and math.isfinite(yc):
+                    nonbar_rect_centers.append((round(xc, 4), round(yc, 4)))
+            except (TypeError, ValueError):
+                pass
+            other_data_patches += 1
+        else:
+            if (not ax.axison) and fc_hex == "NONE" and area_frac_ax >= 0.40:
+                continue
+            other_data_patches += 1
+
+    # Images & QuadMeshes
+    data_images = 0
+    for img in ax.images:
+        if not img.get_visible():
+            continue
+        arr = img.get_array()
+        if arr is not None and np.size(arr) > 0:
+            data_images += 1
+
+    # Collections
+    data_collections = 0
+    has_quadmesh = False
+    has_poly_collection = False
+    scatter_point_count = 0
+    scatter_xy: List[Tuple[float, float]] = []
+    scatter_size_var = False
+    has_horiz_segments = False
+    has_diag_segments = False
+    for col in ax.collections:
+        if not col.get_visible():
+            continue
+        if isinstance(col, QuadMesh):
+            arr = col.get_array()
+            if arr is not None and np.size(arr) > 0:
+                data_collections += 1
+                has_quadmesh = True
+        elif isinstance(col, PathCollection):
+            offs = col.get_offsets() if hasattr(col, "get_offsets") else np.empty((0, 2))
+            if offs is not None and len(offs) > 0:
+                col_tr = getattr(col, "get_offset_transform", lambda: None)()
+                if col_tr is not None and col_tr is not ax.transData:
+                    continue
+                data_collections += 1
+                scatter_point_count += len(offs)
+                for xy in offs[:200]:
+                    xf, yf = float(xy[0]), float(xy[1])
+                    if math.isfinite(xf) and math.isfinite(yf):
+                        scatter_xy.append((xf, yf))
+                sizes = col.get_sizes() if hasattr(col, "get_sizes") else np.array([])
+                if len(sizes) >= 2 and float(np.ptp(sizes)) > 1.0:
+                    scatter_size_var = True
+        elif isinstance(col, LineCollection):
+            segs = col.get_segments() if hasattr(col, "get_segments") else []
+            if len(segs) > 0:
+                data_collections += 1
+                for seg in segs:
+                    if len(seg) >= 2:
+                        dx = abs(float(seg[-1][0]) - float(seg[0][0]))
+                        dy = abs(float(seg[-1][1]) - float(seg[0][1]))
+                        if dy <= 1e-6 and dx > 1e-6:
+                            has_horiz_segments = True
+                        elif dx > 1e-6 and dy > 1e-6:
+                            has_diag_segments = True
+        elif isinstance(col, PolyCollection):
+            paths = col.get_paths() if hasattr(col, "get_paths") else []
+            if len(paths) > 0:
+                data_collections += 1
+                has_poly_collection = True
+        else:
+            # Generic non-empty collection (e.g. contour sets)
+            data_collections += 1
+
+    # Lines (excluding gridlines, hidden lines, and decorative dividers/reflines)
+    grid_ids = {id(g) for g in ax.get_xgridlines()} | {id(g) for g in ax.get_ygridlines()}
+    frameless = (not ax.axison) or (not any(sp.get_visible() for sp in ax.spines.values()))
+    x0_lim, x1_lim = ax.get_xlim()
+    y0_lim, y1_lim = ax.get_ylim()
+    x_span = max(abs(float(x1_lim) - float(x0_lim)), 1e-9)
+    y_span = max(abs(float(y1_lim) - float(y0_lim)), 1e-9)
+
+    data_lines = 0
+    has_step_line = False
+    has_smooth_curve = False
+    has_ci_curve = False
+    has_horiz_whisker_line = False
+    slope_line_count = 0
+    marker_only_lines = 0
+    for ln in ax.lines:
+        if id(ln) in grid_ids or not ln.get_visible():
+            continue
+        lc_hex, lc_a = _rgba_to_hex(ln.get_color())
+        mk = str(ln.get_marker() or "None")
+        has_marker = mk not in ("None", "none", "", " ")
+        if lc_hex == "NONE" and not has_marker:
+            continue
+        xd_raw = ln.get_xdata()
+        yd_raw = ln.get_ydata()
+        pts: List[Tuple[float, float]] = []
+        for xv, yv in zip(xd_raw, yd_raw):
+            try:
+                xf, yf = float(xv), float(yv)
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(xf) and math.isfinite(yf):
+                pts.append((xf, yf))
+        if not pts:
+            continue
+        ls = str(ln.get_linestyle() or "-").strip()
+        is_flat_h = all(abs(p[1] - pts[0][1]) <= 1e-7 * y_span for p in pts)
+        is_flat_v = all(abs(p[0] - pts[0][0]) <= 1e-7 * x_span for p in pts)
+        if not has_marker and len(pts) == 2:
+            if frameless and (is_flat_h or is_flat_v):
+                continue
+            if ls in ("--", ":", "-.") and (
+                (is_flat_h and abs(pts[1][0] - pts[0][0]) >= 0.85 * x_span)
+                or (is_flat_v and abs(pts[1][1] - pts[0][1]) >= 0.85 * y_span)
+            ):
+                continue
+        data_lines += 1
+        ds = str(ln.get_drawstyle() or "default")
+        if ds.startswith("steps"):
+            has_step_line = True
+        if ls not in ("None", "none", "", " "):
+            if len(pts) >= 15 and not is_flat_h and not is_flat_v:
+                has_smooth_curve = True
+            if has_poly_collection and len(pts) >= 8 and not is_flat_h and not is_flat_v:
+                has_ci_curve = True
+            if len(pts) == 2 and is_flat_h and abs(pts[1][0] - pts[0][0]) > 1e-6:
+                has_horiz_whisker_line = True
+            if 2 <= len(pts) <= 10 and not is_flat_h and not is_flat_v:
+                slope_line_count += 1
+        elif has_marker:
+            marker_only_lines += 1
+
+    data_primitive_count = bar_data_count + other_data_patches + data_images + data_collections + data_lines
+
+    # Text, bullet & tabular row forensics
+    text_line_count = 0
+    bullet_line_count = 0
+    text_line_items: List[Tuple[float, float, float, str]] = []
+    for tx in ax.texts:
+        if not tx.get_visible():
+            continue
+        raw_s = str(tx.get_text() or "")
+        lines = [ln.strip() for ln in raw_s.splitlines() if ln.strip()]
+        if not lines:
+            continue
+        text_line_count += len(lines)
+        for ln_str in lines:
+            if _BULLET_LINE_RE.match(ln_str):
+                bullet_line_count += 1
+        try:
+            bb = tx.get_window_extent(renderer=renderer)
+            bx0, by0, bx1, by1 = float(bb.x0) * px_to_pt, float(bb.y0) * px_to_pt, float(bb.x1) * px_to_pt, float(bb.y1) * px_to_pt
+        except (RuntimeError, ValueError):
+            bx0 = by0 = bx1 = by1 = 0.0
+        n_l = len(lines)
+        for li, ln_str in enumerate(lines):
+            # Spread multi-line text vertically across its rendered bounding box (top -> bottom)
+            frac = (li + 0.5) / n_l
+            y_pt = by1 - frac * (by1 - by0)
+            text_line_items.append((y_pt, bx0, bx1, ln_str))
+
+    # Matplotlib ax.table(...) support
+    tbl_obj_rows = 0
+    tbl_row_ys: List[float] = []
+    tbl_hdr_tokens: List[str] = []
+    for tbl in getattr(ax, "tables", ()):
+        if not tbl.get_visible():
+            continue
+        cells = tbl.get_celld() or {}
+        row_ids = sorted({int(k[0]) for k in cells.keys()})
+        if len(row_ids) > tbl_obj_rows:
+            tbl_obj_rows = len(row_ids)
+        hdr_r = row_ids[0] if row_ids else 0
+        hdr_cells = sorted((k[1], cells[k]) for k in cells.keys() if k[0] == hdr_r)
+        hdr_toks = [str(c.get_text().get_text() or "").strip() for _, c in hdr_cells]
+        run_t = _longest_short_header_run(hdr_toks)
+        if len(run_t) > len(tbl_hdr_tokens):
+            tbl_hdr_tokens = run_t
+        for r_i in row_ids:
+            row_cells = [cells[k] for k in cells.keys() if k[0] == r_i]
+            for c_obj in row_cells:
+                ctxt = str(c_obj.get_text().get_text() or "").strip()
+                if ctxt:
+                    clines = [ln.strip() for ln in ctxt.splitlines() if ln.strip()]
+                    bullet_line_count += sum(1 for ln_str in clines if _BULLET_LINE_RE.match(ln_str))
+            if row_cells:
+                try:
+                    rbb = row_cells[0].get_window_extent(renderer=renderer)
+                    tbl_row_ys.append(0.5 * (float(rbb.y0) + float(rbb.y1)) * px_to_pt)
+                except (RuntimeError, ValueError):
+                    pass
+
+    # Cluster axes_text lines into horizontal rows
+    row_clusters = _cluster_y_positions(text_line_items, tol_pt=2.5)
+    multi_col_clusters = [rc for rc in row_clusters if len(rc) >= 2 or _MULTI_COL_SEP_RE.search(rc[0][3])]
+    # Detect left/right-aligned single-column stacks (>= 10 rows sharing similar x anchor)
+    single_col_stack_ys: List[float] = []
+    if len(row_clusters) >= 10:
+        left_xs = [round(rc[0][1] / 6.0) for rc in row_clusters if len(rc) == 1]
+        if left_xs:
+            best_bin = max(set(left_xs), key=left_xs.count)
+            if left_xs.count(best_bin) >= 10:
+                single_col_stack_ys = [
+                    sum(it[0] for it in rc) / len(rc)
+                    for rc in row_clusters
+                    if len(rc) == 1 and abs(round(rc[0][1] / 6.0) - best_bin) <= 0
+                ]
+
+    aligned_row_ys: List[float] = []
+    if len(multi_col_clusters) >= len(single_col_stack_ys):
+        aligned_row_ys = [sum(it[0] for it in rc) / len(rc) for rc in multi_col_clusters]
+    else:
+        aligned_row_ys = single_col_stack_ys
+
+    # Check yticklabels matrix/table case (e.g., 46 cohort row labels paired with >=25 text cells)
+    ytick_objs = [t for t in ax.get_yticklabels() if str(t.get_text() or "").strip()]
+    ytick_row_ys: List[float] = []
+    if len(ytick_objs) >= 25 and text_line_count >= 25:
+        for t_obj in ytick_objs:
+            try:
+                tbb = t_obj.get_window_extent(renderer=renderer)
+                ytick_row_ys.append(0.5 * (float(tbb.y0) + float(tbb.y1)) * px_to_pt)
+            except (RuntimeError, ValueError):
+                pass
+
+    table_row_count = max(tbl_obj_rows, len(aligned_row_ys), len(ytick_row_ys))
+    best_ys: List[float] = []
+    if table_row_count == tbl_obj_rows and len(tbl_row_ys) >= 2:
+        best_ys = tbl_row_ys
+    elif table_row_count == len(aligned_row_ys) and len(aligned_row_ys) >= 2:
+        best_ys = aligned_row_ys
+    elif table_row_count == len(ytick_row_ys) and len(ytick_row_ys) >= 2:
+        best_ys = ytick_row_ys
+
+    row_spacing_pt: Optional[float] = None
+    if len(best_ys) >= 2:
+        ys_sorted = sorted(best_ys)
+        diffs = [ys_sorted[i + 1] - ys_sorted[i] for i in range(len(ys_sorted) - 1) if (ys_sorted[i + 1] - ys_sorted[i]) > 0.1]
+        if diffs:
+            diffs_sorted = sorted(diffs)
+            mid = len(diffs_sorted) // 2
+            row_spacing_pt = round(
+                diffs_sorted[mid] if len(diffs_sorted) % 2 == 1 else 0.5 * (diffs_sorted[mid - 1] + diffs_sorted[mid]),
+                2,
+            )
+
+    # Detect short cryptic column-header runs (top 3 clusters, ax.table row 0, or xticklabels)
+    short_header_tokens = list(tbl_hdr_tokens)
+    for rc in row_clusters[:3]:
+        ordered_rc = sorted(rc, key=lambda it: it[1])
+        tokens_flat: List[str] = []
+        for it in ordered_rc:
+            parts = re.split(r"[\s|]+", it[3].strip())
+            tokens_flat.extend(p for p in parts if p)
+        run = _longest_short_header_run(tokens_flat)
+        if len(run) > len(short_header_tokens):
+            short_header_tokens = run
+    xt_toks = [str(t.get_text() or "").strip() for t in ax.get_xticklabels() if str(t.get_text() or "").strip()]
+    if len(xt_toks) >= 4:
+        run_xt = _longest_short_header_run(xt_toks)
+        if len(run_xt) > len(short_header_tokens):
+            short_header_tokens = run_xt
+    if len(short_header_tokens) < 4 and table_row_count < 10:
+        short_header_tokens = []
+
+    # Deterministic chart_archetype inference
+    meta_text = f"{ax.get_title() or ''} {ax.get_xlabel() or ''} {ax.get_ylabel() or ''}"
+    uniq_sc_x = len({round(p[0], 3) for p in scatter_xy})
+    uniq_sc_y = len({round(p[1], 3) for p in scatter_xy})
+    uniq_rect_x = len({p[0] for p in nonbar_rect_centers})
+    uniq_rect_y = len({p[1] for p in nonbar_rect_centers})
+    is_oncoprint = len(nonbar_rect_centers) >= 6 and uniq_rect_x >= 2 and uniq_rect_y >= 2
+    def _is_numeric_tok(s: str) -> bool:
+        try:
+            float(s.replace("\u2212", "-"))
+            return True
+        except ValueError:
+            return False
+
+    non_num_xt = [t for t in xt_toks if not _is_numeric_tok(t)]
+    non_num_yt = [str(t.get_text() or "").strip() for t in ytick_objs if not _is_numeric_tok(str(t.get_text() or "").strip())]
+    is_bubble_grid = (
+        scatter_point_count >= 9
+        and 3 <= uniq_sc_x <= 30
+        and 3 <= uniq_sc_y <= 30
+        and scatter_point_count >= 2 * max(uniq_sc_x, uniq_sc_y)
+        and scatter_point_count <= uniq_sc_x * uniq_sc_y + 1
+        and (scatter_size_var or (len(non_num_xt) >= 3 and len(non_num_yt) >= 3))
+    )
+
+    if axes_role == "schematic":
+        chart_archetype = "schematic_or_diagram"
+    elif data_primitive_count == 0:
+        if fancy_box_count >= 2 or fancy_arrow_count >= 1:
+            chart_archetype = "schematic_or_diagram"
+        else:
+            chart_archetype = "text_or_table_only"
+    elif data_images > 0 or has_quadmesh or is_oncoprint or is_bubble_grid:
+        chart_archetype = "heatmap_or_bubble"
+    elif has_barh:
+        chart_archetype = "butterfly_or_diverging" if (barh_neg and barh_pos) else "horizontal_forest_or_lollipop"
+    elif has_barv:
+        chart_archetype = "vertical_bar_or_waterfall"
+    elif has_step_line or has_smooth_curve or has_ci_curve:
+        chart_archetype = "curve_spline_or_km"
+    elif _EMBEDDING_TEXT_RE.search(meta_text) and (scatter_point_count >= 5 or marker_only_lines > 0):
+        chart_archetype = "umap_or_embedding"
+    elif has_horiz_whisker_line or has_horiz_segments:
+        chart_archetype = "horizontal_forest_or_lollipop"
+    elif slope_line_count >= 2 or has_diag_segments:
+        chart_archetype = "slope_or_trajectory"
+    elif scatter_point_count > 0 or marker_only_lines > 0 or has_poly_collection:
+        chart_archetype = "scatter_or_contour"
+    else:
+        chart_archetype = "scatter_or_contour"
+
+    return {
+        "axes_role": axes_role,
+        "axes_area_frac": round(axes_area_frac, 4),
+        "chart_archetype": chart_archetype,
+        "data_primitive_count": int(data_primitive_count),
+        "text_line_count": int(text_line_count),
+        "bullet_line_count": int(bullet_line_count),
+        "table_row_count": int(table_row_count),
+        "row_spacing_pt": row_spacing_pt,
+        "short_header_tokens": short_header_tokens,
+    }
+
+
 def extract_scene_graph_v1(
     fig: Any,
     *,
@@ -417,6 +930,7 @@ def extract_scene_graph_v1(
     eff_dpi = float(dpi if (dpi and dpi > 0) else fig.dpi)
     scale = (float(target_width_in) / fig_w) if (target_width_in and fig_w > 0) else 1.0
     px_to_pt = (72.0 / float(fig.dpi)) * scale
+    fig_area_pt2 = max(1e-6, (fig_w * scale * 72.0) * (fig_h * scale * 72.0))
 
     cb_lookup = _colorbar_lookup(fig)
     bound_set: List[str] = []
@@ -734,6 +1248,7 @@ def extract_scene_graph_v1(
 
         row_centers = _extract_row_centers_for_ax(ax, renderer, px_to_pt)
         spine_clearances = _extract_spine_clearances(ax, renderer, px_to_pt)
+        art_metrics = _extract_art_direction_for_ax(ax, renderer, px_to_pt, ax_bb, fig_area_pt2)
 
         axes_payload.append(
             {
@@ -747,6 +1262,7 @@ def extract_scene_graph_v1(
                 "text_nodes": text_nodes,
                 "row_centers": row_centers,
                 "spine_clearances": spine_clearances,
+                **art_metrics,
             }
         )
 
@@ -785,10 +1301,12 @@ def summarize_scene_graph(scene: Mapping[str, Any]) -> Dict[str, Any]:
         "bound_fact_count": len(scene.get("bound_fact_ids") or []),
         "plotted_fact_count": len(scene.get("plotted_fact_ids") or []),
         "semantic_palette_count": len(scene.get("semantic_palette_hexes") or []),
+        "chart_archetypes": [str(a.get("chart_archetype") or "") for a in axes if a.get("chart_archetype")],
     }
 
 
 __all__ = [
+    "CHART_ARCHETYPES",
     "SCENE_GRAPH_SCHEMA",
     "extract_scene_graph_v1",
     "summarize_scene_graph",

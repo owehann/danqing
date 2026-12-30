@@ -5606,6 +5606,7 @@ def audit_visual_bundle(
         if cand_sg.is_file():
             _sg_candidates.append(cand_sg)
     scene_graph_audits: list[dict[str, Any]] = []
+    _sg_dicts_loaded: list[dict[str, Any]] = []
     for sg_p in _sg_candidates:
         rsg = sg_p.resolve()
         if rsg in _sg_paths_seen or not sg_p.is_file():
@@ -5617,6 +5618,7 @@ def audit_visual_bundle(
             continue
         if not isinstance(sg_data, dict):
             continue
+        _sg_dicts_loaded.append(sg_data)
         sg_rep = evaluate_scene_graph(sg_data, file_name=str(sg_data.get("output_file") or sg_p.name))
         _visual_rules_executed.update(sg_rep.get("rules_executed") or [])
         scene_graph_audits.append({"file": sg_p.name, **sg_rep})
@@ -5624,6 +5626,19 @@ def audit_visual_bundle(
             if str(sg_f.get("severity") or "").upper() == "WARNING":
                 advisory_warnings_all.append(sg_f)
             all_findings.append(sg_f)
+
+    # v5.0.1: Evaluate deck-level art-direction & anti-monotony rules (0 orphan rules)
+    from .rules import evaluate_deck_scene_graphs
+
+    deck_art_direction = evaluate_deck_scene_graphs(
+        _sg_dicts_loaded,
+        figures_dir=str(figures_dir or ""),
+    )
+    _visual_rules_executed.update(deck_art_direction.get("rules_executed") or [])
+    for dk_f in deck_art_direction.get("findings") or []:
+        if str(dk_f.get("severity") or "").upper() == "WARNING":
+            advisory_warnings_all.append(dk_f)
+        all_findings.append(dk_f)
 
     blocking_findings = [
         f for f in all_findings if str(f.get("severity") or "HIGH").upper() != "WARNING"
@@ -5640,6 +5655,7 @@ def audit_visual_bundle(
         "danqing_recipe_whitelist": recipe_wl,
         "panel_alignment_audits": alignment_reports,
         "scene_graph_audits": scene_graph_audits,
+        "deck_art_direction": deck_art_direction,
         "visual_rules_executed": sorted(_visual_rules_executed),
         "warning_count": len(advisory_warnings_all),
         "advisory_warnings": advisory_warnings_all,

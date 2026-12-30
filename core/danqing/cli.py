@@ -38,7 +38,7 @@ from .visual_hygiene import audit_visual_bundle
 from .visual_kb import load_domain_knowledge_context
 from .vlm_forensics import audit_vlm_bundle
 
-DANQING_VERSION = "5.0.0"
+DANQING_VERSION = "5.0.1"
 DANQING_SUPPORTED_SCHEMAS = (
     "triad.envelope.v1",
     "triad.finding.v1",
@@ -343,6 +343,21 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sss.add_argument("--contract-out", default="", dest="contract_out", help="Write triad.envelope.v1 JSON output")
     p_sss.add_argument("--fail-on-anomaly", action="store_true", dest="fail_on_anomaly")
     p_sss.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+
+    p_ddd = sub.add_parser(
+        "audit-deck-diversity",
+        help="Audit multi-slide deck scene_graph.v1 chart diversity, prose-box panels, and micro-glyph tables",
+    )
+    p_ddd.add_argument(
+        "--figures-dir",
+        required=True,
+        dest="figures_dir",
+        help="Directory (or comma-separated directories) containing *.scene_graph.v1.json files",
+    )
+    p_ddd.add_argument("-o", "--output", default="", dest="output_path", help="Optional JSON report destination path")
+    p_ddd.add_argument("--contract-out", default="", dest="contract_out", help="Write triad.envelope.v1 JSON output")
+    p_ddd.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
+    p_ddd.add_argument("--fail-on-anomaly", action="store_true", dest="fail_on_anomaly", help="Exit non-zero if any art-direction or monotony finding is detected")
     return parser
 
 
@@ -988,6 +1003,37 @@ def main(argv: Sequence[str] | None = None) -> int:
             write_contract_out(ns.contract_out, env_s)
         print(json.dumps(res_s, ensure_ascii=False, indent=2))
         if bool(getattr(ns, "fail_on_anomaly", False)) and res_s.get("findings"):
+            return 1
+        return 0
+
+    if ns.command == "audit-deck-diversity":
+        from .rules.art_direction_rules import audit_deck_diversity
+
+        res_d = audit_deck_diversity(ns.figures_dir)
+        if ns.output_path:
+            out_d = Path(ns.output_path).expanduser().resolve()
+            out_d.parent.mkdir(parents=True, exist_ok=True)
+            out_d.write_text(json.dumps(res_d, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if getattr(ns, "contract_out", ""):
+            env_d = build_envelope(
+                producer="danqing",
+                producer_version=DANQING_VERSION,
+                command="audit-deck-diversity",
+                ok=(not bool(res_d.get("anomalies_detected", False))),
+                status=str(res_d.get("verdict") or "DECK-DIVERSE-CLEAN"),
+                payload=res_d,
+                findings=list(res_d.get("findings") or []),
+            )
+            write_contract_out(ns.contract_out, env_d)
+        if ns.json or not ns.output_path:
+            print(json.dumps(res_d, ensure_ascii=False, indent=2))
+        else:
+            print(
+                f"[{res_d['verdict']}] plates={res_d['plate_count']} data_panels={res_d['data_panel_count']} "
+                f"distinct={len(res_d['distinct_archetypes'])} dominant={res_d['dominant_archetype']} "
+                f"({res_d['dominant_share'] * 100:.1f}%) findings={len(res_d['findings'])}"
+            )
+        if bool(getattr(ns, "fail_on_anomaly", False)) and bool(res_d.get("anomalies_detected", False)):
             return 1
         return 0
 
