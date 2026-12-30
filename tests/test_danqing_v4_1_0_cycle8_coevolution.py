@@ -18,10 +18,10 @@ from danqing.visual_forensics_v321 import (  # noqa: E402
 
 
 def test_version_pins_v4_1_0() -> None:
-    assert danqing.__version__ == "5.0.1"
-    assert json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "5.0.1"
-    assert 'version = "5.0.1"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version: "5.0.1"' in (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
+    assert danqing.__version__ == "5.1.0"
+    assert json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "5.1.0"
+    assert 'version = "5.1.0"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version: "5.1.0"' in (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
 
 
 def test_multi_footnote_clause_definitions_eliminates_r89_fps_keeps_undefined() -> None:

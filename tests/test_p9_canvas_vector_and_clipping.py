@@ -22,9 +22,9 @@ def test_version_bumped_to_1_5_0() -> None:
 
 def test_canvas_manifest_v2_geometries_bind_claim_and_transdata_guards(tmp_path: Path) -> None:
     fig, ax = plt.subplots(figsize=(10.0, 5.2), dpi=150)
-    sc = ax.scatter([1.0, 2.0, 3.0], [10.0, 20.0, 30.0], label="Samples")
-    ax.plot([1.0, 2.0, 3.0], [12.0, 18.0, 28.0], linestyle="--", marker="o", label="Trend")
-    ax.bar([4.0, 5.0], [15.0, 25.0], yerr=[1.5, 2.0], label="Means")
+    sc = ax.scatter([1.0, 2.0, 3.0], [10.0, 20.0, 30.0], color="#0072B2", label="Samples")
+    ax.plot([1.0, 2.0, 3.0], [12.0, 18.0, 28.0], linestyle="--", marker="o", color="#E69F00", label="Trend")
+    ax.bar([4.0, 5.0], [15.0, 25.0], yerr=[1.5, 2.0], color="#009E73", label="Means")
 
     # Reference/annotation artists that MUST NOT trigger clipping_hits
     ax.axhline(0.5, color="#888888", linestyle=":")

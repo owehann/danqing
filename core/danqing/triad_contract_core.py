@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Canonical Triad v5.0.0 shared contract core (zero third-party deps).
+"""Canonical Triad v5.1.0 shared contract core (zero third-party deps).
 
 GENERATED / SYNCED from `triad-bench-30/spec/triad_contract_core.py`.
 DO NOT EDIT copies inside individual repositories — edit canonical spec and run:
@@ -18,10 +18,10 @@ import shutil
 import subprocess
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-SPEC_SHA256 = "abc6fd78a6eedda5ce1f8579de6d4cf651700ef59331f6372f7d6fd42b3e6825"
-CONTRACT_VERSION = "5.0.0"
+SPEC_SHA256 = "119994da74369cfda781645eea64254b51c02459c6b806522a9e3b43c00f0cb3"
+CONTRACT_VERSION = "5.1.0"
 CONTRACT_MAJOR = 5
-SUPPORTED_CONTRACT_VERSIONS: Tuple[str, ...] = ("4.0.0", "5.0.0")
+SUPPORTED_CONTRACT_VERSIONS: Tuple[str, ...] = ("4.0.0", "5.0.0", "5.1.0")
 MIN_COMPAT_CONTRACT_MAJOR = 4
 
 TRIAD_ENVELOPE_V1_SCHEMA = "triad.envelope.v1"
@@ -85,7 +85,11 @@ VALID_SIGNIFICANCE_CALLS = frozenset({
     "SUGGESTIVE_BH_010",
     "NS",
     "DESCRIPTIVE",
+    "DESCRIPTIVE_CAVEAT",
+    "EXPLORATORY_NOMINAL",
+    "MANDATORY_NULL",
     "NULL_VERIFIED",
+    "PH_VIOLATED_RMST",
     "NOT_EVALUABLE",
 })
 
@@ -400,7 +404,12 @@ class CanvasManifestV2:
             raise ContractViolationError("canvas_manifest: expected object")
         out_sha = str(raw.get("output_sha256") or "").strip().lower()
         man_sha = str(raw.get("manifest_sha256") or "").strip().lower()
-        strict_ok = not (raw.get("strict_passed") is False or raw.get("passed") is False)
+        if "strict_passed" in raw:
+            strict_ok = raw.get("strict_passed") is True
+        elif "passed" in raw:
+            strict_ok = raw.get("passed") is True
+        else:
+            strict_ok = False
         c_strs_raw = raw.get("canvas_strings")
         if c_strs_raw is None:
             c_strs_raw = raw.get("text_strings")
@@ -450,7 +459,14 @@ class PptxMediaSyncV1:
         if not isinstance(raw, Mapping):
             raise ContractViolationError("pptx_media_sync: expected object")
         status = _require_str(raw, "status", "pptx_media_sync")
-        passed = bool(raw.get("passed")) if isinstance(raw.get("passed"), bool) else (status == "SLIDES-SYNCED")
+        status_up = status.strip().upper()
+        fail_statuses = {"SLIDES-OUT-OF-SYNC", "PPTX-MEDIA-OUT-OF-SYNC", "PPTX-NOT-FOUND", "SYNC-REJECTED", "REJECTED", "FAILED"}
+        if status_up in fail_statuses:
+            passed = False
+        elif isinstance(raw.get("passed"), bool):
+            passed = bool(raw["passed"])
+        else:
+            passed = status_up in {"SLIDES-SYNCED", "PPTX-MEDIA-SYNCED"}
         pew_raw = raw.get("plate_embedded_widths") or {}
         if not isinstance(pew_raw, Mapping):
             raise ContractViolationError(
@@ -497,6 +513,9 @@ class ShipGateV1:
         passed = _require_bool(raw, "passed", "ship_gate")
         stages_ok = raw["stages_all_passed"] if isinstance(raw.get("stages_all_passed"), bool) else passed
         seal_ok = raw["release_seal_eligible"] if isinstance(raw.get("release_seal_eligible"), bool) else (passed and stages_ok)
+        rep_sha = _require_str(raw, "report_sha256", "ship_gate").strip().lower()
+        if not rep_sha:
+            raise ContractViolationError("ship_gate.report_sha256: empty signature")
         return cls(
             schema_version=sv,
             passed=passed,
@@ -504,7 +523,7 @@ class ShipGateV1:
             release_seal_eligible=seal_ok,
             critical_count=_require_int(raw, "critical_count", "ship_gate"),
             high_count=_require_int(raw, "high_count", "ship_gate"),
-            report_sha256=_require_str(raw, "report_sha256", "ship_gate"),
+            report_sha256=rep_sha,
         )
 
 
@@ -633,11 +652,30 @@ def resolve_plugin_bin(plugin: str, explicit_bin: Optional[str] = None) -> Optio
     return None
 
 
+def load_cli_capabilities_spec(search_dir: Optional[str | Path] = None) -> Dict[str, Any]:
+    """Dynamically load `cli_capabilities.v1.json` from the nearest repo `schemas/` or `spec/` dir."""
+    cands: List[Path] = []
+    if search_dir is not None:
+        sd = Path(search_dir).expanduser().resolve()
+        cands.extend([sd / "cli_capabilities.v1.json", sd / "schemas" / "cli_capabilities.v1.json"])
+    here = Path(__file__).resolve().parent
+    for anc in (here, here.parent, here.parent.parent):
+        cands.append(anc / "cli_capabilities.v1.json")
+        cands.append(anc / "schemas" / "cli_capabilities.v1.json")
+    for cp in cands:
+        if cp.is_file():
+            data = json.loads(cp.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and data.get("schema_version") == TRIAD_CLI_CAPABILITIES_SCHEMA:
+                return data
+    return {}
+
+
 def probe_plugin_contract(
     plugin: str,
     *,
     explicit_bin: Optional[str] = None,
     min_contract_major: int = MIN_COMPAT_CONTRACT_MAJOR,
+    require_spec_sha_parity: bool = False,
     timeout_s: int = 10,
 ) -> Dict[str, Any]:
     bin_p = resolve_plugin_bin(plugin, explicit_bin=explicit_bin)
@@ -670,7 +708,23 @@ def probe_plugin_contract(
     except json.JSONDecodeError as exc:
         return {"ok": False, "plugin": plugin, "bin": str(bin_p), "error": f"CONTRACT_HANDSHAKE_BAD_JSON: {exc}"}
     c_major = data.get("contract_major")
-    ok = isinstance(c_major, int) and c_major >= min_contract_major
+    rem_sha = str(data.get("spec_sha256") or "")
+    major_ok = isinstance(c_major, int) and c_major in (4, 5) and c_major >= min_contract_major
+    sha_mismatch = (
+        require_spec_sha_parity
+        and c_major == 5
+        and bool(SPEC_SHA256)
+        and SPEC_SHA256 != "119994da74369cfda781645eea64254b51c02459c6b806522a9e3b43c00f0cb3"
+        and bool(rem_sha)
+        and rem_sha != SPEC_SHA256
+    )
+    ok = major_ok and not sha_mismatch
+    if not major_ok:
+        err_msg = f"CONTRACT_MAJOR_INCOMPATIBLE: got {c_major!r}, need in (4, 5) and >= {min_contract_major}"
+    elif sha_mismatch:
+        err_msg = f"CONTRACT_SPEC_SHA_MISMATCH: remote={rem_sha[:12]} local={SPEC_SHA256[:12]}"
+    else:
+        err_msg = ""
     return {
         "ok": ok,
         "plugin": plugin,
@@ -679,9 +733,9 @@ def probe_plugin_contract(
         "contract_version": str(data.get("contract_version") or ""),
         "contract_major": c_major,
         "supported_contract_versions": list(data.get("supported_contract_versions") or []),
-        "spec_sha256": str(data.get("spec_sha256") or ""),
+        "spec_sha256": rem_sha,
         "supported_schemas": list(data.get("supported_schemas") or []),
-        "error": "" if ok else f"CONTRACT_MAJOR_INCOMPATIBLE: got {c_major!r}, need >= {min_contract_major}",
+        "error": err_msg,
     }
 
 
@@ -864,7 +918,7 @@ def validate_exemptions_5tuple(
         guard_tok = str(
             item.get("non_empty_guard")
             if item.get("non_empty_guard") is not None
-            else (item.get("line_text") or item.get("reason") or ("NON_EMPTY_SHA" if (lsha and lsha != EMPTY_LINE_SHA8) else ""))
+            else (item.get("line_text") or item.get("reason") or "")
         ).strip()
         if not (rule and len(lsha) == 8 and ref and rfp):
             continue

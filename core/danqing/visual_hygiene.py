@@ -5590,8 +5590,9 @@ def audit_visual_bundle(
                             advisory_warnings_all.append(sh)
                         all_findings.append(sh)
 
-    # v5.0: Evaluate companion *.scene_graph.v1.json via declarative visual rule registry (0 orphan rules)
+    # v5.1.0: Evaluate companion *.scene_graph.v1.json via declarative visual rule registry (fail-closed on corrupt/tampered JSON)
     from .rules import evaluate_scene_graph, list_registered_visual_rules
+    from .scene_graph_v5 import verify_scene_graph_integrity
 
     _visual_rules_executed: set[str] = set(list_registered_visual_rules(stage="scene_graph"))
     _sg_paths_seen: set[Path] = set()
@@ -5614,9 +5615,36 @@ def audit_visual_bundle(
         _sg_paths_seen.add(rsg)
         try:
             sg_data = json.loads(sg_p.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, ValueError):
+        except (OSError, json.JSONDecodeError, ValueError) as exc:
+            all_findings.append({
+                "rule_code": "SCENE_GRAPH_CORRUPT_OR_INVALID",
+                "severity": "CRITICAL",
+                "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                "line": 1,
+                "file": sg_p.name,
+                "detail": f"Corrupted or unreadable scene_graph '{sg_p.name}': {exc}",
+            })
             continue
         if not isinstance(sg_data, dict):
+            all_findings.append({
+                "rule_code": "SCENE_GRAPH_CORRUPT_OR_INVALID",
+                "severity": "CRITICAL",
+                "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                "line": 1,
+                "file": sg_p.name,
+                "detail": f"Scene graph '{sg_p.name}' must be a JSON object.",
+            })
+            continue
+        sg_errs = verify_scene_graph_integrity(sg_data, require_art_keys=True)
+        if sg_errs:
+            all_findings.append({
+                "rule_code": "SCENE_GRAPH_INTEGRITY_FAILED",
+                "severity": "CRITICAL",
+                "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                "line": 1,
+                "file": sg_p.name,
+                "detail": f"Scene graph '{sg_p.name}' failed integrity check: {'; '.join(sg_errs)}",
+            })
             continue
         _sg_dicts_loaded.append(sg_data)
         sg_rep = evaluate_scene_graph(sg_data, file_name=str(sg_data.get("output_file") or sg_p.name))

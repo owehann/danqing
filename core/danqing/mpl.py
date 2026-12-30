@@ -2891,9 +2891,22 @@ def extract_figure_canvas_manifest(
                     if hasattr(lh, "get_facecolor"):
                         fc = lh.get_facecolor()
                         if hasattr(fc, "__len__") and len(fc) > 0:
-                            c_cand = fc[0] if hasattr(fc[0], "__len__") else fc
+                            fc0 = fc[0] if hasattr(fc[0], "__len__") else fc
+                            c_cand = fc0
+                            try:
+                                if len(fc0) >= 4 and float(fc0[3]) <= 1e-4 and hasattr(lh, "get_edgecolor"):
+                                    ec = lh.get_edgecolor()
+                                    if hasattr(ec, "__len__") and len(ec) > 0:
+                                        c_cand = ec[0] if hasattr(ec[0], "__len__") else ec
+                            except (TypeError, ValueError, IndexError):
+                                pass
+                        elif hasattr(lh, "get_edgecolor"):
+                            ec = lh.get_edgecolor()
+                            if hasattr(ec, "__len__") and len(ec) > 0:
+                                c_cand = ec[0] if hasattr(ec[0], "__len__") else ec
                     elif hasattr(lh, "get_markerfacecolor") and str(lh.get_marker() or "") not in ("", "None", "none", " "):
-                        c_cand = lh.get_markerfacecolor()
+                        mfc = lh.get_markerfacecolor()
+                        c_cand = lh.get_markeredgecolor() if str(mfc or "").lower() in ("none", "") else mfc
                     elif hasattr(lh, "get_color"):
                         c_cand = lh.get_color()
                 except Exception:
@@ -3648,6 +3661,7 @@ def savefig_verified(
     allow_p10_warnings: bool = False,
     typography_mode: str = "standard",
     bound_fact_ids: Sequence[str] | None = None,
+    fact_graph: Any = None,
     write_scene_graph: bool = True,
     **savefig_kwargs: Any,
 ) -> dict[str, Any]:
@@ -3671,6 +3685,7 @@ def savefig_verified(
     orig_dpi = float(fig.dpi)
     eval_dpi = savefig_kwargs.get("dpi")
     switched_dpi = False
+    scene_graph_obj: dict[str, Any] | None = None
     try:
         if isinstance(eval_dpi, (int, float)) and float(eval_dpi) > 0 and abs(float(eval_dpi) - orig_dpi) > 1e-6:
             fig.set_dpi(float(eval_dpi))
@@ -3690,6 +3705,16 @@ def savefig_verified(
             min_pad_px=min_pad_px,
             nomenclature_profile=nomenclature_profile,
             glossary=glossary,
+        )
+        # v5.1.0 [P0-1]: Extract live scene_graph.v1 BEFORE reverting fig DPI!
+        from .scene_graph_v5 import extract_scene_graph_v1
+
+        scene_graph_obj = extract_scene_graph_v1(
+            fig,
+            dpi=(float(eval_dpi) if isinstance(eval_dpi, (int, float)) and float(eval_dpi) > 0 else float(fig.dpi)),
+            target_width_in=target_width_in,
+            bound_fact_ids=bound_fact_ids,
+            output_file=out_p.name,
         )
     finally:
         if switched_dpi:
@@ -3790,27 +3815,82 @@ def savefig_verified(
             if high_nom:
                 blocking_errors.append(f"Nomenclature defect ({high_nom[0]['rule_code']}): {high_nom[0]['detail']}")
 
-    # v5.0 live Artist Tree -> scene_graph.v1 introspection & declarative rule evaluation
+    # v5.1.0 live Artist Tree -> scene_graph.v1 evaluation (already extracted before DPI revert)
     from .rules import evaluate_scene_graph
-    from .scene_graph_v5 import extract_scene_graph_v1, summarize_scene_graph
+    from .scene_graph_v5 import summarize_scene_graph
 
-    scene_graph_obj = extract_scene_graph_v1(
-        fig,
-        dpi=(float(eval_dpi) if isinstance(eval_dpi, (int, float)) and float(eval_dpi) > 0 else float(fig.dpi)),
-        target_width_in=target_width_in,
-        bound_fact_ids=bound_fact_ids,
-        output_file=out_p.name,
-    )
+    assert scene_graph_obj is not None
     sg_audit = evaluate_scene_graph(scene_graph_obj, file_name=out_p.name)
     manifest["scene_graph_v1"] = summarize_scene_graph(scene_graph_obj)
     manifest["scene_graph_findings"] = list(sg_audit.get("findings") or [])
     manifest["visual_rules_executed"] = list(sg_audit.get("rules_executed") or [])
-    if not allow_p10_warnings:
-        for sg_f in sg_audit.get("findings") or []:
-            if str(sg_f.get("severity") or "HIGH").upper() != "WARNING":
-                msg = f"{sg_f.get('rule_code')}: {sg_f.get('detail', '')}"
-                if msg not in blocking_errors:
-                    blocking_errors.append(msg)
+    # [P0-2]: NEVER let allow_p10_warnings silence TIER1 CRITICAL scene_graph errors (e.g. BOUND_FACT_UNPLOTTED)
+    for sg_f in sg_audit.get("findings") or []:
+        sg_sev = str(sg_f.get("severity") or "HIGH").upper()
+        sg_tier = str(sg_f.get("evidence_tier") or "TIER1_HARD_BLOCK_PROVEN")
+        is_crit_tier1 = (sg_sev == "CRITICAL" and sg_tier == "TIER1_HARD_BLOCK_PROVEN")
+        if is_crit_tier1 or (not allow_p10_warnings and sg_sev != "WARNING"):
+            msg = f"{sg_f.get('rule_code')}: {sg_f.get('detail', '')}"
+            if msg not in blocking_errors:
+                blocking_errors.append(msg)
+
+    # v5.1.0 render-time fact_graph cross-check when caller supplies fact_graph
+    if fact_graph is not None:
+        from collections.abc import Mapping as _Mapping
+
+        fg_data: Any
+        if isinstance(fact_graph, (str, Path)):
+            fg_p = Path(fact_graph).expanduser().resolve()
+            fg_data = json.loads(fg_p.read_text(encoding="utf-8"))
+        else:
+            fg_data = fact_graph
+        f_index = {
+            str(f.get("fact_id")).strip(): f
+            for f in (fg_data.get("facts") or [])
+            if isinstance(f, _Mapping) and f.get("fact_id")
+        }
+        fg_errors: list[dict[str, Any]] = []
+        non_sig = {"NS", "SUGGESTIVE_BH_010", "NULL_VERIFIED", "MANDATORY_NULL"}
+        for bfid in scene_graph_obj.get("bound_fact_ids") or []:
+            if bfid not in f_index:
+                fg_errors.append({"rule_code": "FACT_GRAPH_UNKNOWN_BOUND_ID", "severity": "CRITICAL", "fact_id": bfid, "detail": f"Bound fact_id {bfid!r} absent from fact_graph."})
+        for pm in scene_graph_obj.get("plotted_fact_markers") or []:
+            fid_m = str(pm.get("fact_id") or "").strip()
+            fact_m = f_index.get(fid_m)
+            if not fact_m:
+                continue
+            sig_m = str(fact_m.get("significance_call") or "").upper()
+            if sig_m in non_sig and bool(pm.get("filled")):
+                fg_errors.append({
+                    "rule_code": "FACT_SIGNIFICANCE_MARKER_MISMATCH",
+                    "severity": "CRITICAL",
+                    "fact_id": fid_m,
+                    "detail": f"Fact {fid_m!r} is {sig_m} in fact_graph but plotted with solid filled marker {pm.get('facecolor_hex')}.",
+                })
+            ci_lo = fact_m.get("ci_lo")
+            ci_hi = fact_m.get("ci_hi")
+            fval = fact_m.get("value")
+            if isinstance(ci_lo, (int, float)) and isinstance(ci_hi, (int, float)) and float(ci_lo) > float(ci_hi):
+                fg_errors.append({
+                    "rule_code": "FACT_CI_BOUNDS_INVERTED",
+                    "severity": "HIGH",
+                    "fact_id": fid_m,
+                    "detail": f"Fact {fid_m!r} has inverted CI bounds [{ci_lo}, {ci_hi}].",
+                })
+            elif isinstance(ci_lo, (int, float)) and isinstance(ci_hi, (int, float)) and isinstance(fval, (int, float)):
+                if not (float(ci_lo) - 1e-6 <= float(fval) <= float(ci_hi) + 1e-6):
+                    fg_errors.append({
+                        "rule_code": "FACT_VALUE_OUTSIDE_CI",
+                        "severity": "HIGH",
+                        "fact_id": fid_m,
+                        "detail": f"Fact {fid_m!r} value={fval} falls outside CI [{ci_lo}, {ci_hi}].",
+                    })
+        if fg_errors:
+            manifest["fact_graph_findings"] = fg_errors
+            for fe in fg_errors:
+                msg_f = f"{fe['rule_code']}: {fe['detail']}"
+                if msg_f not in blocking_errors:
+                    blocking_errors.append(msg_f)
 
     manifest["typography_mode"] = mode_key
     manifest["effective_font_floors_pt"] = {
@@ -3825,6 +3905,7 @@ def savefig_verified(
         raise ValueError("savefig_verified blocked invalid figure: " + "; ".join(blocking_errors))
 
     out_p.parent.mkdir(parents=True, exist_ok=True)
+    existed_before = out_p.exists()
     fig.savefig(out_p, **savefig_kwargs)
     if out_p.exists():
         if manifest.get("bold_ratio_observed") in (None, 0.0):
@@ -3843,22 +3924,48 @@ def savefig_verified(
                         manifest["bold_ratio_observed"] = round(float(v_ratio), 4)
                         manifest["bold_ratio_source"] = str(vb.get("source") or vc.suffix.lstrip("."))
                         break
+        # [P0-2]: Re-enforce bold_ratio_observed <= max_bold_ratio after PDF/SVG backfill!
+        bold_obs_post = manifest.get("bold_ratio_observed")
+        if (
+            bold_obs_post is not None
+            and int(manifest.get("text_artist_count", 0)) >= 5
+            and float(bold_obs_post) > float(max_bold_ratio) + 1e-6
+        ):
+            msg_br = f"BOLD_RATIO_OVERLOAD: bold_ratio={float(bold_obs_post):.2%} > {float(max_bold_ratio):.0%}"
+            if msg_br not in blocking_errors:
+                blocking_errors.append(msg_br)
+            manifest["strict_passed"] = False
+            manifest["blocking_errors"] = blocking_errors
+            if strict:
+                if not existed_before:
+                    try:
+                        out_p.unlink()
+                    except OSError:
+                        pass
+                raise ValueError("savefig_verified blocked invalid figure: " + "; ".join(blocking_errors))
+
+        out_sha = hashlib.sha256(out_p.read_bytes()).hexdigest()
         manifest["output_file"] = out_p.name
-        manifest["output_sha256"] = hashlib.sha256(out_p.read_bytes()).hexdigest()
-        scene_graph_obj["output_png_sha256"] = manifest["output_sha256"]
+        manifest["output_sha256"] = out_sha
+        # [P0-1]: Only set output_png_sha256 when suffix is .png!
+        scene_graph_obj["output_sha256"] = out_sha
+        scene_graph_obj["output_png_sha256"] = out_sha if out_p.suffix.lower() == ".png" else ""
         from .scene_graph_v5 import _canon_sha256 as _sg_sha256
 
         scene_graph_obj["scene_sha256"] = _sg_sha256(scene_graph_obj)
         manifest["scene_graph_v1"] = summarize_scene_graph(scene_graph_obj)
-        manifest["manifest_sha256"] = _canonical_manifest_sha256(manifest)
     if write_manifest:
         if write_scene_graph:
             sg_path = out_p.with_name(f"{out_p.stem}.scene_graph.v1.json")
             sg_path.write_text(json.dumps(scene_graph_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            # [P0-1]: Set scene_graph_path BEFORE computing canonical manifest_sha256!
             manifest["scene_graph_path"] = str(sg_path)
+        manifest["manifest_sha256"] = _canonical_manifest_sha256(manifest)
         manifest_path = Path(f"{out_p}.canvas.json")
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         manifest["manifest_path"] = str(manifest_path)
+    else:
+        manifest["manifest_sha256"] = _canonical_manifest_sha256(manifest)
     return manifest
 
 

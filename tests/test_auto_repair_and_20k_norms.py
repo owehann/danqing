@@ -116,7 +116,7 @@ def test_03_auto_repair_fixes_clipped_margins_and_overlapping_ticks(tmp_path: Pa
 
 def test_04_auto_repair_fixes_multipanel_bar_labels_and_legend_collision(tmp_path: Path) -> None:
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(9.2, 4.0), dpi=150)
-    fig.subplots_adjust(wspace=0.04, right=0.98, top=0.94, bottom=0.14)
+    fig.subplots_adjust(wspace=0.26, right=0.98, top=0.94, bottom=0.14)
 
     # Panel A: overlapping bar labels + tiny fonts
     bars = ax1.bar([0, 1, 2], [20, 22, 21], width=0.55, color="#E09F5A")

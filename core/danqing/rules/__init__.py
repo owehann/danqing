@@ -46,6 +46,7 @@ def load_all_visual_rule_modules() -> None:
     """Import all declarative visual rule modules so every rule is deterministically registered."""
     from . import art_direction_rules  # noqa: F401
     from . import cvd_rules  # noqa: F401
+    from . import geometry_physics_rules  # noqa: F401
     from . import hatch_colorbar_rules  # noqa: F401
     from . import legend_alignment_rules  # noqa: F401
     from . import scene_graph_rules  # noqa: F401

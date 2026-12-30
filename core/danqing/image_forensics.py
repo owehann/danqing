@@ -939,18 +939,22 @@ def _foreground_content_mask(rgb: np.ndarray, gray: np.ndarray) -> np.ndarray:
 
 
 def _strip_slide_footer_band(rgb: np.ndarray) -> np.ndarray:
-    """Strip native slide footer text and thin divider rules below a clear whitespace gap in the bottom 15%."""
+    """Strip a narrow native slide footer band in the bottom 7% (y >= 0.93*h) below the lowest clear whitespace gap.
+
+    Never blindly crops when no genuine whitespace gap separates a bottom footer band from main content.
+    """
     h = rgb.shape[0]
     if h < 100:
         return rgb
     gray = 0.2126 * rgb[..., 0].astype(np.float64) + 0.7152 * rgb[..., 1].astype(np.float64) + 0.0722 * rgb[..., 2].astype(np.float64)
     fg_mask = _foreground_content_mask(rgb, gray)
     row_has_ink = fg_mask.mean(axis=1) > 0.002
-    if not bool(row_has_ink[int(h * 0.92):].any()):
+    footer_zone_start = int(h * 0.93)
+    if not bool(row_has_ink[footer_zone_start:].any()):
         return rgb
-    # Find all whitespace gaps inside bottom 15% (y in [0.85*h, 0.98*h]) that lie above footer ink
-    y_start = int(h * 0.85)
-    y_end = int(h * 0.98)
+    # Find whitespace gaps above bottom footer ink inside [0.88*h, h)
+    y_start = int(h * 0.88)
+    y_end = h
     gaps: list[tuple[int, int]] = []  # (gap_len, gap_start_y)
     run_len = 0
     run_start = y_start
@@ -960,16 +964,16 @@ def _strip_slide_footer_band(rgb: np.ndarray) -> np.ndarray:
                 run_start = y
             run_len += 1
         else:
-            if run_len >= 8:
+            if run_len >= 8 and y >= footer_zone_start:
                 gaps.append((run_len, run_start))
             run_len = 0
     if not gaps:
-        return rgb[: int(h * 0.925)]
-    # Prefer the largest whitespace gap (separates main plate from divider line + footer text)
-    best_len, best_start = max(gaps, key=lambda item: (item[0], -item[1]))
-    if best_len >= 8:
-        return rgb[:best_start]
-    return rgb[: int(h * 0.925)]
+        return rgb
+    # Pick the LOWEST (bottom-most) gap immediately above the footer band (never max gap at 0.85*h)
+    _best_len, best_start = max(gaps, key=lambda item: (item[1], item[0]))
+    if best_start < int(h * 0.88):
+        return rgb
+    return rgb[:best_start]
 
 
 def _luminance_grad_mag(lum: np.ndarray) -> np.ndarray:
@@ -1045,18 +1049,21 @@ def _shift_invariant_ink_diff(
 
     struct_only_s = int((s_ink & ~p_tol).sum())
     struct_only_p = int((p_ink & ~s_tol).sum())
-    # v4.0.4 chromatic-swap sentinel: tighten erosion to iterations=3 AND exclude dilated
-    # high-luminance-gradient transition zones (|grad(Y)| > grad_thresh on EITHER plate or slide)
-    # so white/dark glyphs inside solid colored heatmap tiles or pills never trip AA chroma noise,
-    # while true flat solid-color interior hue/chroma swaps still fail closed.
+    # v5.1.0 chromatic-swap sentinel: iterations=1 + luminance ceiling 230.0 so thin colored lines
+    # and bright markers are inspected while dilated luminance-gradient edge zones suppress AA noise.
     chroma_swap_px = 0
-    shared_interior = binary_erosion(s_ink & p_ink, iterations=3)
+    chroma_ceiling = 230.0
+    chroma_ink_s = sg_c < chroma_ceiling
+    chroma_ink_p = pg_c < chroma_ceiling
+    shared_interior = binary_erosion(chroma_ink_s & chroma_ink_p, iterations=1)
     if shared_interior.any() and float(grad_thresh) > 0.0:
         g_p = _luminance_grad_mag(pg_c)
         g_s = _luminance_grad_mag(sg_c)
         aa_edge_zone = (g_p > float(grad_thresh)) | (g_s > float(grad_thresh))
-        if int(grad_dilate_px) > 0 and aa_edge_zone.any():
-            aa_edge_zone = binary_dilation(aa_edge_zone, iterations=int(grad_dilate_px))
+        # Use radius 1 inside already-eroded shared interior so 5-px thin lines stay auditable
+        eff_gd = min(1, int(grad_dilate_px)) if int(grad_dilate_px) > 0 else 0
+        if eff_gd > 0 and aa_edge_zone.any():
+            aa_edge_zone = binary_dilation(aa_edge_zone, iterations=eff_gd)
         shared_interior = shared_interior & ~aa_edge_zone
     if shared_interior.any():
         max_ch_diff = np.abs(sf - pres).max(axis=-1)
@@ -1279,6 +1286,22 @@ def verify_pptx_media_sync(
     resampled_matched_count = 0
     unmatched_count = 0
 
+    if not _plates_dirs:
+        if plates_dir is not None and isinstance(plates_dir, (str, Path)) and str(plates_dir).strip() != "":
+            findings.append({
+                "rule_code": "PLATES_DIR_NOT_FOUND",
+                "severity": "HIGH",
+                "file": str(plates_dir),
+                "detail": f"Specified plates_dir does not exist: {plates_dir}",
+            })
+        elif isinstance(plates_dir, (list, tuple, set)) and any(str(d or "").strip() for d in plates_dir):
+            findings.append({
+                "rule_code": "PLATES_DIR_NOT_FOUND",
+                "severity": "HIGH",
+                "file": str(list(plates_dir)),
+                "detail": f"None of the specified plates_dir entries exist: {list(plates_dir)}",
+            })
+
     try:
         with zipfile.ZipFile(pp, "r") as zf:
             names = set(zf.namelist())
@@ -1366,7 +1389,7 @@ def verify_pptx_media_sync(
                     matched_plates = list(local_sha_to_plates.get(sh) or [])
                     match_mode = "sha256" if matched_plates else "none"
                     resample_diff_px: int | None = None
-                    if plates_dir is not None:
+                    if _plates_dirs:
                         if not matched_plates:
                             fb_plate, fb_diff = _pixel_fallback_match(media_bytes[mpath])
                             if fb_plate is not None:
@@ -1487,6 +1510,7 @@ def verify_slides_sync(
     max_chroma_swap_px: int = 25,
     grad_thresh: float = 20.0,
     grad_dilate_px: int = 2,
+    skip_footer_strip: bool = False,
     serial: bool = False,
     max_workers: int | None = None,
 ) -> dict[str, Any]:
@@ -1599,6 +1623,27 @@ def verify_slides_sync(
                     roi_crop = roi_crop[2:-2, 2:-2]
                 s_rgb = roi_crop
                 used_pptx_roi = True
+        # Auto-skip footer stripping on full-canvas bare thumbnails matching the plate's aspect & vertical ink span
+        eff_skip_footer = bool(skip_footer_strip or used_pptx_roi)
+        if not eff_skip_footer:
+            sh_i, sw_i = s_rgb.shape[:2]
+            ph_i, pw_i = p_rgb.shape[:2]
+            s_ar = sw_i / max(1.0, float(sh_i))
+            p_ar = pw_i / max(1.0, float(ph_i))
+            if abs(s_ar - p_ar) / max(p_ar, 1e-6) <= 0.02:
+                s_gr = 0.2126 * s_rgb[..., 0].astype(np.float64) + 0.7152 * s_rgb[..., 1].astype(np.float64) + 0.0722 * s_rgb[..., 2].astype(np.float64)
+                p_gr = 0.2126 * p_rgb[..., 0].astype(np.float64) + 0.7152 * p_rgb[..., 1].astype(np.float64) + 0.0722 * p_rgb[..., 2].astype(np.float64)
+                s_fg = _foreground_content_mask(s_rgb, s_gr)
+                p_fg = _foreground_content_mask(p_rgb, p_gr)
+                sy_i = np.where(s_fg.any(axis=1))[0]
+                py_i = np.where(p_fg.any(axis=1))[0]
+                if len(sy_i) > 0 and len(py_i) > 0:
+                    s_bot = float(sy_i[-1]) / max(1.0, float(sh_i - 1))
+                    p_bot = float(py_i[-1]) / max(1.0, float(ph_i - 1))
+                    s_top = float(sy_i[0]) / max(1.0, float(sh_i - 1))
+                    p_top = float(py_i[0]) / max(1.0, float(ph_i - 1))
+                    if abs(s_bot - p_bot) <= 0.03 and abs(s_top - p_top) <= 0.03:
+                        eff_skip_footer = True
         res = _shift_invariant_ink_diff(
             s_rgb,
             p_rgb,
@@ -1607,7 +1652,7 @@ def verify_slides_sync(
             dilate_px=dilate_px,
             grad_thresh=grad_thresh,
             grad_dilate_px=grad_dilate_px,
-            skip_footer_strip=used_pptx_roi,
+            skip_footer_strip=eff_skip_footer,
         )
         rec = {
             "slide_num": sn_int,

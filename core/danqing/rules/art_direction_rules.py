@@ -282,6 +282,9 @@ def audit_deck_diversity(figures_dir: str | Path) -> Dict[str, Any]:
     seen_paths: set[Path] = set()
     scene_graphs: List[Dict[str, Any]] = []
     scene_files: List[str] = []
+    findings: List[Dict[str, Any]] = []
+    from ..scene_graph_v5 import verify_scene_graph_integrity
+
     for d in dirs:
         if not d.is_dir():
             continue
@@ -292,14 +295,41 @@ def audit_deck_diversity(figures_dir: str | Path) -> Dict[str, Any]:
             seen_paths.add(rp)
             try:
                 data = json.loads(sg_p.read_text(encoding="utf-8"))
-            except (OSError, json.JSONDecodeError, ValueError):
+            except (OSError, json.JSONDecodeError, ValueError) as exc:
+                findings.append({
+                    "rule_code": "SCENE_GRAPH_CORRUPT_OR_INVALID",
+                    "severity": "CRITICAL",
+                    "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                    "line": 1,
+                    "file": sg_p.name,
+                    "detail": f"Corrupted or unreadable scene_graph '{sg_p.name}': {exc}",
+                })
                 continue
-            if isinstance(data, dict):
-                data.setdefault("output_file", sg_p.name)
-                scene_graphs.append(data)
-                scene_files.append(sg_p.name)
+            if not isinstance(data, dict):
+                findings.append({
+                    "rule_code": "SCENE_GRAPH_CORRUPT_OR_INVALID",
+                    "severity": "CRITICAL",
+                    "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                    "line": 1,
+                    "file": sg_p.name,
+                    "detail": f"Scene graph '{sg_p.name}' must be a JSON object.",
+                })
+                continue
+            sg_errs = verify_scene_graph_integrity(data, require_art_keys=True)
+            if sg_errs:
+                findings.append({
+                    "rule_code": "SCENE_GRAPH_INTEGRITY_FAILED",
+                    "severity": "CRITICAL",
+                    "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                    "line": 1,
+                    "file": sg_p.name,
+                    "detail": f"Scene graph '{sg_p.name}' failed integrity check: {'; '.join(sg_errs)}",
+                })
+                continue
+            data.setdefault("output_file", sg_p.name)
+            scene_graphs.append(data)
+            scene_files.append(sg_p.name)
 
-    findings: List[Dict[str, Any]] = []
     rules_executed: set[str] = set()
 
     # 1. Per-plate art-direction checks (TEXT_BOX_MASQUERADING_AS_PANEL, OVERDENSE_MICRO_GLYPH_TABLE, etc.)

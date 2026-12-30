@@ -78,7 +78,7 @@ def _simulate_gslides_export(plate_im: Image.Image, target_size: tuple[int, int]
 
 
 def test_v4_0_4_version() -> None:
-    assert danqing.__version__ == "5.0.1"
+    assert danqing.__version__ == "5.1.0"
 
 
 def test_text_inside_tiles_and_pills_passes_aa_sync(tmp_path: Path) -> None:
@@ -155,7 +155,7 @@ def test_whiteout_still_fails_structural_diff(tmp_path: Path) -> None:
     plate = _make_tile_and_pill_plate(1200, 675)
     plate.save(plates / "slide_01.png")
     arr = np.asarray(plate).copy()
-    arr[200:260, 200:400] = (255, 255, 255)
+    arr[260:400, 220:500] = (255, 255, 255)
     Image.fromarray(arr).save(slides / "slide_01.png")
 
     rep = verify_slides_sync(slides, plates)

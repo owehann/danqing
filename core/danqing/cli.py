@@ -38,7 +38,7 @@ from .visual_hygiene import audit_visual_bundle
 from .visual_kb import load_domain_knowledge_context
 from .vlm_forensics import audit_vlm_bundle
 
-DANQING_VERSION = "5.0.1"
+DANQING_VERSION = "5.1.0"
 DANQING_SUPPORTED_SCHEMAS = (
     "triad.envelope.v1",
     "triad.finding.v1",
@@ -276,6 +276,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_sync.add_argument("--max-chroma-swap-px", type=int, default=25, dest="max_chroma_swap_px", help="Maximum allowed eroded interior chroma-swap pixels (default: 25)")
     p_sync.add_argument("--grad-thresh", type=float, default=20.0, dest="grad_thresh", help="Luminance gradient threshold excluding text-to-tile AA halos from chroma check (default: 20.0; 0 disables)")
     p_sync.add_argument("--grad-dilate-px", type=int, default=2, dest="grad_dilate_px", help="Dilation radius in px around high-luminance-gradient transitions (default: 2)")
+    p_sync.add_argument("--skip-footer-strip", action="store_true", dest="skip_footer_strip", help="Compare full-canvas slide thumbnails directly without footer-band stripping")
     p_sync.add_argument("-o", "--output", default="", dest="output_path", help="Optional JSON report destination path")
     p_sync.add_argument("--emit-defect-tickets", default="", dest="emit_defect_tickets", help="Write Contract E suite.defect_ticket.v1.1 JSON")
     p_sync.add_argument("--serial", action="store_true", help="Disable parallel slide sync comparison (debug mode)")
@@ -737,6 +738,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             max_chroma_swap_px=int(ns.max_chroma_swap_px),
             grad_thresh=float(ns.grad_thresh),
             grad_dilate_px=int(ns.grad_dilate_px),
+            skip_footer_strip=bool(getattr(ns, "skip_footer_strip", False)),
             serial=bool(ns.serial),
             max_workers=(int(ns.workers) if int(ns.workers) > 0 else None),
         )
