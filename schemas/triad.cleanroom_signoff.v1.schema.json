@@ -1,0 +1,42 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://triad-spec.local/schemas/triad.cleanroom_signoff.v1.schema.json",
+  "title": "Triad Stateless Clean-Room Tribunal Sign-Off v1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "contract_version",
+    "run_id",
+    "generated_at_utc",
+    "history_turns",
+    "parent_swarm_id",
+    "author_session_fp",
+    "reviewer_session_fp",
+    "clean_room_verified",
+    "seats",
+    "model_diversity_audit",
+    "falsification_receipt_sha256",
+    "verdict",
+    "signoff_sha256"
+  ],
+  "properties": {
+    "schema_version": { "const": "triad.cleanroom_signoff.v1" },
+    "contract_version": { "type": "string", "pattern": "^[45]\\.[0-9]+\\.[0-9]+$" },
+    "run_id": { "type": "string", "minLength": 1 },
+    "generated_at_utc": { "type": "string", "minLength": 10 },
+    "history_turns": { "const": 0 },
+    "parent_swarm_id": { "type": "null" },
+    "author_session_fp": { "type": "string", "minLength": 6 },
+    "reviewer_session_fp": { "type": "string", "minLength": 6 },
+    "clean_room_verified": { "type": "boolean" },
+    "disclosure_note": { "type": "string" },
+    "seats": { "type": "array", "items": { "type": "object" } },
+    "model_diversity_audit": { "type": "object" },
+    "falsification_receipt_path": { "type": "string" },
+    "falsification_receipt_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "verdict": { "type": "string", "enum": ["CLEANROOM-SIGNED-OFF", "CLEANROOM-REJECTED"] },
+    "blocking_reasons": { "type": "array", "items": { "type": "string" } },
+    "signoff_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  },
+  "additionalProperties": true
+}

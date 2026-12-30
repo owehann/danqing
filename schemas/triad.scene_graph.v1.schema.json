@@ -1,0 +1,181 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://triad-spec.local/schemas/triad.scene_graph.v1.schema.json",
+  "title": "Danqing Live Artist Scene Graph v1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "producer",
+    "figure_size_in",
+    "dpi",
+    "bound_fact_ids",
+    "plotted_fact_ids",
+    "semantic_palette_hexes",
+    "axes",
+    "scene_sha256"
+  ],
+  "properties": {
+    "schema_version": { "const": "triad.scene_graph.v1" },
+    "producer": { "const": "danqing" },
+    "contract_version": { "type": "string", "pattern": "^[45]\\.[0-9]+\\.[0-9]+$" },
+    "output_png_sha256": { "type": "string" },
+    "figure_size_in": {
+      "type": "array",
+      "items": { "type": "number", "exclusiveMinimum": 0 },
+      "minItems": 2,
+      "maxItems": 2
+    },
+    "dpi": { "type": "number", "exclusiveMinimum": 0 },
+    "bound_fact_ids": { "type": "array", "items": { "type": "string" } },
+    "plotted_fact_ids": { "type": "array", "items": { "type": "string" } },
+    "plotted_fact_markers": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["fact_id", "filled"],
+        "properties": {
+          "fact_id": { "type": "string" },
+          "filled": { "type": "boolean" },
+          "marker": { "type": "string" },
+          "facecolor_hex": { "type": "string" },
+          "edgecolor_hex": { "type": "string" }
+        }
+      }
+    },
+    "semantic_palette_hexes": { "type": "array", "items": { "type": "string" } },
+    "axes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "axes_index",
+          "axes_bbox_pt",
+          "hatched_patches",
+          "scalar_mappables",
+          "legend_handles",
+          "data_artist_styles",
+          "text_nodes",
+          "row_centers",
+          "spine_clearances"
+        ],
+        "properties": {
+          "axes_index": { "type": "integer", "minimum": 0 },
+          "title": { "type": "string" },
+          "axes_bbox_pt": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+          "hatched_patches": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["facecolor_hex", "edgecolor_hex", "hatch", "deltaE_oklab"],
+              "properties": {
+                "facecolor_hex": { "type": "string" },
+                "edgecolor_hex": { "type": "string" },
+                "hatch": { "type": "string" },
+                "deltaE_oklab": { "type": "number", "minimum": 0 },
+                "label": { "type": "string" }
+              }
+            }
+          },
+          "scalar_mappables": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["vmin", "vmax", "data_min", "data_max", "clipped_low", "clipped_high", "has_colorbar", "colorbar_extend"],
+              "properties": {
+                "artist_type": { "type": "string" },
+                "vmin": { "type": ["number", "null"] },
+                "vmax": { "type": ["number", "null"] },
+                "data_min": { "type": ["number", "null"] },
+                "data_max": { "type": ["number", "null"] },
+                "clipped_low": { "type": "boolean" },
+                "clipped_high": { "type": "boolean" },
+                "has_colorbar": { "type": "boolean" },
+                "colorbar_extend": { "type": "string" },
+                "norm_type": { "type": "string" }
+              }
+            }
+          },
+          "legend_handles": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["label", "marker", "facecolor_hex", "edgecolor_hex", "hatch"],
+              "properties": {
+                "label": { "type": "string" },
+                "marker": { "type": "string" },
+                "facecolor_hex": { "type": "string" },
+                "edgecolor_hex": { "type": "string" },
+                "hatch": { "type": "string" }
+              }
+            }
+          },
+          "data_artist_styles": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["label", "marker", "facecolor_hex", "edgecolor_hex", "hatch"],
+              "properties": {
+                "label": { "type": "string" },
+                "marker": { "type": "string" },
+                "facecolor_hex": { "type": "string" },
+                "edgecolor_hex": { "type": "string" },
+                "hatch": { "type": "string" },
+                "n_points": { "type": "integer", "minimum": 0 }
+              }
+            }
+          },
+          "text_nodes": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["text", "x_pt", "y_pt", "bbox_pt", "eff_font_pt", "weight", "bg_hex"],
+              "properties": {
+                "role": { "type": "string" },
+                "text": { "type": "string" },
+                "x_pt": { "type": "number" },
+                "y_pt": { "type": "number" },
+                "y_center_data": { "type": ["number", "null"] },
+                "y_center_pt": { "type": ["number", "null"] },
+                "bbox_pt": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+                "eff_font_pt": { "type": "number" },
+                "weight": { "type": "string" },
+                "bg_hex": { "type": "string" }
+              }
+            }
+          },
+          "row_centers": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["row_index", "label", "data_y_center", "data_y_pt", "label_y_pt", "drift_pt"],
+              "properties": {
+                "row_index": { "type": "integer" },
+                "label": { "type": "string" },
+                "data_y_center": { "type": ["number", "null"] },
+                "data_y_pt": { "type": "number" },
+                "label_y_pt": { "type": "number" },
+                "drift_pt": { "type": "number" }
+              }
+            }
+          },
+          "spine_clearances": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["side", "min_clearance_pt", "marker_radius_pt", "bisected"],
+              "properties": {
+                "side": { "type": "string", "enum": ["left", "right", "top", "bottom"] },
+                "min_clearance_pt": { "type": "number" },
+                "marker_radius_pt": { "type": "number" },
+                "bisected": { "type": "boolean" },
+                "point_index": { "type": ["integer", "null"] }
+              }
+            }
+          }
+        }
+      }
+    },
+    "scene_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  },
+  "additionalProperties": true
+}

@@ -24,11 +24,11 @@ import ast
 
 
 def test_version_370() -> None:
-    assert danqing.__version__ == "4.2.0"
+    assert danqing.__version__ == "5.0.0"
     repo = Path(__file__).resolve().parent.parent
-    assert json.loads((repo / "plugin.json").read_text(encoding="utf-8"))["version"] == "4.2.0"
-    assert 'version = "4.2.0"' in (repo / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version: "4.2.0"' in (repo / "CITATION.cff").read_text(encoding="utf-8")
+    assert json.loads((repo / "plugin.json").read_text(encoding="utf-8"))["version"] == "5.0.0"
+    assert 'version = "5.0.0"' in (repo / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version: "5.0.0"' in (repo / "CITATION.cff").read_text(encoding="utf-8")
 
 
 def test_tfp03_commented_tsv_and_df_binding_no_fp(tmp_path: Path) -> None:

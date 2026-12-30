@@ -5590,6 +5590,41 @@ def audit_visual_bundle(
                             advisory_warnings_all.append(sh)
                         all_findings.append(sh)
 
+    # v5.0: Evaluate companion *.scene_graph.v1.json via declarative visual rule registry (0 orphan rules)
+    from .rules import evaluate_scene_graph, list_registered_visual_rules
+
+    _visual_rules_executed: set[str] = set(list_registered_visual_rules(stage="scene_graph"))
+    _sg_paths_seen: set[Path] = set()
+    _sg_candidates: list[Path] = []
+    if _fdirs_audit:
+        for fd in _fdirs_audit:
+            if fd.is_dir():
+                _sg_candidates.extend(sorted(fd.rglob("*.scene_graph.v1.json")))
+    for img_raw in images:
+        ip = Path(img_raw)
+        cand_sg = ip.with_name(f"{ip.stem}.scene_graph.v1.json")
+        if cand_sg.is_file():
+            _sg_candidates.append(cand_sg)
+    scene_graph_audits: list[dict[str, Any]] = []
+    for sg_p in _sg_candidates:
+        rsg = sg_p.resolve()
+        if rsg in _sg_paths_seen or not sg_p.is_file():
+            continue
+        _sg_paths_seen.add(rsg)
+        try:
+            sg_data = json.loads(sg_p.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError, ValueError):
+            continue
+        if not isinstance(sg_data, dict):
+            continue
+        sg_rep = evaluate_scene_graph(sg_data, file_name=str(sg_data.get("output_file") or sg_p.name))
+        _visual_rules_executed.update(sg_rep.get("rules_executed") or [])
+        scene_graph_audits.append({"file": sg_p.name, **sg_rep})
+        for sg_f in sg_rep.get("findings") or []:
+            if str(sg_f.get("severity") or "").upper() == "WARNING":
+                advisory_warnings_all.append(sg_f)
+            all_findings.append(sg_f)
+
     blocking_findings = [
         f for f in all_findings if str(f.get("severity") or "HIGH").upper() != "WARNING"
     ]
@@ -5604,6 +5639,8 @@ def audit_visual_bundle(
         "raster_margin_checks": margin_reports,
         "danqing_recipe_whitelist": recipe_wl,
         "panel_alignment_audits": alignment_reports,
+        "scene_graph_audits": scene_graph_audits,
+        "visual_rules_executed": sorted(_visual_rules_executed),
         "warning_count": len(advisory_warnings_all),
         "advisory_warnings": advisory_warnings_all,
         "total_findings": len(all_findings),

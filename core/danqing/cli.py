@@ -29,6 +29,7 @@ from .triad_contract import (
     TRIAD_PPTX_MEDIA_SYNC_SCHEMA,
     TRIAD_SEAT_RECEIPT_V2_SCHEMA,
     TRIAD_SEAT_RECEIPT_V3_SCHEMA,
+    build_capabilities_payload,
     build_envelope,
     contract_version_payload,
     write_contract_out,
@@ -37,7 +38,7 @@ from .visual_hygiene import audit_visual_bundle
 from .visual_kb import load_domain_knowledge_context
 from .vlm_forensics import audit_vlm_bundle
 
-DANQING_VERSION = "4.2.0"
+DANQING_VERSION = "5.0.0"
 DANQING_SUPPORTED_SCHEMAS = (
     "triad.envelope.v1",
     "triad.finding.v1",
@@ -82,7 +83,13 @@ def _build_parser() -> argparse.ArgumentParser:
         "--contract-version",
         action="store_true",
         dest="contract_version",
-        help="Print Triad v4.0.0 contract handshake JSON and exit",
+        help="Print Triad v4/v5 contract handshake JSON and exit",
+    )
+    parser.add_argument(
+        "--capabilities-json",
+        action="store_true",
+        dest="capabilities_json",
+        help="Print live registered CLI capabilities JSON and exit",
     )
     sub = parser.add_subparsers(dest="command", required=False)
 
@@ -343,11 +350,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = _build_parser()
     ns = parser.parse_args(argv)
 
+    if getattr(ns, "capabilities_json", False):
+        print(
+            json.dumps(
+                build_capabilities_payload("danqing", DANQING_VERSION, parser, DANQING_SUPPORTED_SCHEMAS),
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 0
     if getattr(ns, "contract_version", False):
         print(json.dumps(contract_version_payload("danqing", DANQING_VERSION, DANQING_SUPPORTED_SCHEMAS), ensure_ascii=False, indent=2))
         return 0
     if not ns.command:
-        parser.error("a subcommand is required unless --version or --contract-version is given")
+        parser.error("a subcommand is required unless --version, --contract-version, or --capabilities-json is given")
 
     if ns.command == "verify-cert":
         report = verify_fidelity_certificate(

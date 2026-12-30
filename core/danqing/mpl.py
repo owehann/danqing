@@ -3647,6 +3647,8 @@ def savefig_verified(
     allow_axis_clipping: bool = False,
     allow_p10_warnings: bool = False,
     typography_mode: str = "standard",
+    bound_fact_ids: Sequence[str] | None = None,
+    write_scene_graph: bool = True,
     **savefig_kwargs: Any,
 ) -> dict[str, Any]:
     """Audit live Matplotlib canvas before saving; optionally auto-repair layout & emit `<out>.canvas.json`.
@@ -3788,6 +3790,28 @@ def savefig_verified(
             if high_nom:
                 blocking_errors.append(f"Nomenclature defect ({high_nom[0]['rule_code']}): {high_nom[0]['detail']}")
 
+    # v5.0 live Artist Tree -> scene_graph.v1 introspection & declarative rule evaluation
+    from .rules import evaluate_scene_graph
+    from .scene_graph_v5 import extract_scene_graph_v1, summarize_scene_graph
+
+    scene_graph_obj = extract_scene_graph_v1(
+        fig,
+        dpi=(float(eval_dpi) if isinstance(eval_dpi, (int, float)) and float(eval_dpi) > 0 else float(fig.dpi)),
+        target_width_in=target_width_in,
+        bound_fact_ids=bound_fact_ids,
+        output_file=out_p.name,
+    )
+    sg_audit = evaluate_scene_graph(scene_graph_obj, file_name=out_p.name)
+    manifest["scene_graph_v1"] = summarize_scene_graph(scene_graph_obj)
+    manifest["scene_graph_findings"] = list(sg_audit.get("findings") or [])
+    manifest["visual_rules_executed"] = list(sg_audit.get("rules_executed") or [])
+    if not allow_p10_warnings:
+        for sg_f in sg_audit.get("findings") or []:
+            if str(sg_f.get("severity") or "HIGH").upper() != "WARNING":
+                msg = f"{sg_f.get('rule_code')}: {sg_f.get('detail', '')}"
+                if msg not in blocking_errors:
+                    blocking_errors.append(msg)
+
     manifest["typography_mode"] = mode_key
     manifest["effective_font_floors_pt"] = {
         "min": float(min_eff_pt),
@@ -3821,8 +3845,17 @@ def savefig_verified(
                         break
         manifest["output_file"] = out_p.name
         manifest["output_sha256"] = hashlib.sha256(out_p.read_bytes()).hexdigest()
+        scene_graph_obj["output_png_sha256"] = manifest["output_sha256"]
+        from .scene_graph_v5 import _canon_sha256 as _sg_sha256
+
+        scene_graph_obj["scene_sha256"] = _sg_sha256(scene_graph_obj)
+        manifest["scene_graph_v1"] = summarize_scene_graph(scene_graph_obj)
         manifest["manifest_sha256"] = _canonical_manifest_sha256(manifest)
     if write_manifest:
+        if write_scene_graph:
+            sg_path = out_p.with_name(f"{out_p.stem}.scene_graph.v1.json")
+            sg_path.write_text(json.dumps(scene_graph_obj, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            manifest["scene_graph_path"] = str(sg_path)
         manifest_path = Path(f"{out_p}.canvas.json")
         manifest_path.write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         manifest["manifest_path"] = str(manifest_path)

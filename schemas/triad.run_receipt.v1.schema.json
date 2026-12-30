@@ -1,0 +1,104 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://triad-spec.local/schemas/triad.run_receipt.v1.schema.json",
+  "title": "Gewu Runtime Statistical & QC Receipt v1",
+  "type": "object",
+  "required": [
+    "schema_version",
+    "producer",
+    "script_path",
+    "generated_at_utc",
+    "models",
+    "bh_families",
+    "normalization_features",
+    "qc_filters",
+    "declared_families",
+    "receipt_sha256"
+  ],
+  "properties": {
+    "schema_version": { "const": "triad.run_receipt.v1" },
+    "producer": { "type": "string", "enum": ["gewu", "python_emitter", "r_emitter"] },
+    "contract_version": { "type": "string", "pattern": "^[45]\\.[0-9]+\\.[0-9]+$" },
+    "script_path": { "type": "string", "minLength": 1 },
+    "generated_at_utc": { "type": "string", "minLength": 10 },
+    "models": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["model_id", "model_class", "test_method"],
+        "properties": {
+          "model_id": { "type": "string" },
+          "model_class": { "type": "string" },
+          "test_method": { "type": "string" },
+          "multi_model_loglik_subtracted": { "type": "boolean" },
+          "penalized": { "type": "boolean" }
+        }
+      }
+    },
+    "bh_families": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["family_id", "n_total", "n_unique_keys", "n_non_ok"],
+        "properties": {
+          "family_id": { "type": "string" },
+          "n_total": { "type": "integer", "minimum": 0 },
+          "n_unique_keys": { "type": "integer", "minimum": 0 },
+          "n_non_ok": { "type": "integer", "minimum": 0 },
+          "non_ok_statuses": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    },
+    "normalization_features": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["matrix_id", "feature_names"],
+        "properties": {
+          "matrix_id": { "type": "string" },
+          "feature_names": { "type": "array", "items": { "type": "string" } },
+          "modality": { "type": "string" }
+        }
+      }
+    },
+    "qc_filters": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["filter_id", "libraries"],
+        "properties": {
+          "filter_id": { "type": "string" },
+          "metric": { "type": "string" },
+          "libraries": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "required": ["library_id", "dropped", "cap", "max_observed"],
+              "properties": {
+                "library_id": { "type": "string" },
+                "dropped": { "type": "integer", "minimum": 0 },
+                "n_total": { "type": "integer", "minimum": 0 },
+                "cap": { "type": ["number", "null"] },
+                "max_observed": { "type": ["number", "null"] }
+              }
+            }
+          }
+        }
+      }
+    },
+    "declared_families": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["family_id", "n_run"],
+        "properties": {
+          "family_id": { "type": "string" },
+          "n_run": { "type": "integer", "minimum": 0 },
+          "not_run_reason": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "receipt_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+  },
+  "additionalProperties": true
+}

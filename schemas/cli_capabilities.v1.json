@@ -1,0 +1,40 @@
+{
+  "schema_version": "triad.cli_capabilities.v1",
+  "contract_version": "5.0.0",
+  "supported_contract_versions": ["4.0.0", "5.0.0"],
+  "plugins": {
+    "gewu": {
+      "required_flags": ["--contract-version", "--capabilities-json"],
+      "cross_plugin_subcommands": {
+        "audit-code": ["--serial", "--output"],
+        "audit-tables": ["--serial", "--output"],
+        "freeze": ["--mode", "--serial"],
+        "verify-evidence-binding": ["--bundle", "--output"],
+        "audit-run-receipt": ["--json"],
+        "compile-fact-graph": ["--output"],
+        "council-signoff": ["--clean-room", "--output"]
+      }
+    },
+    "danqing": {
+      "required_flags": ["--contract-version", "--capabilities-json"],
+      "cross_plugin_subcommands": {
+        "verify-cert": ["--json"],
+        "audit-visual": ["--scripts", "--no-fail-on-anomaly"],
+        "verify-slides-sync": ["--slides-dir", "--plates-dir", "--json"],
+        "verify-pptx-media": ["--json"],
+        "scan-slide-sentinels": ["--project-dir", "--json"],
+        "council-visual-check": []
+      }
+    },
+    "wenshu": {
+      "required_flags": ["--contract-version", "--capabilities-json"],
+      "cross_plugin_subcommands": {
+        "audit-deck": ["--fact-graph"],
+        "audit-bib": ["--bib", "--figures-dir"],
+        "council-triangle-check": ["--notes-file"],
+        "compile-facts": ["--fact-graph"],
+        "ship-gate": ["--require-cleanroom-signoff"]
+      }
+    }
+  }
+}

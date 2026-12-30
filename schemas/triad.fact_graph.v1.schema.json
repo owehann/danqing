@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://triad-spec.local/schemas/triad.fact_graph.v1.schema.json",
+  "title": "Triad Typed Fact Graph v1",
+  "type": "object",
+  "required": ["schema_version", "contract_version", "generated_at_utc", "facts", "graph_sha256"],
+  "properties": {
+    "schema_version": { "const": "triad.fact_graph.v1" },
+    "contract_version": { "type": "string", "pattern": "^[45]\\.[0-9]+\\.[0-9]+$" },
+    "generated_at_utc": { "type": "string", "minLength": 10 },
+    "source_ledgers": { "type": "array", "items": { "type": "string" } },
+    "run_receipt_sha256": { "type": "string" },
+    "graph_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" },
+    "facts": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": [
+          "fact_id",
+          "entity",
+          "compartment",
+          "cohort",
+          "regimen",
+          "metric",
+          "value",
+          "significance_call",
+          "source_tsv",
+          "row_sha256"
+        ],
+        "properties": {
+          "fact_id": { "type": "string", "minLength": 1 },
+          "entity": { "type": "string", "minLength": 1 },
+          "compartment": { "type": "string", "minLength": 1 },
+          "cohort": { "type": "string", "minLength": 1 },
+          "regimen": { "type": "string", "minLength": 1 },
+          "metric": { "type": "string", "minLength": 1 },
+          "value": { "type": ["number", "string", "null"] },
+          "p_raw": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+          "q_bh": { "type": ["number", "null"], "minimum": 0.0, "maximum": 1.0 },
+          "bh_family_id": { "type": ["string", "null"] },
+          "unit_of_inference": { "type": "string" },
+          "tolerance": { "type": "number", "minimum": 0.0 },
+          "significance_call": {
+            "type": "string",
+            "enum": [
+              "SIGNIFICANT_BH_005",
+              "SUGGESTIVE_BH_010",
+              "NS",
+              "DESCRIPTIVE",
+              "NULL_VERIFIED",
+              "NOT_EVALUABLE"
+            ]
+          },
+          "expected_direction": { "type": "string", "enum": ["positive", "negative", "neutral", "unspecified"] },
+          "notes": { "type": "string" },
+          "source_tsv": { "type": "string", "minLength": 1 },
+          "row_sha256": { "type": "string", "pattern": "^[0-9a-f]{64}$" }
+        },
+        "additionalProperties": true
+      }
+    }
+  },
+  "additionalProperties": true
+}
