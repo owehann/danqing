@@ -253,7 +253,22 @@ def _eff_artist_alpha(artist: Any, rgba_alpha: float) -> float:
     return float(rgba_alpha) * (float(raw_a) if raw_a is not None else 1.0)
 
 
-_LEADER_ROLE_TOKENS = frozenset({"leader", "leader_line", "callout_leader"})
+_LEADER_ROLE_TOKENS = frozenset({"leader", "leader_line", "callout_leader", "dq:callout_leader"})
+
+
+def _parse_dq_gid_role(artist: Any) -> Tuple[bool, str]:
+    """Honor Danqing v6.0.0 `dq:` gid prefixes emitted by `primitives_v6.py`."""
+    explicit_role = str(getattr(artist, "_danqing_role", "") or "").strip().lower()
+    gid_raw = str(getattr(artist, "get_gid", lambda: "")() or "").strip().lower()
+    gid_base = gid_raw.split(":", 2)[:2]
+    gid_prefix = ":".join(gid_base) if len(gid_base) == 2 and gid_base[0] == "dq" else gid_raw
+    if gid_prefix == "dq:callout_leader" or explicit_role in _LEADER_ROLE_TOKENS or gid_raw in _LEADER_ROLE_TOKENS:
+        return True, "leader"
+    if gid_prefix == "dq:transition_arrow" or explicit_role == "transition_arrow":
+        return False, "transition_arrow"
+    if gid_prefix == "dq:ci_whisker" or explicit_role in ("whisker", "whisker_cap"):
+        return False, "whisker"
+    return False, ""
 
 
 def _colorbar_lookup(fig: Any) -> Dict[int, str]:
@@ -859,6 +874,7 @@ def _extract_art_direction_for_ax(
     fancy_box_count = 0
     fancy_arrow_count = 0
     nonbar_rect_centers: List[Tuple[float, float]] = []
+    nonbar_rect_boxes: List[Tuple[float, float, float, float]] = []
     other_data_patches = 0
     for p in ax.patches:
         if id(p) in bar_patches or not p.get_visible():
@@ -893,6 +909,7 @@ def _extract_art_direction_for_ax(
                 yc = float(p.get_y()) + 0.5 * float(p.get_height())
                 if math.isfinite(xc) and math.isfinite(yc):
                     nonbar_rect_centers.append((round(xc, 4), round(yc, 4)))
+                    nonbar_rect_boxes.append((round(float(p.get_x()), 4), round(float(p.get_y()), 4), round(float(p.get_width()), 4), round(float(p.get_height()), 4)))
             except (TypeError, ValueError):
                 pass
             other_data_patches += 1
@@ -1164,7 +1181,21 @@ def _extract_art_direction_for_ax(
     uniq_sc_y = len({round(p[1], 3) for p in scatter_xy})
     uniq_rect_x = len({p[0] for p in nonbar_rect_centers})
     uniq_rect_y = len({p[1] for p in nonbar_rect_centers})
+    # [V7 P2-7 v6.0.0]: Detect common-bottom vertical bars & stacked bars BEFORE oncoprint/1-col heatmap!
+    _vbar_bottoms = [b[1] for b in nonbar_rect_boxes if b[3] > 1e-6 and b[2] > 1e-6]
+    _has_common_bottom_vbar = len(nonbar_rect_boxes) >= 2 and len({round(y0, 3) for y0 in _vbar_bottoms}) == 1 and len({round(b[0], 3) for b in nonbar_rect_boxes}) >= 2
+    _by_x_col: Dict[float, List[Tuple[float, float]]] = {}
+    for _bx, _by, _bw, _bh in nonbar_rect_boxes:
+        if _bw > 1e-6 and _bh > 1e-6:
+            _by_x_col.setdefault(round(_bx, 3), []).append((_by, _by + _bh))
+    _has_stacked_vbar = len(_by_x_col) >= 1 and any(
+        len(ys) >= 2 and all(abs(sorted(ys)[k][1] - sorted(ys)[k + 1][0]) <= 0.05 for k in range(len(ys) - 1))
+        for ys in _by_x_col.values()
+    )
+    if (not has_barv and not has_barh) and (_has_common_bottom_vbar or _has_stacked_vbar):
+        has_barv = True
     is_oncoprint = (not has_barv and not has_barh) and len(nonbar_rect_centers) >= 6 and uniq_rect_x >= 2 and uniq_rect_y >= 2
+    is_onecol_heatmap = (not has_barv and not has_barh) and len(nonbar_rect_centers) >= 2 and uniq_rect_x == 1 and uniq_rect_y >= 2
     def _is_numeric_tok(s: str) -> bool:
         try:
             float(s.replace("\u2212", "-"))
@@ -1192,7 +1223,7 @@ def _extract_art_direction_for_ax(
             chart_archetype = "schematic_or_diagram"
         else:
             chart_archetype = "text_or_table_only"
-    elif data_images > 0 or has_quadmesh or is_oncoprint or is_bubble_grid:
+    elif data_images > 0 or has_quadmesh or is_oncoprint or is_onecol_heatmap or is_bubble_grid:
         chart_archetype = "heatmap_or_bubble"
     elif has_barh:
         chart_archetype = "butterfly_or_diverging" if (barh_neg and barh_pos) else "horizontal_forest_or_lollipop"
@@ -2162,8 +2193,7 @@ def extract_scene_graph_v1(
                                 "color_hex": lc_hex_p,
                             })
                         # [N2 v5.4.0; V4 P0-2 v5.10.0]: Capture BOTH solid AND dashed/dotted unmarked 2-pt data whiskers (incl. Fine-Gray CI!) with zorder, linewidth & explicit role
-                        ln_role_tag = str(getattr(ln, "_danqing_role", "") or ln.get_gid() or "").strip().lower()
-                        ln_is_ldr = ln_role_tag in _LEADER_ROLE_TOKENS
+                        ln_is_ldr, ln_dq_role = _parse_dq_gid_role(ln)
                         ln_z = float(ln.get_zorder() or 0.0)
                         ln_lw_pt = float(ln.get_linewidth() or 0.0)
                         if mk in ("None", "none", "", " ") and ls_ln in ("-", "--", ":", "-.") and seg_len_ln >= 2.0 and span_frac_h < 0.75 and span_frac_v < 0.75 and eff_ln_a > 0.05:
@@ -2181,11 +2211,10 @@ def extract_scene_graph_v1(
                                 "zorder": round(ln_z, 2),
                                 "linewidth_pt": round(ln_lw_pt, 3),
                                 "is_leader": bool(ln_is_ldr),
-                                "role": "leader" if ln_is_ldr else "whisker",
+                                "role": "leader" if ln_is_ldr else (ln_dq_role or "whisker"),
                             })
                     elif not is_ref_line and ls_ln not in ("None", "none", "", " "):
-                        ln_role_tag = str(getattr(ln, "_danqing_role", "") or ln.get_gid() or "").strip().lower()
-                        ln_is_ldr = ln_role_tag in _LEADER_ROLE_TOKENS
+                        ln_is_ldr, ln_dq_role = _parse_dq_gid_role(ln)
                         leader_line_segments.append({
                             "p0_pt": [px0, py0],
                             "p1_pt": [px1, py1],
@@ -2194,7 +2223,7 @@ def extract_scene_graph_v1(
                             "alpha": round(eff_ln_a, 3),
                             "zorder": round(float(ln.get_zorder() or 0.0), 2),
                             "is_leader": bool(ln_is_ldr),
-                            "role": "leader" if ln_is_ldr else "connector",
+                            "role": "leader" if ln_is_ldr else (ln_dq_role or "connector"),
                         })
                 # Detect marginal rug ticks plotted via Line2D marker='|' or '_'
                 if mk in ("|", "_") and len(pts_pt_ln) >= 3:

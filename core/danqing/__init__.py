@@ -65,6 +65,16 @@ from .manuscript_matcher import build_visual_lexicon, validate_visual_lexicon
 from .math_svg import MathSvgBank, visual_equation_strip
 from .panel_alignment_v4 import audit_panel_alignment, extract_matplotlib_panel_boxes
 from .pdf_collision_forensics_v4 import audit_pdf_collisions, extract_pdf_text_untruncated
+from .primitives_v6 import (
+    GID_CALLOUT_LEADER,
+    GID_CI_WHISKER,
+    GID_HATCHED_PATCH,
+    GID_TRANSITION_ARROW,
+    draw_callout_leader,
+    draw_ci_whisker,
+    draw_hatched_patch,
+    draw_paired_transition,
+)
 from .render_probes_v350 import (
     build_live_sweep_contact_sheets,
     export_figure_spec_to_drawio,
@@ -98,12 +108,16 @@ from .style_engine import (
 from .image_forensics import render_1080p_slide_frame
 from .table_gates import run_table_gates
 
-__version__ = "5.12.0"
+__version__ = "6.0.0"
 
 __all__ = [
     "AESTHETIC_DIMENSIONS",
     "CELL_2026_TOKENS",
     "CUSTOM_STYLE_PROFILES",
+    "GID_CALLOUT_LEADER",
+    "GID_CI_WHISKER",
+    "GID_HATCHED_PATCH",
+    "GID_TRANSITION_ARROW",
     "STYLE_PROFILES",
     "ArtworkAestheticDNA",
     "CanvasAestheticMetrics",
@@ -132,6 +146,10 @@ __all__ = [
     "detailed_cell_svg",
     "diffusion_flow_card_svg",
     "dna_helix_svg",
+    "draw_callout_leader",
+    "draw_ci_whisker",
+    "draw_hatched_patch",
+    "draw_paired_transition",
     "evaluate_mimic_reproduction",
     "exon_domain_track_svg",
     "gnn_interactome_card_svg",

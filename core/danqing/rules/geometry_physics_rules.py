@@ -2044,11 +2044,25 @@ def check_phantom_clip_footnote_glyph(scene: Mapping[str, Any]) -> List[Dict[str
             def _hits_bound(val: float) -> bool:
                 return val <= lo_bound + 0.05 or val >= hi_bound - 0.05
 
+            # [P1-12 v6.0.0]: Check strictly on the clipped data axis (not categorical x-index matching a y-clip value!)
+            axis_roles = [str(tn.get("role") or "") for tn in (ax.get("text_nodes") or []) if lbl in str(tn.get("text") or "")]
+            if lbl == str(ax.get("xlabel") or "") or ("xlabel" in axis_roles and "ylabel" not in axis_roles):
+                clip_axis = "x"
+            elif lbl == str(ax.get("ylabel") or "") or ("ylabel" in axis_roles and "xlabel" not in axis_roles):
+                clip_axis = "y"
+            else:
+                clip_axis = "both"
+                m_ax_hint = re.search(r"(?:^|\b)(x|y)[\s_-]*(?:axis|val|limit|clip)", lbl, re.IGNORECASE)
+                if m_ax_hint:
+                    clip_axis = m_ax_hint.group(1).lower()
+
             reaches_bound = False
             for pt in ax.get("plotted_points") or []:
                 xd = pt.get("x_data")
                 yd = pt.get("y_data")
-                if (isinstance(xd, (int, float)) and _hits_bound(float(xd))) or (isinstance(yd, (int, float)) and _hits_bound(float(yd))):
+                hit_x = clip_axis in ("x", "both") and isinstance(xd, (int, float)) and _hits_bound(float(xd))
+                hit_y = clip_axis in ("y", "both") and isinstance(yd, (int, float)) and _hits_bound(float(yd))
+                if hit_x or hit_y:
                     reaches_bound = True
                     break
             if not reaches_bound:
@@ -2064,12 +2078,12 @@ def check_phantom_clip_footnote_glyph(scene: Mapping[str, Any]) -> List[Dict[str
                         for pk in ("p0_pt", "p1_pt"):
                             pv = ws.get(pk) or []
                             if len(pv) == 2:
-                                if abs(dx) > 1e-9:
+                                if clip_axis in ("x", "both") and abs(dx) > 1e-9:
                                     x_est = float(xlim[0]) + (float(pv[0]) - float(abb[0])) / aw * dx
                                     if _hits_bound(x_est):
                                         reaches_bound = True
                                         break
-                                if abs(dy) > 1e-9:
+                                if clip_axis in ("y", "both") and abs(dy) > 1e-9:
                                     y_est = float(ylim[0]) + (float(pv[1]) - float(abb[1])) / ah * dy
                                     if _hits_bound(y_est):
                                         reaches_bound = True
@@ -2081,13 +2095,13 @@ def check_phantom_clip_footnote_glyph(scene: Mapping[str, Any]) -> List[Dict[str
                             bbb = bar.get("bbox_pt") or []
                             if not _bbox_valid(bbb):
                                 continue
-                            if abs(dx) > 1e-9:
+                            if clip_axis in ("x", "both") and abs(dx) > 1e-9:
                                 for bx in (float(bbb[0]), float(bbb[2])):
                                     x_est_b = float(xlim[0]) + (bx - float(abb[0])) / aw * dx
                                     if _hits_bound(x_est_b):
                                         reaches_bound = True
                                         break
-                            if not reaches_bound and abs(dy) > 1e-9:
+                            if not reaches_bound and clip_axis in ("y", "both") and abs(dy) > 1e-9:
                                 for by in (float(bbb[1]), float(bbb[3])):
                                     y_est_b = float(ylim[0]) + (by - float(abb[1])) / ah * dy
                                     if _hits_bound(y_est_b):

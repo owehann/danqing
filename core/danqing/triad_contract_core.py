@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Canonical Triad v5.12.0 shared contract core (zero third-party deps).
+"""Canonical Triad v6.0.0 shared contract core (zero third-party deps).
 
 GENERATED / SYNCED from `triad-bench-30/spec/triad_contract_core.py`.
 DO NOT EDIT copies inside individual repositories — edit canonical spec and run:
@@ -18,10 +18,10 @@ import shutil
 import subprocess
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-SPEC_SHA256 = "aa1c2ce26e1c84ce82ef2987ff820f0a58f1549012edfef63212af34b8b5eb43"
-CONTRACT_VERSION = "5.12.0"
-CONTRACT_MAJOR = 5
-SUPPORTED_CONTRACT_VERSIONS: Tuple[str, ...] = ("4.0.0", "5.0.0", "5.1.0", "5.2.0", "5.2.1", "5.3.0", "5.4.0", "5.5.0", "5.5.1", "5.6.0", "5.7.0", "5.8.0", "5.9.0", "5.10.0", "5.11.0", "5.12.0")
+SPEC_SHA256 = "8eacf4296183cfdf9f3094da93003c78b44ca4bfe95b44677f7b1f264349f4be"
+CONTRACT_VERSION = "6.0.0"
+CONTRACT_MAJOR = 6
+SUPPORTED_CONTRACT_VERSIONS: Tuple[str, ...] = ("4.0.0", "5.0.0", "5.1.0", "5.2.0", "5.2.1", "5.3.0", "5.4.0", "5.5.0", "5.5.1", "5.6.0", "5.7.0", "5.8.0", "5.9.0", "5.10.0", "5.11.0", "5.12.0", "6.0.0")
 MIN_COMPAT_CONTRACT_MAJOR = 4
 
 TRIAD_ENVELOPE_V1_SCHEMA = "triad.envelope.v1"
@@ -43,6 +43,7 @@ TRIAD_FACT_GRAPH_SCHEMA = "triad.fact_graph.v1"
 TRIAD_SCENE_GRAPH_SCHEMA = "triad.scene_graph.v1"
 TRIAD_RUN_RECEIPT_SCHEMA = "triad.run_receipt.v1"
 TRIAD_CLEANROOM_SIGNOFF_SCHEMA = "triad.cleanroom_signoff.v1"
+TRIAD_METRIC_ONTOLOGY_SCHEMA = "triad.metric_ontology.v1"
 TRIAD_CLI_CAPABILITIES_SCHEMA = "triad.cli_capabilities.v1"
 
 SUPPORTED_EVIDENCE_BUNDLE_SCHEMAS: Tuple[str, ...] = (
@@ -207,14 +208,14 @@ def is_placeholder_reviewer_fp(rfp: str) -> bool:
 
 
 def is_compatible_contract_version(ver: str) -> bool:
-    """Return True if `ver` is a supported Triad wire contract version (4.x or 5.x)."""
+    """Return True if `ver` is a supported Triad wire contract version (4.x, 5.x, or 6.x)."""
     s = str(ver or "").strip()
     if not s:
         return False
     parts = s.split(".")
     if not parts or not parts[0].isdigit():
         return False
-    return int(parts[0]) in (4, 5)
+    return int(parts[0]) in (4, 5, 6)
 
 
 def normalize_severity(raw: Any) -> str:
@@ -720,10 +721,10 @@ def probe_plugin_contract(
         return {"ok": False, "plugin": plugin, "bin": str(bin_p), "error": f"CONTRACT_HANDSHAKE_BAD_JSON: {exc}"}
     c_major = data.get("contract_major")
     rem_sha = str(data.get("spec_sha256") or "")
-    major_ok = isinstance(c_major, int) and c_major in (4, 5) and c_major >= min_contract_major
+    major_ok = isinstance(c_major, int) and c_major in (4, 5, 6) and c_major >= min_contract_major
     sha_mismatch = (
         require_spec_sha_parity
-        and c_major == 5
+        and c_major in (5, 6)
         and bool(re.fullmatch(r"[0-9a-f]{64}", SPEC_SHA256))
         and (
             not rem_sha
@@ -733,7 +734,7 @@ def probe_plugin_contract(
     )
     ok = major_ok and not sha_mismatch
     if not major_ok:
-        err_msg = f"CONTRACT_MAJOR_INCOMPATIBLE: got {c_major!r}, need in (4, 5) and >= {min_contract_major}"
+        err_msg = f"CONTRACT_MAJOR_INCOMPATIBLE: got {c_major!r}, need in (4, 5, 6) and >= {min_contract_major}"
     elif sha_mismatch:
         if not rem_sha or not re.fullmatch(r"[0-9a-f]{64}", rem_sha):
             err_msg = f"CONTRACT_SPEC_SHA_MISSING_OR_INVALID: remote={rem_sha!r}"

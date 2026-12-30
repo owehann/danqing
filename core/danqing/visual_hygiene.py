@@ -5477,7 +5477,7 @@ def audit_visual_bundle(
         )
         recipe_wl = audit_recipe_whitelist(
             scan_paths=scripts,
-            figures_dir=(_fdirs_audit[0] if _fdirs_audit else None),
+            figures_dir=figures_dir,
             evidence_bundle=evidence_bundle,
         )
     else:

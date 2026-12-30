@@ -89,12 +89,20 @@ def audit_script_v350_anti_gaming(
             end_ln = getattr(node, "end_lineno", start_ln)
             internal_wrapper_lines.update(range(start_ln, end_ln + 1))
 
-    # Check bare escape comments
+    # Check bare escape comments strictly on REAL tokenize.COMMENT tokens (P0-2 v6.0.0: never match string literals!)
+    import io as _io_tok
+    import tokenize as _py_tok
+
     valid_internal_comment = False
     valid_clipping_opt_out = False
-    for ln_no, raw_ln in enumerate(src.splitlines(), 1):
-        m_esc = _DANQING_ESCAPE_RE.search(raw_ln)
-        if m_esc:
+    try:
+        for tok in _py_tok.generate_tokens(_io_tok.StringIO(src).readline):
+            if tok.type != _py_tok.COMMENT:
+                continue
+            m_esc = _DANQING_ESCAPE_RE.search(tok.string)
+            if not m_esc:
+                continue
+            ln_no = tok.start[0]
             tag = m_esc.group(1)
             tail = m_esc.group(2).lstrip(" :-\t").strip()
             has_rationale = len(tail) >= 8
@@ -114,9 +122,19 @@ def audit_script_v350_anti_gaming(
                         ),
                     }
                 )
+    except (_py_tok.TokenError, IndentationError) as tok_exc:
+        findings.append(
+            {
+                "rule_code": "UNVERIFIED_MAGIC_ESCAPE_COMMENT",
+                "severity": "HIGH",
+                "line": 1,
+                "file": fname,
+                "detail": f"Tokenization error scanning escape comments in '{fname}': {tok_exc}",
+            }
+        )
 
-    # 1A. Per-call BARE_SAVEFIG_WITHOUT_VERIFIED (closes mixed pdf-verified / png-bare & bare savefig() imports!)
-    is_internal = allow_bare_savefig or valid_internal_comment or ("DANQING_OUT_STEM" in src)
+    # 1A. Per-call BARE_SAVEFIG_WITHOUT_VERIFIED (P0-2 v6.0.0: removed "DANQING_OUT_STEM" in src bypass!)
+    is_internal = allow_bare_savefig or valid_internal_comment
     if not is_internal:
         for node in ast.walk(tree):
             if isinstance(node, ast.Call) and (
@@ -211,8 +229,16 @@ def extract_render_truth_probes(fig: Any, manifest: dict[str, Any]) -> dict[str,
     try:
         fig.canvas.draw()
         renderer = fig.canvas.get_renderer()
-    except Exception:
+    except Exception as draw_exc:
         renderer = None
+        hits.append(
+            {
+                "rule_code": "RENDER_DRAW_EXCEPTION",
+                "severity": "HIGH",
+                "axis_index": -1,
+                "detail": f"fig.canvas.draw() failed during render truth probing: {type(draw_exc).__name__}: {draw_exc}",
+            }
+        )
 
     for idx, ax in enumerate(getattr(fig, "axes", [])):
         if not ax.get_visible():
@@ -282,8 +308,14 @@ def extract_render_truth_probes(fig: Any, manifest: dict[str, Any]) -> dict[str,
                     xd = np.asarray(ln_art.get_xdata(), dtype=float)
                     yd = np.asarray(ln_art.get_ydata(), dtype=float)
                     if xd.size == 2 and yd.size == 2 and np.all(np.isfinite(xd)) and np.all(np.isfinite(yd)):
-                        # Ignore horizontal or vertical reference lines
-                        if abs(float(xd[1]) - float(xd[0])) > 1e-9 and abs(float(yd[1]) - float(yd[0])) > 1e-9:
+                        # [P1-11 v6.0.0]: Include unchanged paired 2-point lines (y1 == y0, x1 != x0)
+                        # while still excluding full-span horizontal/vertical reference lines.
+                        dx_ln = abs(float(xd[1]) - float(xd[0]))
+                        dy_ln = abs(float(yd[1]) - float(yd[0]))
+                        xl0_r, xl1_r = ax.get_xlim()
+                        x_span_r = max(abs(float(xl1_r) - float(xl0_r)), 1e-9)
+                        is_full_ref_h = dy_ln <= 1e-9 and dx_ln >= 0.85 * x_span_r
+                        if dx_ln > 1e-9 and not is_full_ref_h:
                             paired_2pt_lines += 1
                 except (AttributeError, TypeError, ValueError):
                     continue

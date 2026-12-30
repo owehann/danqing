@@ -115,7 +115,7 @@ def check_legend_artist_parity(scene: Mapping[str, Any]) -> List[Dict[str, Any]]
                 by_label.setdefault(lbl, []).append(ds)
             elif bool(ds.get("unlabeled", False)) or not lbl:
                 unlabeled_styles.append(ds)
-        # Skip strict by-label check when axes relies solely on custom proxy legend + unlabeled scatter/lines
+        # [P1-13 v6.0.0]: Audit legend entries even when plotted artists are unlabeled!
         if by_label:
             for lh in leg_handles:
                 lbl = str(lh.get("label") or "").strip()
@@ -183,6 +183,76 @@ def check_legend_artist_parity(scene: Mapping[str, Any]) -> List[Dict[str, Any]]
                             ),
                         }
                     )
+        elif unlabeled_styles and str(ax.get("chart_archetype") or "").strip().lower() not in ("heatmap_or_bubble", "schematic_or_diagram", "text_or_table_only"):
+            ul_sigs = [
+                (
+                    _norm_marker(ds.get("marker")),
+                    _norm_style_color(ds.get("facecolor_hex")),
+                    _norm_style_color(ds.get("edgecolor_hex")),
+                    str(ds.get("hatch") or "").strip(),
+                )
+                for ds in unlabeled_styles
+            ]
+            # Also accept raw plotted_points styles when scatter calls are unlabeled
+            for pt in (ax.get("plotted_points") or []):
+                ul_sigs.append(
+                    (
+                        _norm_marker(pt.get("marker")),
+                        _norm_style_color(pt.get("facecolor_hex")),
+                        _norm_style_color(pt.get("edgecolor_hex")),
+                        "",
+                    )
+                )
+            _NEUTRAL_KEY_INKS = frozenset({"#0F172A", "#000000", "#111827", "#18181B", "#1E293B", "#334155", "#4F545C", "#475569"})
+            has_hollow_leg_by_mk = {
+                _norm_marker(lh2.get("marker"))
+                for lh2 in leg_handles
+                if _is_hollow_fill(_norm_style_color(lh2.get("facecolor_hex")))
+            }
+            for lh in leg_handles:
+                lbl = str(lh.get("label") or "").strip()
+                if not lbl or lbl.startswith("_"):
+                    continue
+                l_fc = _norm_style_color(lh.get("facecolor_hex"))
+                l_ec = _norm_style_color(lh.get("edgecolor_hex"))
+                l_mk = _norm_marker(lh.get("marker"))
+                l_ht = str(lh.get("hatch") or "").strip()
+                # Ignore size-key / hatch-only / reference-line proxy keys without solid color encoding
+                if _SIZE_KEY_LABEL_RE.search(lbl) or l_mk in ("line", "|", "_"):
+                    continue
+                # Allow orthogonal filled-vs-open fill-state key (neutral dark ink paired with hollow legend handle
+                # when plotted data actually contains BOTH filled and hollow markers of the same shape).
+                if (
+                    l_fc in _NEUTRAL_KEY_INKS
+                    and l_mk in has_hollow_leg_by_mk
+                    and any(ds_s[0] == l_mk and not _is_hollow_fill(ds_s[1]) and ds_s[1] != "NONE" for ds_s in ul_sigs)
+                    and any(ds_s[0] == l_mk and _is_hollow_fill(ds_s[1]) for ds_s in ul_sigs)
+                ):
+                    continue
+                l_sig_u = (l_mk, l_fc, l_ec, l_ht)
+                matched_u = any(
+                    l_sig_u == ds_s
+                    or (l_fc == ds_s[1] and l_ec == ds_s[2] and l_ht == ds_s[3] and "patch" in (l_mk, ds_s[0]))
+                    for ds_s in ul_sigs
+                )
+                if not matched_u and l_fc != "NONE" and not _is_hollow_fill(l_fc):
+                    # Allow match when at least one unlabeled artist shares marker + facecolor
+                    if not any(ds_s[0] == l_mk and ds_s[1] == l_fc for ds_s in ul_sigs):
+                        hits.append(
+                            {
+                                "rule_code": "LEGEND_ARTIST_PARITY_MISMATCH",
+                                "severity": "HIGH",
+                                "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                                "line": 1,
+                                "file": fname,
+                                "axes_index": ax_idx,
+                                "label": lbl,
+                                "detail": (
+                                    f"Axes[{ax_idx}] legend handle {lbl!r} (marker={l_mk}, fc={l_fc}, ec={l_ec}) "
+                                    "matches zero unlabeled plotted data artists."
+                                ),
+                            }
+                        )
     return hits
 
 
@@ -552,10 +622,15 @@ def check_legend_size_key_scale_mismatch(scene: Mapping[str, Any]) -> List[Dict[
                 plotted_radii = [float(sr[0]), float(sr[1])]
         if leg_radii and plotted_radii:
             live_checked_axes.add(ax_idx)
-            max_leg_r = max(leg_radii)
-            max_plt_r = max(plotted_radii)
-            r_ratio = max(max_plt_r / max_leg_r, max_leg_r / max_plt_r)
+            min_leg_r, max_leg_r = min(leg_radii), max(leg_radii)
+            min_plt_r, max_plt_r = min(plotted_radii), max(plotted_radii)
+            max_ratio = max(max_plt_r / max_leg_r, max_leg_r / max_plt_r)
+            min_ratio = max(min_plt_r / min_leg_r, min_leg_r / min_plt_r)
+            r_ratio = max(max_ratio, min_ratio)
             if r_ratio > 1.6:
+                bound_lbl = "min" if min_ratio > max_ratio else "max"
+                leg_ref = min_leg_r if bound_lbl == "min" else max_leg_r
+                plt_ref = min_plt_r if bound_lbl == "min" else max_plt_r
                 hits.append({
                     "rule_code": "LEGEND_SIZE_KEY_SCALE_MISMATCH",
                     "severity": "HIGH",
@@ -563,13 +638,16 @@ def check_legend_size_key_scale_mismatch(scene: Mapping[str, Any]) -> List[Dict[
                     "line": 1,
                     "file": fname,
                     "axes_index": ax_idx,
+                    "bound_checked": bound_lbl,
+                    "min_legend_r_pt": round(min_leg_r, 2),
                     "max_legend_r_pt": round(max_leg_r, 2),
+                    "min_plotted_r_pt": round(min_plt_r, 2),
                     "max_plotted_r_pt": round(max_plt_r, 2),
                     "radius_ratio": round(r_ratio, 2),
                     "area_ratio": round(r_ratio * r_ratio, 2),
                     "detail": (
-                        f"Axes[{ax_idx}] numeric size-key legend max radius ({max_leg_r:.2f} pt) "
-                        f"diverges {r_ratio:.2f}x ({r_ratio * r_ratio:.2f}x area) from plotted max radius ({max_plt_r:.2f} pt)."
+                        f"Axes[{ax_idx}] numeric size-key legend {bound_lbl} radius ({leg_ref:.2f} pt) "
+                        f"diverges {r_ratio:.2f}x ({r_ratio * r_ratio:.2f}x area) from plotted {bound_lbl} radius ({plt_ref:.2f} pt)."
                     ),
                 })
 
@@ -623,10 +701,15 @@ def check_legend_size_key_scale_mismatch(scene: Mapping[str, Any]) -> List[Dict[
                     ]
                     if not l_rs:
                         continue
-                    max_leg_r = max(l_rs)
-                    max_plt_r = max(pc_rs)
-                    r_ratio = max(max_plt_r / max_leg_r, max_leg_r / max_plt_r)
+                    min_leg_r, max_leg_r = min(l_rs), max(l_rs)
+                    min_plt_r, max_plt_r = min(pc_rs), max(pc_rs)
+                    max_ratio = max(max_plt_r / max_leg_r, max_leg_r / max_plt_r)
+                    min_ratio = max(min_plt_r / min_leg_r, min_leg_r / min_plt_r)
+                    r_ratio = max(max_ratio, min_ratio)
                     if r_ratio > 1.6:
+                        bound_lbl = "min" if min_ratio > max_ratio else "max"
+                        leg_ref = min_leg_r if bound_lbl == "min" else max_leg_r
+                        plt_ref = min_plt_r if bound_lbl == "min" else max_plt_r
                         hits.append({
                             "rule_code": "LEGEND_SIZE_KEY_SCALE_MISMATCH",
                             "severity": "HIGH",
@@ -635,13 +718,16 @@ def check_legend_size_key_scale_mismatch(scene: Mapping[str, Any]) -> List[Dict[
                             "file": fname,
                             "axes_index": svg_ax_idx,
                             "legend_id": lgid,
+                            "bound_checked": bound_lbl,
+                            "min_legend_r_pt": round(min_leg_r, 2),
                             "max_legend_r_pt": round(max_leg_r, 2),
+                            "min_plotted_r_pt": round(min_plt_r, 2),
                             "max_plotted_r_pt": round(max_plt_r, 2),
                             "radius_ratio": round(r_ratio, 2),
                             "area_ratio": round(r_ratio * r_ratio, 2),
                             "detail": (
-                                f"Axes[{svg_ax_idx}] {lgid} numeric size-key max radius ({max_leg_r:.2f} pt) "
-                                f"diverges {r_ratio:.2f}x ({r_ratio * r_ratio:.2f}x area) from plotted max radius ({max_plt_r:.2f} pt)."
+                                f"Axes[{svg_ax_idx}] {lgid} numeric size-key {bound_lbl} radius ({leg_ref:.2f} pt) "
+                                f"diverges {r_ratio:.2f}x ({r_ratio * r_ratio:.2f}x area) from plotted {bound_lbl} radius ({plt_ref:.2f} pt)."
                             ),
                         })
     return hits
@@ -994,11 +1080,50 @@ def check_legend_hatch_phase_invisible_swatch(scene: Mapping[str, Any]) -> List[
             for ch in _iter_svg_desc(el):
                 if _svg_tag(ch) == "path":
                     d_p = str(ch.get("d") or "")
-                    for m_seg in re.finditer(
-                        r"M\s*(-?[0-9.eE+-]+)\s+(-?[0-9.eE+-]+)\s*L\s*(-?[0-9.eE+-]+)\s+(-?[0-9.eE+-]+)",
-                        d_p,
-                    ):
-                        psegs.append((float(m_seg.group(1)), float(m_seg.group(2)), float(m_seg.group(3)), float(m_seg.group(4))))
+                    # [P1-13 v6.0.0]: Parse uppercase/lowercase M/m, L/l, H/h, V/v SVG path commands!
+                    toks_p = re.findall(r"[MmLlHhVvZz]|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?", d_p)
+                    ti = 0
+                    cmd_cur = ""
+                    cx = cy = sx = sy = 0.0
+                    while ti < len(toks_p):
+                        tk = toks_p[ti]
+                        if tk.isalpha():
+                            cmd_cur = tk
+                            ti += 1
+                            if cmd_cur in ("Z", "z"):
+                                if math.hypot(sx - cx, sy - cy) > 1e-6:
+                                    psegs.append((cx, cy, sx, sy))
+                                cx, cy = sx, sy
+                            continue
+                        if cmd_cur in ("M", "m") and ti + 1 < len(toks_p):
+                            nx, ny = float(toks_p[ti]), float(toks_p[ti + 1])
+                            ti += 2
+                            if cmd_cur == "m":
+                                nx, ny = cx + nx, cy + ny
+                            cx, cy = nx, ny
+                            sx, sy = cx, cy
+                            cmd_cur = "l" if cmd_cur == "m" else "L"
+                        elif cmd_cur in ("L", "l") and ti + 1 < len(toks_p):
+                            nx, ny = float(toks_p[ti]), float(toks_p[ti + 1])
+                            ti += 2
+                            if cmd_cur == "l":
+                                nx, ny = cx + nx, cy + ny
+                            psegs.append((cx, cy, nx, ny))
+                            cx, cy = nx, ny
+                        elif cmd_cur in ("H", "h"):
+                            nv = float(toks_p[ti])
+                            ti += 1
+                            nx = cx + nv if cmd_cur == "h" else nv
+                            psegs.append((cx, cy, nx, cy))
+                            cx = nx
+                        elif cmd_cur in ("V", "v"):
+                            nv = float(toks_p[ti])
+                            ti += 1
+                            ny = cy + nv if cmd_cur == "v" else nv
+                            psegs.append((cx, cy, cx, ny))
+                            cy = ny
+                        else:
+                            ti += 1
             if psegs:
                 patterns[pid] = (pw, ph, psegs)
     if not patterns:
