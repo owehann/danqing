@@ -37,7 +37,7 @@ from .visual_hygiene import audit_visual_bundle
 from .visual_kb import load_domain_knowledge_context
 from .vlm_forensics import audit_vlm_bundle
 
-DANQING_VERSION = "4.1.1"
+DANQING_VERSION = "4.2.0"
 DANQING_SUPPORTED_SCHEMAS = (
     "triad.envelope.v1",
     "triad.finding.v1",
@@ -323,6 +323,19 @@ def _build_parser() -> argparse.ArgumentParser:
     p_r1080.add_argument("--width", type=int, default=1920)
     p_r1080.add_argument("--height", type=int, default=1080)
     p_r1080.add_argument("--json", action="store_true", help="Emit JSON metadata")
+
+    p_sss = sub.add_parser(
+        "scan-slide-sentinels",
+        help="Run deterministic EDGE_CLIP & HOLLOW_SLIDE pixel sentinels on live slide render PNGs",
+    )
+    p_sss.add_argument("--project-dir", default="", dest="project_dir", help="Project root scanned for live slide render directories")
+    p_sss.add_argument("--images", nargs="*", default=[], help="Explicit live slide PNG path(s)")
+    p_sss.add_argument("--edge-clip-thresh", type=int, default=18, dest="edge_clip_thresh")
+    p_sss.add_argument("--hollow-white-pct", type=float, default=96.5, dest="hollow_white_pct")
+    p_sss.add_argument("-o", "--output", default="", dest="output_path")
+    p_sss.add_argument("--contract-out", default="", dest="contract_out", help="Write triad.envelope.v1 JSON output")
+    p_sss.add_argument("--fail-on-anomaly", action="store_true", dest="fail_on_anomaly")
+    p_sss.add_argument("--json", action="store_true", help="Emit machine-readable JSON output")
     return parser
 
 
@@ -902,6 +915,64 @@ def main(argv: Sequence[str] | None = None) -> int:
             canvas_size=(int(ns.width), int(ns.height)),
         )
         print(json.dumps(info, ensure_ascii=False, indent=2))
+        return 0
+
+    if ns.command == "scan-slide-sentinels":
+        from .render_probes_v350 import scan_slide_pixel_sentinels
+
+        live_imgs: list[Path] = [Path(x).expanduser().resolve() for x in (ns.images or []) if Path(x).expanduser().is_file()]
+        if getattr(ns, "project_dir", ""):
+            proj_r = Path(ns.project_dir).expanduser().resolve()
+            _skip_seg = {
+                ".git", ".venv", "__pycache__", ".pytest_cache", "node_modules",
+                "99_archive_superseded", "archive", "01_archive_legacy", "01_yajing_handoff_ro",
+                "raw_data", "legacy", "tmp",
+            }
+            _live_dir_names = {"live_thumbnails", "live_renders", "slide_previews", "rendered_slides"}
+            if proj_r.is_dir():
+                for cand in sorted(proj_r.rglob("*.png")):
+                    if not cand.is_file() or cand.name.lower().startswith("contact_sheet"):
+                        continue
+                    rel_parts = cand.relative_to(proj_r).parts[:-1]
+                    if any(
+                        sg.lower() in _skip_seg
+                        or sg.lower().startswith(("legacy_", "archive_", "_archive"))
+                        or sg.lower().endswith(("_handoff_ro", "_ro"))
+                        or sg.startswith(".")
+                        for sg in rel_parts
+                    ):
+                        continue
+                    if any(sg in _live_dir_names for sg in rel_parts):
+                        live_imgs.append(cand.resolve())
+        seen_li: set[Path] = set()
+        uniq_imgs: list[Path] = []
+        for lp in live_imgs:
+            if lp not in seen_li:
+                seen_li.add(lp)
+                uniq_imgs.append(lp)
+        res_s = scan_slide_pixel_sentinels(
+            uniq_imgs,
+            edge_clip_dark_px_threshold=int(ns.edge_clip_thresh),
+            hollow_white_pct_threshold=float(ns.hollow_white_pct),
+        )
+        if ns.output_path:
+            out_s = Path(ns.output_path).expanduser().resolve()
+            out_s.parent.mkdir(parents=True, exist_ok=True)
+            out_s.write_text(json.dumps(res_s, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+        if getattr(ns, "contract_out", ""):
+            env_s = build_envelope(
+                producer="danqing",
+                producer_version=DANQING_VERSION,
+                command="scan-slide-sentinels",
+                ok=(str(res_s.get("status") or "") == "SENTINELS-CLEAN"),
+                status=str(res_s.get("status") or "SENTINELS-CLEAN"),
+                payload=res_s,
+                findings=list(res_s.get("findings") or []),
+            )
+            write_contract_out(ns.contract_out, env_s)
+        print(json.dumps(res_s, ensure_ascii=False, indent=2))
+        if bool(getattr(ns, "fail_on_anomaly", False)) and res_s.get("findings"):
+            return 1
         return 0
 
     if ns.command == "audit-vlm":

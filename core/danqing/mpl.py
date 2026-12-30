@@ -3069,11 +3069,54 @@ def extract_figure_canvas_manifest(
         for lt in fl.get_texts():
             _add_artist("legend_text", lt)
 
-    # P11-9a: MISSING_COLORBAR_OR_LEGEND across all axes
-    has_any_colorbar = any(
-        a.get_visible() and (getattr(a, "_colorbar", None) is not None or a.get_label() == "<colorbar>")
-        for a in fig.get_axes()
-    )
+    # P11-9a: MISSING_COLORBAR_OR_LEGEND + v4.2.0 INVISIBLE_SAME_COLOR_HATCH across all axes
+    visible_colorbar_axes = [
+        a for a in fig.get_axes()
+        if a.get_visible() and (getattr(a, "_colorbar", None) is not None or a.get_label() == "<colorbar>")
+    ]
+    colorbar_count = len(visible_colorbar_axes)
+    has_any_colorbar = colorbar_count > 0
+    invisible_hatch_emitted = False
+    for ax_hi, ax_h in enumerate(fig.get_axes()):
+        if not ax_h.get_visible():
+            continue
+        for patch_h in list(getattr(ax_h, "patches", []) or []):
+            if not patch_h.get_visible() or not patch_h.get_hatch():
+                continue
+            try:
+                fc_h = patch_h.get_facecolor()
+                ec_h = patch_h.get_edgecolor()
+                if len(fc_h) >= 4 and len(ec_h) >= 4 and float(fc_h[3]) > 0.05 and float(ec_h[3]) > 0.05:
+                    rgb_d = max(abs(float(fc_h[k]) - float(ec_h[k])) for k in range(3))
+                    if rgb_d < 0.02:
+                        invisible_hatch_emitted = True
+                        stat_graphics_hits.append(
+                            {
+                                "rule_code": "INVISIBLE_SAME_COLOR_HATCH",
+                                "severity": "HIGH",
+                                "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                                "ax_index": ax_hi,
+                                "detail": (
+                                    f"Axes[{ax_hi}] hatched patch sets identical facecolor and edgecolor "
+                                    f"({tuple(round(float(x), 3) for x in fc_h[:3])}), making hatch invisible."
+                                ),
+                            }
+                        )
+                        break
+            except (AttributeError, TypeError, ValueError):
+                continue
+        if invisible_hatch_emitted:
+            break
+    advisory_warnings_mpl: list[dict[str, Any]] = []
+    if colorbar_count == 0 and any(cm["has_2d_heatmap"] for cm in axes_color_meta):
+        advisory_warnings_mpl.append(
+            {
+                "rule_code": "HEATMAP_MISSING_COLORBAR_WITH_CLIPPING",
+                "severity": "WARNING",
+                "evidence_tier": "TIER2_CONTEXTUAL_CANDIDATE_FOR_PRO_SEAT",
+                "detail": "Figure contains 2D heatmap panel(s) with colorbar_count=0; verify color scale clipping/legend.",
+            }
+        )
     has_fig_legend = any(not hasattr(fl, "get_visible") or fl.get_visible() for fl in getattr(fig, "legends", []))
     all_canvas_blob = "\n".join(e["text"] for e in entries)
     has_cbar_key_text = bool(_COLORBAR_TEXT_KEY_RE.search(all_canvas_blob))
@@ -3544,6 +3587,8 @@ def extract_figure_canvas_manifest(
         "axes_centers": axes_centers,
         "cutpoint_records": cutpoint_records,
         "colorbar_metadata": colorbar_metadata,
+        "colorbar_count": colorbar_count,
+        "advisory_warnings": advisory_warnings_mpl,
         "clipping_hits": clipping_hits,
         "claim_handles": all_claim_handles,
         "label_omission_hits": label_omission_hits,

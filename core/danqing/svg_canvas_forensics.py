@@ -456,6 +456,103 @@ def _shape_local_bbox_u(elem: ET.Element, vw: float, vh: float, user_to_pt: floa
     return _transform_bbox(mat, min(xs), min(ys), max(xs), max(ys))
 
 
+def _normalize_svg_color(raw: str | None) -> str:
+    """Normalize SVG hex / rgb() / common named colors to lowercase #rrggbb (or '' for none/transparent)."""
+    s = str(raw or "").strip().lower()
+    if not s or s in {"none", "transparent"} or s.startswith("url("):
+        return ""
+    named = {"white": "#ffffff", "black": "#000000", "red": "#ff0000", "blue": "#0000ff", "green": "#008000"}
+    if s in named:
+        return named[s]
+    m3 = re.match(r"^#([0-9a-f]{3})$", s)
+    if m3:
+        h = m3.group(1)
+        return f"#{h[0]*2}{h[1]*2}{h[2]*2}"
+    m6 = re.match(r"^#([0-9a-f]{6})$", s)
+    if m6:
+        return f"#{m6.group(1)}"
+    m8 = re.match(r"^#([0-9a-f]{8})$", s)
+    if m8:
+        return f"#{m8.group(1)[:6]}"
+    mr = re.match(r"^rgba?\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)(?:\s*,\s*([0-9.]+))?\s*\)$", s)
+    if mr:
+        if mr.group(4) is not None and float(mr.group(4)) <= 0.05:
+            return ""
+        return f"#{int(mr.group(1)):02x}{int(mr.group(2)):02x}{int(mr.group(3)):02x}"
+    return s
+
+
+def _svg_style_prop(elem: ET.Element, prop: str) -> str:
+    val = elem.attrib.get(prop)
+    if val:
+        return val.strip()
+    st = elem.attrib.get("style") or ""
+    m = re.search(rf"(?:^|;)\s*{re.escape(prop)}\s*:\s*([^;]+)", st, re.I)
+    return m.group(1).strip() if m else ""
+
+
+def audit_svg_invisible_same_color_hatch(svg_path: str | Path) -> list[dict[str, Any]]:
+    """Detect SVG `<pattern>` hatches where background fill == hatch stroke (e.g. white-on-white S13 diamonds)."""
+    p = Path(svg_path).expanduser().resolve()
+    try:
+        root = ET.fromstring(p.read_text(encoding="utf-8", errors="replace"))
+    except (OSError, ET.ParseError):
+        return []
+    bad_patterns: dict[str, str] = {}
+    for elem in root.iter():
+        if _strip_ns(elem.tag).lower() != "pattern":
+            continue
+        pid = str(elem.attrib.get("id") or "").strip()
+        if not pid:
+            continue
+        bg_colors: set[str] = set()
+        stroke_colors: set[str] = set()
+        for ch in elem.iter():
+            tag = _strip_ns(ch.tag).lower()
+            if tag == "rect":
+                fc = _normalize_svg_color(_svg_style_prop(ch, "fill"))
+                if fc:
+                    bg_colors.add(fc)
+            elif tag in {"path", "line", "polyline"}:
+                sc = _normalize_svg_color(_svg_style_prop(ch, "stroke"))
+                if sc:
+                    stroke_colors.add(sc)
+        if bg_colors and stroke_colors and stroke_colors.issubset(bg_colors):
+            bad_patterns[pid] = sorted(stroke_colors)[0]
+    if not bad_patterns:
+        return []
+    hits: list[dict[str, Any]] = []
+    seen_pid: set[str] = set()
+    for elem in root.iter():
+        tag = _strip_ns(elem.tag).lower()
+        if tag not in {"path", "rect", "polygon", "circle", "ellipse"}:
+            continue
+        fv = _svg_style_prop(elem, "fill")
+        m_u = re.match(r"url\(#([^)\s]+)\)", fv, re.I)
+        if not m_u:
+            continue
+        pid = m_u.group(1)
+        if pid in bad_patterns and pid not in seen_pid:
+            seen_pid.add(pid)
+            col_h = bad_patterns[pid]
+            hits.append(
+                {
+                    "rule_code": "INVISIBLE_SAME_COLOR_HATCH",
+                    "severity": "HIGH",
+                    "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                    "line": 1,
+                    "file": p.name,
+                    "pattern_id": pid,
+                    "color_hex": col_h,
+                    "detail": (
+                        f"SVG hatch pattern '{pid}' uses identical fill and stroke color ({col_h}), "
+                        "rendering hatching completely invisible."
+                    ),
+                }
+            )
+    return hits
+
+
 def inspect_svg_canvas(
     svg_path: str | Path,
     *,
@@ -1064,6 +1161,7 @@ def inspect_svg_canvas(
     )
 
     hollow_report = audit_svg_hollow_containers(p)
+    invisible_hatch_hits = audit_svg_invisible_same_color_hatch(p)
     advisory_warnings = audit_canvas_footnote_and_inference_labels(
         text_records,
         max_h_pt=max_h_pt,
@@ -1091,6 +1189,8 @@ def inspect_svg_canvas(
         blocking.append(f"SVG collision ({collisions[0]['rule']}): {collisions[0]['detail']}")
     for h_f in hollow_report.get("findings") or []:
         blocking.append(f"{h_f['rule_code']}: {h_f['detail']}")
+    for ih_f in invisible_hatch_hits:
+        blocking.append(f"{ih_f['rule_code']}: {ih_f['detail']}")
     if min_obs is not None and min_obs < eff_min_floor - 1e-6:
         blocking.append(f"SVG projected font below floor: min_eff_pt={min_obs:.2f} < {eff_min_floor:.2f} pt")
     if t_mode == "print_dense_cell" and med_obs is not None and med_obs < 6.0 - 1e-6:
@@ -1134,6 +1234,7 @@ def inspect_svg_canvas(
             "collisions": collisions,
         },
         "hollow_container_report": hollow_report,
+        "invisible_hatch_hits": invisible_hatch_hits,
         "nomenclature_report": nomenclature_report,
         "advisory_warnings": advisory_warnings,
         "strict_passed": len(blocking) == 0,

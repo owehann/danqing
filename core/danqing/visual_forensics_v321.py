@@ -1676,6 +1676,38 @@ def audit_script_v342_r27_iron_laws(
                         ),
                     }
                 )
+            # v4.2.0: HEATMAP_MISSING_COLORBAR_WITH_CLIPPING (WARNING) — TwoSlopeNorm + np.clip + heatmap/ScalarMappable without colorbar()
+            has_two_slope = any(
+                isinstance(nd, ast.Call)
+                and (
+                    (isinstance(nd.func, ast.Attribute) and nd.func.attr == "TwoSlopeNorm")
+                    or (isinstance(nd.func, ast.Name) and nd.func.id == "TwoSlopeNorm")
+                )
+                for nd in ast.walk(fsc)
+            )
+            has_any_nonprob_clip = any(_is_clip_call(nd) for nd in ast.walk(fsc))
+            hm_call_ln: int | None = None
+            for nd in ast.walk(fsc):
+                if isinstance(nd, ast.Call):
+                    fn_h = nd.func.attr if isinstance(nd.func, ast.Attribute) else (nd.func.id if isinstance(nd.func, ast.Name) else "")
+                    if fn_h in {"imshow", "pcolormesh", "pcolor", "ScalarMappable", "Rectangle"}:
+                        if fn_h != "Rectangle" or any(kw.arg in {"facecolor", "fc"} for kw in nd.keywords):
+                            hm_call_ln = getattr(nd, "lineno", 1)
+                            break
+            if has_two_slope and has_any_nonprob_clip and hm_call_ln is not None and not has_cbar:
+                findings.append(
+                    {
+                        "rule_code": "HEATMAP_MISSING_COLORBAR_WITH_CLIPPING",
+                        "severity": "WARNING",
+                        "evidence_tier": "TIER2_CONTEXTUAL_CANDIDATE_FOR_PRO_SEAT",
+                        "line": hm_call_ln,
+                        "file": fname,
+                        "detail": (
+                            f"Line {hm_call_ln} applies TwoSlopeNorm with non-[0,1] clipping on a heatmap/ScalarMappable "
+                            "without attaching a colorbar() in the same scope."
+                        ),
+                    }
+                )
 
     return findings
 
@@ -2203,8 +2235,14 @@ def audit_canvas_footnote_and_inference_labels(
                         after_g = cl_lead[len(g) :]
                         if re.match(r"^\s*[=:]", after_g) and len(after_g.strip(" :=-–—")) >= 1:
                             is_def = True
-                        elif re.match(r"^\s*[A-Za-z0-9%]", after_g) and len(after_g.strip(" :=-–—")) >= 3:
-                            is_def = True
+                        else:
+                            after_clean = after_g.strip()
+                            # v4.2.0: Never misclassify bare single-token row labels like '†CD8_TEM' as footnote definitions.
+                            has_sep_or_space = bool(re.search(r"[\s:=<>()]", after_clean))
+                            is_bare_ident = bool(re.match(r"^[A-Za-z0-9_.\-+]+$", after_clean))
+                            toks_after = after_clean.split()
+                            if (not is_bare_ident) and has_sep_or_space and len(toks_after) >= 2 and len(after_clean) >= 6:
+                                is_def = True
                     elif is_legend_key:
                         is_def = True
                     elif ln_is_header_def:

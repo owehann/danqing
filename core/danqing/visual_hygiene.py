@@ -5245,21 +5245,22 @@ def audit_visual_bundle(
         return s_reps, cp_hits
 
     def _run_images_stage() -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-        if not images:
+        raster_imgs = [ip for ip in images if Path(ip).suffix.lower() != ".svg"]
+        if not raster_imgs:
             return None, []
         lum_r = audit_microscopy_luminance(
-            images,
+            raster_imgs,
             min_l=min_l,
             max_delta_l=max_delta_l,
             serial=serial,
             max_workers=max_workers,
         )
-        if not serial and len(images) >= 3:
-            nw_m = min(len(images), max_workers if (max_workers and max_workers > 0) else min(8, os.cpu_count() or 4))
+        if not serial and len(raster_imgs) >= 3:
+            nw_m = min(len(raster_imgs), max_workers if (max_workers and max_workers > 0) else min(8, os.cpu_count() or 4))
             with ThreadPoolExecutor(max_workers=max(1, nw_m)) as ex_m:
-                m_reps = list(ex_m.map(lambda ip: check_uncropped_multipanel_raster(ip, max_blank_frac=max_blank_frac), images))
+                m_reps = list(ex_m.map(lambda ip: check_uncropped_multipanel_raster(ip, max_blank_frac=max_blank_frac), raster_imgs))
         else:
-            m_reps = [check_uncropped_multipanel_raster(ip, max_blank_frac=max_blank_frac) for ip in images]
+            m_reps = [check_uncropped_multipanel_raster(ip, max_blank_frac=max_blank_frac) for ip in raster_imgs]
         return lum_r, m_reps
 
     from .recipe_router import audit_recipe_whitelist
@@ -5303,8 +5304,12 @@ def audit_visual_bundle(
             provenance_report = f_prov.result() if f_prov is not None else None
             recipe_wl = f_wl.result()
 
+    advisory_warnings_all: list[dict[str, Any]] = []
     for rep in script_reports:
-        all_findings.extend(rep["findings"])
+        for rf in rep["findings"]:
+            all_findings.append(rf)
+            if str(rf.get("severity") or "").upper() == "WARNING":
+                advisory_warnings_all.append(rf)
 
     for cp_hit in cp_hits_all:
         if not any(f.get("rule_code") == cp_hit["rule_code"] for f in all_findings):
@@ -5491,9 +5496,40 @@ def audit_visual_bundle(
                         }
                     )
 
-    # v4.0.10 / v4.1.0: Non-blocking WARNING canvas checks (UNDEFINED_FOOTNOTE_GLYPH, MIXED_INFERENCE_LEVEL_CI_VS_P, XTICK_LABEL_COLLISION_DETECTED)
-    advisory_warnings_all: list[dict[str, Any]] = []
+    # v4.0.10 / v4.1.0 / v4.2.0: Canvas checks (UNDEFINED_FOOTNOTE_GLYPH, MIXED_INFERENCE_LEVEL_CI_VS_P,
+    # XTICK_LABEL_COLLISION_DETECTED, INVISIBLE_SAME_COLOR_HATCH [HIGH], CVD_DEUTAN_UNSAFE_PALETTE [WARNING])
+    from .svg_canvas_forensics import audit_svg_invisible_same_color_hatch
+
+    def _audit_svg_palette_and_hatch(svg_p: Path, out_lbl: str) -> list[dict[str, Any]]:
+        svg_hits: list[dict[str, Any]] = []
+        svg_hits.extend(audit_svg_invisible_same_color_hatch(svg_p))
+        try:
+            from .mcp_server import _inspect_figure_dict
+
+            insp_d = _inspect_figure_dict(svg_p, page_index=0)
+            diag_d = insp_d.get("diagnostics") or {}
+            de_val = diag_d.get("min_de2000_deutan")
+            if diag_d.get("colorblind_deutan_safe") is False and isinstance(de_val, (int, float)) and float(de_val) < 7.0:
+                svg_hits.append(
+                    {
+                        "rule_code": "CVD_DEUTAN_UNSAFE_PALETTE",
+                        "severity": "WARNING",
+                        "evidence_tier": "TIER2_CONTEXTUAL_CANDIDATE_FOR_PRO_SEAT",
+                        "line": 1,
+                        "file": out_lbl,
+                        "min_de2000_deutan": round(float(de_val), 2),
+                        "detail": (
+                            f"Companion SVG '{svg_p.name}' fails Machado deuteranopia safety "
+                            f"(min_de2000_deutan={float(de_val):.2f} < 7.0)."
+                        ),
+                    }
+                )
+        except (OSError, ValueError, TypeError, KeyError, ImportError):
+            pass
+        return svg_hits
+
     _xtick_checked_svgs: set[Path] = set()
+    _svg_extra_checked: set[Path] = set()
     if _fdirs_audit:
         from .visual_forensics_v321 import (
             audit_canvas_footnote_and_inference_labels,
@@ -5524,6 +5560,12 @@ def audit_visual_bundle(
             if comp_svg.is_file():
                 _xtick_checked_svgs.add(comp_svg.resolve())
                 w_hits.extend(audit_xtick_label_collisions(svg_path=comp_svg, file_name=out_fname))
+                if comp_svg.resolve() not in _svg_extra_checked:
+                    _svg_extra_checked.add(comp_svg.resolve())
+                    for sh in _audit_svg_palette_and_hatch(comp_svg, out_fname):
+                        if str(sh.get("severity") or "").upper() == "WARNING":
+                            advisory_warnings_all.append(sh)
+                        all_findings.append(sh)
             elif entries_w:
                 w_hits.extend(audit_xtick_label_collisions(text_records=entries_w, file_name=out_fname))
             advisory_warnings_all.extend(w_hits)
@@ -5534,11 +5576,19 @@ def audit_visual_bundle(
         for img_raw in images:
             ip = Path(img_raw)
             comp_svg_i = ip if ip.suffix.lower() == ".svg" else ip.with_suffix(".svg")
-            if comp_svg_i.is_file() and comp_svg_i.resolve() not in _xtick_checked_svgs:
-                _xtick_checked_svgs.add(comp_svg_i.resolve())
-                xt_hits = audit_xtick_label_collisions(svg_path=comp_svg_i, file_name=ip.name)
-                advisory_warnings_all.extend(xt_hits)
-                all_findings.extend(xt_hits)
+            if comp_svg_i.is_file():
+                rsvg = comp_svg_i.resolve()
+                if rsvg not in _xtick_checked_svgs:
+                    _xtick_checked_svgs.add(rsvg)
+                    xt_hits = audit_xtick_label_collisions(svg_path=comp_svg_i, file_name=ip.name)
+                    advisory_warnings_all.extend(xt_hits)
+                    all_findings.extend(xt_hits)
+                if rsvg not in _svg_extra_checked:
+                    _svg_extra_checked.add(rsvg)
+                    for sh in _audit_svg_palette_and_hatch(comp_svg_i, ip.name):
+                        if str(sh.get("severity") or "").upper() == "WARNING":
+                            advisory_warnings_all.append(sh)
+                        all_findings.append(sh)
 
     blocking_findings = [
         f for f in all_findings if str(f.get("severity") or "HIGH").upper() != "WARNING"
