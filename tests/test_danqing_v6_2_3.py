@@ -17,7 +17,7 @@ from danqing.scene_graph_v5 import extract_scene_graph_v1
 
 
 def test_v623_p2_2_primitive_positive_lw_and_fontsize_guards() -> None:
-    assert danqing.__version__ == "6.2.3"
+    assert danqing.__version__ == "6.2.4"
     fig, ax = plt.subplots(figsize=(3.0, 2.0), dpi=100)
     with pytest.raises(ValueError, match="arrow_lw > 0"):
         primitives_v6.draw_paired_transition(ax, 1.0, 0.5, 0.8, arrow_lw=0.0)

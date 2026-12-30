@@ -2540,8 +2540,14 @@ def extract_scene_graph_v1(
                     eff_ap_a = _eff_artist_alpha(ap, a_ca_ap)
                     ap_z = float(ap.get_zorder() or 0.0)
                     ap_is_ldr, ap_dq_role = _parse_dq_gid_role(ap)
-                    sp_pt_a = [round(float(sp_d[0]) * px_to_pt, 2), round(float(sp_d[1]) * px_to_pt, 2)]
-                    ep_pt_a = [round(float(ep_d[0]) * px_to_pt, 2), round(float(ep_d[1]) * px_to_pt, 2)]
+                    sp_x_pt = float(sp_d[0]) * px_to_pt
+                    sp_y_pt = float(sp_d[1]) * px_to_pt
+                    ep_x_pt = float(ep_d[0]) * px_to_pt
+                    ep_y_pt = float(ep_d[1]) * px_to_pt
+                    if not all(math.isfinite(v) for v in (sp_x_pt, sp_y_pt, ep_x_pt, ep_y_pt)):
+                        raise ValueError("NON_FINITE_COORDS")
+                    sp_pt_a = [round(sp_x_pt, 2), round(sp_y_pt, 2)]
+                    ep_pt_a = [round(ep_x_pt, 2), round(ep_y_pt, 2)]
                     arrows.append(
                         {
                             "start_pt": sp_pt_a,
@@ -2631,6 +2637,8 @@ def extract_scene_graph_v1(
             try:
                 bb = tx.get_window_extent(renderer=renderer)
                 bx0, by0, bx1, by1 = float(bb.x0) * px_to_pt, float(bb.y0) * px_to_pt, float(bb.x1) * px_to_pt, float(bb.y1) * px_to_pt
+                if not all(math.isfinite(v) for v in (bx0, by0, bx1, by1)):
+                    bx0 = by0 = bx1 = by1 = 0.0
             except (RuntimeError, ValueError):
                 bx0 = by0 = bx1 = by1 = 0.0
             yc_pt = 0.5 * (by0 + by1)

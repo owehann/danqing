@@ -286,6 +286,9 @@ def draw_paired_transition(
     y_to = yc_f - eff_stagger
     xf = _require_finite(x_from, "x_from")
     xt = _require_finite(x_to, "x_to")
+    ms_f = _require_finite(markersize, "markersize")
+    if ms_f <= 0.0:
+        raise ValueError(f"draw_paired_transition requires markersize > 0, got {ms_f!r}.")
     _check_log_axis_pos(ax, xf, y_from, "draw_paired_transition(from)")
     _check_log_axis_pos(ax, xt, y_to, "draw_paired_transition(to)")
     if from_ci is not None:
@@ -310,7 +313,7 @@ def draw_paired_transition(
             orientation="h",
             color=from_color,
             marker=from_marker,
-            markersize=markersize,
+            markersize=ms_f,
             mfc=from_color,
             mec="#FFFFFF",
             mew=0.6,
@@ -322,7 +325,7 @@ def draw_paired_transition(
             claim_id=claim_id,
         )
     else:
-        (ln_f,) = ax.plot([xf], [y_from], marker=from_marker, color=from_color, mfc=from_color, mec="#FFFFFF", mew=0.6, ms=markersize, ls="none", label=from_label, zorder=base_marker_z)
+        (ln_f,) = ax.plot([xf], [y_from], marker=from_marker, color=from_color, mfc=from_color, mec="#FFFFFF", mew=0.6, ms=ms_f, ls="none", label=from_label, zorder=base_marker_z)
         _stamp_artist(ln_f, GID_CI_WHISKER, "whisker", claim_id)
         from_art = {"marker": ln_f, "caps": [], "bars": []}
 
@@ -336,7 +339,7 @@ def draw_paired_transition(
             orientation="h",
             color=to_color,
             marker=to_marker,
-            markersize=markersize,
+            markersize=ms_f,
             mfc="#FFFFFF",
             mec=to_color,
             mew=1.0,
@@ -348,7 +351,7 @@ def draw_paired_transition(
             claim_id=claim_id,
         )
     else:
-        (ln_t,) = ax.plot([xt], [y_to], marker=to_marker, color=to_color, mfc="#FFFFFF", mec=to_color, mew=1.0, ms=markersize, ls="none", label=to_label, zorder=base_marker_z)
+        (ln_t,) = ax.plot([xt], [y_to], marker=to_marker, color=to_color, mfc="#FFFFFF", mec=to_color, mew=1.0, ms=ms_f, ls="none", label=to_label, zorder=base_marker_z)
         _stamp_artist(ln_t, GID_CI_WHISKER, "whisker", claim_id)
         to_art = {"marker": ln_t, "caps": [], "bars": []}
 
@@ -411,11 +414,18 @@ def draw_callout_leader(
     arrowprops = dict(ann_kwargs.pop("arrowprops", {}) or {})
     arrowprops.setdefault("arrowstyle", "-")
     arrowprops.setdefault("color", color)
-    arrowprops.setdefault("lw", lw_f)
-    ap_lw_f = _require_finite(arrowprops.get("lw", lw_f), "lw")
-    if ap_lw_f <= 0.0:
-        raise ValueError(f"draw_callout_leader requires arrowprops['lw'] > 0, got {ap_lw_f!r}.")
-    arrowprops["lw"] = ap_lw_f
+    if "linewidth" in arrowprops:
+        ap_lwidth_f = _require_finite(arrowprops["linewidth"], "linewidth")
+        if ap_lwidth_f <= 0.0:
+            raise ValueError(f"draw_callout_leader requires arrowprops['linewidth'] > 0, got {ap_lwidth_f!r}.")
+        arrowprops["linewidth"] = ap_lwidth_f
+    if "lw" in arrowprops:
+        ap_lw_f = _require_finite(arrowprops["lw"], "lw")
+        if ap_lw_f <= 0.0:
+            raise ValueError(f"draw_callout_leader requires arrowprops['lw'] > 0, got {ap_lw_f!r}.")
+        arrowprops["lw"] = ap_lw_f
+    elif "linewidth" not in arrowprops:
+        arrowprops["lw"] = lw_f
     arrowprops["shrinkA"] = max(_require_finite(arrowprops.get("shrinkA", eff_shrink_a), "shrinkA"), 4.0)
     arrowprops["shrinkB"] = max(_require_finite(arrowprops.get("shrinkB", eff_shrink_b), "shrinkB"), 2.0)
     ann = ax.annotate(
