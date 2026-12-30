@@ -1068,6 +1068,18 @@ def check_label_or_legend_curve_rug_occlusion(scene: Mapping[str, Any]) -> List[
     return hits
 
 
+def _is_active_whisker_seg(ws: Any) -> bool:
+    """Exclude transparent (alpha <= 0.05) and callout-leader entries from CI whisker geometry checks."""
+    if not isinstance(ws, Mapping):
+        return False
+    raw_wa = ws.get("alpha")
+    if isinstance(raw_wa, (int, float)) and not isinstance(raw_wa, bool) and float(raw_wa) <= 0.05:
+        return False
+    if bool(ws.get("is_leader")) or str(ws.get("role") or "").strip().lower() == "leader":
+        return False
+    return True
+
+
 @register_visual_rule(
     "ERRORBAR_OR_WHISKER_SPINE_CLIPPING",
     tier="TIER1_HARD_BLOCK_PROVEN",
@@ -1081,7 +1093,7 @@ def check_errorbar_or_whisker_spine_clipping(scene: Mapping[str, Any]) -> List[D
         ax_idx = int(ax.get("axes_index") or 0)
         if bool(ax.get("clipping_disclosed")):
             continue
-        clipped = [w for w in (ax.get("whisker_segments_pt") or []) if bool(w.get("hits_spine_lim"))]
+        clipped = [w for w in (ax.get("whisker_segments_pt") or []) if _is_active_whisker_seg(w) and bool(w.get("hits_spine_lim"))]
         if clipped:
             sides = sorted({str(w.get("side") or "edge") for w in clipped})
             hits.append({
@@ -1546,7 +1558,7 @@ def check_text_halo_whisker_occlusion(scene: Mapping[str, Any]) -> List[Dict[str
     fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
     for ax in scene.get("axes") or []:
         ax_idx = int(ax.get("axes_index") or 0)
-        whiskers = list(ax.get("whisker_segments_pt") or [])
+        whiskers = [w for w in (ax.get("whisker_segments_pt") or []) if _is_active_whisker_seg(w)]
         if not whiskers:
             continue
         for tn in ax.get("text_nodes") or []:
@@ -1704,6 +1716,8 @@ def check_text_or_halo_refline_or_whisker_occlusion(scene: Mapping[str, Any]) ->
                             break
                 # (a2) Halo slicing dashed/dotted CI whiskers (solid already covered by TEXT_HALO_WHISKER_OCCLUSION, also catch here)
                 for ws in whiskers:
+                    if not _is_active_whisker_seg(ws):
+                        continue
                     ls_w = str(ws.get("linestyle") or "-")
                     if matched_ref and ls_w == "-":
                         continue
@@ -1732,6 +1746,8 @@ def check_text_or_halo_refline_or_whisker_occlusion(scene: Mapping[str, Any]) ->
                 if _hex_lum01(t_col) > 0.55:
                     continue
                 for ws in whiskers:
+                    if not _is_active_whisker_seg(ws):
+                        continue
                     if float(ws.get("alpha", 1.0)) <= 0.15:
                         continue
                     w_col = str(ws.get("color_hex") or "#000000")
@@ -2427,7 +2443,8 @@ def check_ci_whisker_buried_under_marker(scene: Mapping[str, Any]) -> List[Dict[
         ]
         h_ws = [
             w for w in (ax.get("whisker_segments_pt") or [])
-            if str(w.get("orientation") or "") == "h"
+            if _is_active_whisker_seg(w)
+            and str(w.get("orientation") or "") == "h"
             and isinstance(w.get("p0_pt"), (list, tuple)) and len(w["p0_pt"]) == 2
             and isinstance(w.get("p1_pt"), (list, tuple)) and len(w["p1_pt"]) == 2
         ]
@@ -3234,12 +3251,7 @@ def check_marker_occludes_adjacent_ci_whisker(scene: Mapping[str, Any]) -> List[
             continue
         whiskers = []
         for w_i, ws in enumerate(whiskers_raw):
-            if not isinstance(ws, Mapping):
-                continue
-            raw_wa = ws.get("alpha")
-            if isinstance(raw_wa, (int, float)) and not isinstance(raw_wa, bool) and float(raw_wa) <= 0.05:
-                continue
-            if bool(ws.get("is_leader")):
+            if not _is_active_whisker_seg(ws):
                 continue
             p0, p1 = ws.get("p0_pt"), ws.get("p1_pt")
             if not (isinstance(p0, (list, tuple)) and isinstance(p1, (list, tuple)) and len(p0) == 2 and len(p1) == 2):
@@ -3342,6 +3354,347 @@ def check_marker_occludes_adjacent_ci_whisker(scene: Mapping[str, Any]) -> List[
     return hits
 
 
+def _svg_text_bbox_pt(t_el: Any, text_path_cls: Any = None, font_props_cls: Any = None) -> List[float] | None:
+    """Compute tight SVG text bbox (y-down pt) using Matplotlib TextPath when available."""
+    txt = str(t_el.text or "").strip()
+    if not txt:
+        return None
+    style_s = str(t_el.attrib.get("style") or "")
+    st: Dict[str, str] = {}
+    for part in style_s.split(";"):
+        if ":" in part:
+            k, v = part.split(":", 1)
+            st[k.strip().lower()] = v.strip()
+    if st.get("display", "").lower() == "none" or st.get("visibility", "").lower() == "hidden":
+        return None
+    op_raw = st.get("opacity")
+    if op_raw is not None:
+        try:
+            if float(op_raw) <= 0.05:
+                return None
+        except ValueError:
+            pass
+    fs_m = re.search(r"([0-9.]+)", st.get("font-size", "8"))
+    fs = float(fs_m.group(1)) if fs_m else 8.0
+    wt = st.get("font-weight", "normal")
+    anchor = st.get("text-anchor", "start")
+    try:
+        x = float(t_el.attrib.get("x") or 0.0)
+        y = float(t_el.attrib.get("y") or 0.0)
+    except ValueError:
+        return None
+    tr = str(t_el.attrib.get("transform") or "")
+    tx = ty = 0.0
+    m_tr = re.search(r"translate\(\s*([+-]?[0-9.eE+-]+)[\s,]+([+-]?[0-9.eE+-]+)\s*\)", tr)
+    if m_tr:
+        tx, ty = float(m_tr.group(1)), float(m_tr.group(2))
+    deg = 0.0
+    rcx, rcy = x, y
+    m_rot = re.search(
+        r"rotate\(\s*([+-]?[0-9.eE+-]+)(?:[\s,]+([+-]?[0-9.eE+-]+)[\s,]+([+-]?[0-9.eE+-]+))?\s*\)",
+        tr,
+    )
+    if m_rot:
+        deg = float(m_rot.group(1))
+        if m_rot.group(2) is not None and m_rot.group(3) is not None:
+            rcx, rcy = float(m_rot.group(2)), float(m_rot.group(3))
+    if text_path_cls is not None and font_props_cls is not None:
+        try:
+            fp = font_props_cls(family=["DejaVu Sans", "Arial", "Helvetica"], weight=wt)
+            ext = text_path_cls((0.0, 0.0), txt, size=fs, prop=fp).get_extents()
+            bw = float(ext.width)
+            bx0_r, bx1_r = float(ext.x0), float(ext.x1)
+            by0_r, by1_r = float(ext.y0), float(ext.y1)
+        except (RuntimeError, ValueError):
+            bw = 0.58 * fs * len(txt)
+            bx0_r, bx1_r, by0_r, by1_r = 0.0, bw, -0.18 * fs, 0.78 * fs
+    else:
+        bw = 0.58 * fs * len(txt)
+        bx0_r, bx1_r, by0_r, by1_r = 0.0, bw, -0.18 * fs, 0.78 * fs
+    if anchor == "middle":
+        x0, x1 = x - 0.5 * bw, x + 0.5 * bw
+    elif anchor == "end":
+        x0, x1 = x - bw, x
+    else:
+        x0, x1 = x + bx0_r, x + bx1_r
+    y0, y1 = y - by1_r, y - by0_r
+    if abs(deg) > 0.1:
+        rad = math.radians(deg)
+        cs, sn = math.cos(rad), math.sin(rad)
+        corners = []
+        for px, py in ((x0, y0), (x1, y0), (x1, y1), (x0, y1)):
+            dx, dy = px - rcx, py - rcy
+            corners.append((rcx + dx * cs - dy * sn + tx, rcy + dx * sn + dy * cs + ty))
+        return [min(p[0] for p in corners), min(p[1] for p in corners), max(p[0] for p in corners), max(p[1] for p in corners)]
+    return [x0 + tx, y0 + ty, x1 + tx, y1 + ty]
+
+
+def _load_svg_colorbar_axes_fallback(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    """Lazy SVG fallback extracting colorbar title/tick bboxes for legacy scene graphs lacking `colorbar_axes`."""
+    svg_path = str(scene.get("_svg_path") or "")
+    if not svg_path:
+        return []
+    from pathlib import Path
+    import xml.etree.ElementTree as ET
+
+    sp = Path(svg_path)
+    if not sp.is_file():
+        return []
+    try:
+        root = ET.fromstring(sp.read_bytes())
+    except (OSError, ET.ParseError):
+        return []
+    try:
+        from matplotlib.font_manager import FontProperties as _MplFP
+        from matplotlib.textpath import TextPath as _MplTP
+    except ImportError:
+        _MplFP = None
+        _MplTP = None
+
+    vb_parts = str(root.attrib.get("viewBox") or "").split()
+    vb_w = float(vb_parts[2]) if len(vb_parts) == 4 else 0.0
+    _tw_in = scene.get("target_width_in")
+    if isinstance(_tw_in, (int, float)) and not isinstance(_tw_in, bool) and float(_tw_in) > 0.0 and vb_w > 0.0:
+        svg_scale = (float(_tw_in) * 72.0) / vb_w
+    else:
+        _sf = scene.get("scale_factor")
+        svg_scale = float(_sf) if isinstance(_sf, (int, float)) and not isinstance(_sf, bool) and float(_sf) > 0.0 else 1.0
+
+    sg_idxs = {int(a.get("axes_index")) for a in (scene.get("axes") or []) if a.get("axes_index") is not None}
+    pmap = {c: p for p in root.iter() for c in p}
+    out: List[Dict[str, Any]] = []
+    for el in root.iter():
+        if el.tag.split("}", 1)[-1] != "g":
+            continue
+        gid = str(el.attrib.get("id") or "")
+        m_ax = re.fullmatch(r"axes_(\d+)", gid)
+        if not m_ax:
+            continue
+        ai = int(m_ax.group(1)) - 1
+        if ai in sg_idxs:
+            continue
+        has_cb_artist = False
+        n_xticks = 0
+        n_yticks = 0
+        titles: List[Dict[str, Any]] = []
+        tick_labels: List[Dict[str, Any]] = []
+        for sub in el.iter():
+            sid = str(sub.attrib.get("id") or "")
+            if sid.startswith(("QuadMesh_", "image", "PatchCollection_")):
+                has_cb_artist = True
+            elif sid.startswith("xtick_"):
+                n_yticks += 0
+                n_xticks += 1
+            elif sid.startswith("ytick_"):
+                n_yticks += 1
+            if sub.tag.split("}", 1)[-1] == "text":
+                cur = sub
+                in_tick = False
+                while cur is not el and cur in pmap:
+                    cid = str(pmap[cur].attrib.get("id") or "")
+                    if cid.startswith(("xtick_", "ytick_")):
+                        in_tick = True
+                        break
+                    cur = pmap[cur]
+                bb = _svg_text_bbox_pt(sub, _MplTP, _MplFP)
+                if bb is None:
+                    continue
+                bb_sc = [round(v * svg_scale, 2) for v in bb]
+                rec = {"text": str(sub.text or "").strip(), "bbox_pt": bb_sc, "role": "tick" if in_tick else "colorbar_title"}
+                if in_tick:
+                    tick_labels.append(rec)
+                else:
+                    titles.append(rec)
+        # Require colorbar signature: mappable artist AND ticks on only one axis (or both lists populated on excluded axes)
+        if has_cb_artist and ((n_xticks == 0) != (n_yticks == 0)) and titles and tick_labels:
+            out.append({"axes_index": ai, "axes_gid": gid, "titles": titles, "tick_labels": tick_labels, "source": "svg_fallback"})
+    return out
+
+
+@register_visual_rule(
+    "COLORBAR_TITLE_TICK_COLLISION",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag colorbar title/label/header text bboxes overlapping their own tick-label bboxes by > 0.5 pt in both X and Y.",
+)
+def check_colorbar_title_tick_collision(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    if "colorbar_axes" in scene and isinstance(scene.get("colorbar_axes"), list):
+        cb_axes = list(scene.get("colorbar_axes") or [])
+    else:
+        cb_axes = _load_svg_colorbar_axes_fallback(scene)
+    for cb in cb_axes:
+        if not isinstance(cb, Mapping):
+            continue
+        ai = int(cb.get("axes_index") or 0)
+        cb_gid = str(cb.get("axes_gid") or f"axes_{ai + 1}")
+        titles = list(cb.get("titles") or [])
+        ticks = list(cb.get("tick_labels") or [])
+        seen_pairs: set[Tuple[str, str]] = set()
+        for t_node in titles:
+            t_bb = t_node.get("bbox_pt") or []
+            t_txt = str(t_node.get("text") or "").strip()
+            if not t_txt or not _bbox_valid(t_bb):
+                continue
+            for k_node in ticks:
+                k_bb = k_node.get("bbox_pt") or []
+                k_txt = str(k_node.get("text") or "").strip()
+                if not k_txt or not _bbox_valid(k_bb):
+                    continue
+                ox, oy = _overlap_dims(t_bb, k_bb)
+                if ox > 0.5 and oy > 0.5:
+                    pk = (t_txt, k_txt)
+                    if pk in seen_pairs:
+                        continue
+                    seen_pairs.add(pk)
+                    hits.append({
+                        "rule_code": "COLORBAR_TITLE_TICK_COLLISION",
+                        "severity": "HIGH",
+                        "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                        "line": 1,
+                        "file": fname,
+                        "axes_index": ai,
+                        "axes_gid": cb_gid,
+                        "title_text": t_txt[:60],
+                        "tick_text": k_txt[:60],
+                        "overlap_x_pt": round(ox, 2),
+                        "overlap_y_pt": round(oy, 2),
+                        "source": str(cb.get("source") or "live_scene_graph"),
+                        "detail": (
+                            f"Colorbar {cb_gid} title {t_txt!r} collides with tick label {k_txt!r} "
+                            f"(overlap {ox:.2f} x {oy:.2f} pt > 0.5 pt)."
+                        ),
+                    })
+    return hits
+
+
+def _strict_seg_intersect_params(
+    p0: Tuple[float, float],
+    p1: Tuple[float, float],
+    q0: Tuple[float, float],
+    q1: Tuple[float, float],
+) -> Tuple[float, float, float, float] | None:
+    """Return `(t_p, t_q, ix, iy)` when segments strictly cross at `0.05 < t_p, t_q < 0.95`."""
+    dx1, dy1 = p1[0] - p0[0], p1[1] - p0[1]
+    dx2, dy2 = q1[0] - q0[0], q1[1] - q0[1]
+    det = dx1 * dy2 - dy1 * dx2
+    if abs(det) < 1e-9:
+        return None
+    rx, ry = q0[0] - p0[0], q0[1] - p0[1]
+    tp = (rx * dy2 - ry * dx2) / det
+    tq = (rx * dy1 - ry * dx1) / det
+    if 0.05 < tp < 0.95 and 0.05 < tq < 0.95:
+        return tp, tq, p0[0] + tp * dx1, p0[1] + tp * dy1
+    return None
+
+
+def _pt_to_bbox_dist(px: float, py: float, bb: Sequence[float]) -> float:
+    dx = max(float(bb[0]) - px, 0.0, px - float(bb[2]))
+    dy = max(float(bb[1]) - py, 0.0, py - float(bb[3]))
+    return math.hypot(dx, dy)
+
+
+@register_visual_rule(
+    "LEADER_CROSSES_WHISKER_SHAFT",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag diagonal callout leader segments strictly crossing the interior shaft of a different point's opaque CI whisker.",
+)
+def check_leader_crosses_whisker_shaft(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    for i, ax in enumerate(scene.get("axes") or []):
+        ax_idx = int(ax.get("axes_index") if ax.get("axes_index") is not None else i)
+        whiskers = [w for w in (ax.get("whisker_segments_pt") or []) if _is_active_whisker_seg(w)]
+        raw_ldrs = list(ax.get("leader_line_segments") or [])
+        if not whiskers or not raw_ldrs:
+            continue
+        diag_ldrs: List[Tuple[int, Mapping[str, Any], float, float, float, float, bool]] = []
+        for l_i, ld in enumerate(raw_ldrs):
+            if not isinstance(ld, Mapping):
+                continue
+            raw_la = ld.get("alpha")
+            if isinstance(raw_la, (int, float)) and not isinstance(raw_la, bool) and float(raw_la) <= 0.05:
+                continue
+            lp0, lp1 = ld.get("p0_pt"), ld.get("p1_pt")
+            if not (isinstance(lp0, (list, tuple)) and isinstance(lp1, (list, tuple)) and len(lp0) == 2 and len(lp1) == 2):
+                continue
+            lx0, ly0, lx1, ly1 = float(lp0[0]), float(lp0[1]), float(lp1[0]), float(lp1[1])
+            if abs(lx1 - lx0) <= 1.5 or abs(ly1 - ly0) <= 1.5:
+                continue
+            if math.hypot(lx1 - lx0, ly1 - ly0) < 8.0:
+                continue
+            explicit_ldr = bool(ld.get("is_leader")) or str(ld.get("role") or "").strip().lower() == "leader"
+            diag_ldrs.append((l_i, ld, lx0, ly0, lx1, ly1, explicit_ldr))
+        if not diag_ldrs:
+            continue
+        has_explicit = any(t[6] for t in diag_ldrs)
+        # Skip dense paired-patient slopegraphs when segments are not explicitly tagged as leaders
+        if len(diag_ldrs) > 15 and not has_explicit:
+            continue
+        pts_non_curve = [
+            p for p in (ax.get("plotted_points") or [])
+            if isinstance(p, Mapping) and not bool(p.get("from_curve"))
+            and isinstance(p.get("x_pt"), (int, float)) and isinstance(p.get("y_pt"), (int, float))
+        ]
+        ax_text_bbs = [
+            t["bbox_pt"] for t in (ax.get("text_nodes") or [])
+            if isinstance(t, Mapping) and str(t.get("role") or "") == "axes_text" and _bbox_valid(t.get("bbox_pt"))
+        ]
+        for l_i, ld, lx0, ly0, lx1, ly1, explicit_ldr in diag_ldrs:
+            d0p = min((math.hypot(lx0 - float(p["x_pt"]), ly0 - float(p["y_pt"])) for p in pts_non_curve), default=1e9)
+            d1p = min((math.hypot(lx1 - float(p["x_pt"]), ly1 - float(p["y_pt"])) for p in pts_non_curve), default=1e9)
+            d0t = min((_pt_to_bbox_dist(lx0, ly0, bb) for bb in ax_text_bbs), default=1e9)
+            d1t = min((_pt_to_bbox_dist(lx1, ly1, bb) for bb in ax_text_bbs), default=1e9)
+            is_point_to_text = (d0p <= 6.0 and d1t <= 12.0) or (d1p <= 6.0 and d0t <= 12.0)
+            is_trajectory_pair = d0p <= 3.0 and d1p <= 3.0
+            if explicit_ldr:
+                if is_trajectory_pair and not (d0t <= 12.0 or d1t <= 12.0):
+                    continue
+            else:
+                if is_trajectory_pair or not is_point_to_text:
+                    continue
+            for w_i, ws in enumerate(whiskers):
+                wp0, wp1 = ws.get("p0_pt"), ws.get("p1_pt")
+                if not (isinstance(wp0, (list, tuple)) and isinstance(wp1, (list, tuple)) and len(wp0) == 2 and len(wp1) == 2):
+                    continue
+                wx0, wy0, wx1, wy1 = float(wp0[0]), float(wp0[1]), float(wp1[0]), float(wp1[1])
+                if not (abs(wx1 - wx0) <= 0.8 or abs(wy1 - wy0) <= 0.8):
+                    continue
+                ix = _strict_seg_intersect_params((lx0, ly0), (lx1, ly1), (wx0, wy0), (wx1, wy1))
+                if ix is None:
+                    continue
+                t_ldr, t_w, ix_x, ix_y = ix
+                end_dist_min = min(
+                    _point_to_seg_dist(lx0, ly0, wx0, wy0, wx1, wy1),
+                    _point_to_seg_dist(lx1, ly1, wx0, wy0, wx1, wy1),
+                )
+                if end_dist_min <= 2.5:
+                    continue
+                hits.append({
+                    "rule_code": "LEADER_CROSSES_WHISKER_SHAFT",
+                    "severity": "HIGH",
+                    "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                    "line": 1,
+                    "file": fname,
+                    "axes_index": ax_idx,
+                    "leader_index": l_i,
+                    "whisker_index": w_i,
+                    "t_leader": round(t_ldr, 3),
+                    "t_whisker": round(t_w, 3),
+                    "intersection_pt": [round(ix_x, 2), round(ix_y, 2)],
+                    "leader_color_hex": str(ld.get("color_hex") or ""),
+                    "whisker_color_hex": str(ws.get("color_hex") or ""),
+                    "detail": (
+                        f"Axes[{ax_idx}] callout leader[{l_i}] ({lx0:.2f}, {ly0:.2f})->({lx1:.2f}, {ly1:.2f}) "
+                        f"strictly crosses whisker[{w_i}] shaft at ({ix_x:.2f}, {ix_y:.2f}) pt "
+                        f"(t_ldr={t_ldr:.3f}, t_w={t_w:.3f})."
+                    ),
+                })
+    return hits
+
+
 __all__ = [
     "check_adjacent_xtick_fusion",
     "check_arrow_occluded_by_text_bbox",
@@ -3349,6 +3702,7 @@ __all__ = [
     "check_broken_axis_undisclosed_scale_distortion",
     "check_ci_whisker_buried_under_marker",
     "check_collinear_leader_inflates_errorbar",
+    "check_colorbar_title_tick_collision",
     "check_cross_axes_xtick_title_collision",
     "check_cross_panel_text_or_spine_intrusion",
     "check_data_marker_collision",
@@ -3357,6 +3711,7 @@ __all__ = [
     "check_footer_line_strikethrough",
     "check_intra_axes_text_spine_collision",
     "check_label_or_legend_curve_rug_occlusion",
+    "check_leader_crosses_whisker_shaft",
     "check_leader_crosses_whisker_tip",
     "check_leader_endpoint_text_center_collision",
     "check_legend_hatch_fill_parity_mismatch",

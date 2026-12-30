@@ -5073,10 +5073,45 @@ def verify_figure_provenance_bundle(
                                 }
                             )
                         else:
-                            child_canvas_manifests.append(cm_obj)
-                            for cp_rec in cm_obj.get("cutpoint_records") or []:
-                                if isinstance(cp_rec, dict):
-                                    all_bundle_cutpoints.append({**cp_rec, "file": cp_p.name})
+                            child_ok = True
+                            if cm_obj.get("strict_passed") is not True:
+                                child_ok = False
+                                findings.append(
+                                    {
+                                        "rule_code": "CANVAS_MANIFEST_FAILED",
+                                        "severity": "CRITICAL",
+                                        "line": 1,
+                                        "file": cp_p.name,
+                                        "detail": (
+                                            f"Child canvas manifest '{cp_p.name}' has strict_passed={cm_obj.get('strict_passed')!r} "
+                                            f"(blocking_errors={cm_obj.get('blocking_errors') or []})."
+                                        ),
+                                    }
+                                )
+                            _cm_ha = cm_obj.get("hit_arrays") if isinstance(cm_obj.get("hit_arrays"), dict) else {}
+                            for _hk in _PROVENANCE_HIT_KEYS:
+                                _hits_top = cm_obj.get(_hk)
+                                _hits_nested = _cm_ha.get(_hk)
+                                _hits = _hits_top if isinstance(_hits_top, list) and _hits_top else (
+                                    _hits_nested if isinstance(_hits_nested, list) and _hits_nested else []
+                                )
+                                if _hits:
+                                    child_ok = False
+                                    _fh = _hits[0]
+                                    findings.append(
+                                        {
+                                            "rule_code": str(_fh.get("rule_code", _hk.upper())) if isinstance(_fh, dict) else _hk.upper(),
+                                            "severity": str(_fh.get("severity", "CRITICAL")) if isinstance(_fh, dict) else "CRITICAL",
+                                            "line": 1,
+                                            "file": cp_p.name,
+                                            "detail": f"Child canvas manifest '{cp_p.name}' contains {len(_hits)} live hit(s) in {_hk}",
+                                        }
+                                    )
+                            if child_ok:
+                                child_canvas_manifests.append(cm_obj)
+                                for cp_rec in cm_obj.get("cutpoint_records") or []:
+                                    if isinstance(cp_rec, dict):
+                                        all_bundle_cutpoints.append({**cp_rec, "file": cp_p.name})
                 except (OSError, json.JSONDecodeError, ValueError, TypeError) as exc:
                     findings.append(
                         {

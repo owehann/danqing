@@ -1226,6 +1226,102 @@ def _extract_art_direction_for_ax(
     }
 
 
+def _extract_colorbar_entry(ax: Any, ax_idx: int, renderer: Any, px_to_pt: float, scale: float) -> Dict[str, Any]:
+    """Capture colorbar title/label/text and tick-label bboxes without polluting primary panel alignment."""
+    try:
+        cb_bb = ax.get_window_extent(renderer=renderer)
+        cb_w_px = max(0.0, float(cb_bb.width))
+        cb_h_px = max(0.0, float(cb_bb.height))
+        cb_bb_pt = [
+            round(float(cb_bb.x0) * px_to_pt, 2),
+            round(float(cb_bb.y0) * px_to_pt, 2),
+            round(float(cb_bb.x1) * px_to_pt, 2),
+            round(float(cb_bb.y1) * px_to_pt, 2),
+        ]
+    except (RuntimeError, ValueError):
+        cb_w_px = cb_h_px = 0.0
+        cb_bb_pt = [0.0, 0.0, 0.0, 0.0]
+
+    def _text_entries(tx: Any, role: str) -> List[Dict[str, Any]]:
+        if tx is None or not tx.get_visible():
+            return []
+        raw_t = str(tx.get_text() or "").strip()
+        if not raw_t:
+            return []
+        rot = round(float(tx.get_rotation() or 0.0), 2)
+        fs = float(tx.get_fontsize() or 0.0)
+        eff_pt = round(fs * scale, 2)
+        try:
+            bb = tx.get_window_extent(renderer=renderer)
+            bx0, by0, bx1, by1 = float(bb.x0) * px_to_pt, float(bb.y0) * px_to_pt, float(bb.x1) * px_to_pt, float(bb.y1) * px_to_pt
+        except (RuntimeError, ValueError):
+            return []
+        lines = [ln for ln in raw_t.splitlines() if ln.strip()]
+        if len(lines) <= 1 or abs(rot) >= 1.0:
+            return [{
+                "role": role,
+                "text": raw_t,
+                "rotation": rot,
+                "eff_font_pt": eff_pt,
+                "bbox_pt": [round(bx0, 2), round(by0, 2), round(bx1, 2), round(by1, 2)],
+            }]
+        # Per-line tight horizontal bboxes for multi-line unrotated colorbar headers (e.g. "Δρ\n(±0.85)")
+        from matplotlib.textpath import TextPath as _MplTextPath
+
+        fp = tx.get_fontproperties()
+        ha = str(tx.get_horizontalalignment() or "left").lower()
+        line_h = max(0.5, (by1 - by0) / float(len(lines)))
+        out_rows: List[Dict[str, Any]] = []
+        for li, ltxt in enumerate(lines):
+            ly1 = by1 - li * line_h
+            ly0 = by1 - (li + 1) * line_h
+            try:
+                l_w = float(_MplTextPath((0.0, 0.0), ltxt, size=max(fs * scale, 0.5), prop=fp).get_extents().width)
+            except (RuntimeError, ValueError):
+                l_w = bx1 - bx0
+            l_w = max(0.5, min(l_w, bx1 - bx0))
+            if ha == "center":
+                lx0 = 0.5 * (bx0 + bx1) - 0.5 * l_w
+                lx1 = lx0 + l_w
+            elif ha == "right":
+                lx1 = bx1
+                lx0 = lx1 - l_w
+            else:
+                lx0 = bx0
+                lx1 = lx0 + l_w
+            out_rows.append({
+                "role": role,
+                "text": ltxt,
+                "rotation": rot,
+                "eff_font_pt": eff_pt,
+                "bbox_pt": [round(lx0, 2), round(ly0, 2), round(lx1, 2), round(ly1, 2)],
+            })
+        return out_rows
+
+    titles: List[Dict[str, Any]] = []
+    titles.extend(_text_entries(getattr(ax, "title", None), "colorbar_title"))
+    if getattr(ax, "xaxis", None) is not None:
+        titles.extend(_text_entries(getattr(ax.xaxis, "label", None), "colorbar_xlabel"))
+    if getattr(ax, "yaxis", None) is not None:
+        titles.extend(_text_entries(getattr(ax.yaxis, "label", None), "colorbar_ylabel"))
+    for tx_extra in getattr(ax, "texts", ()):
+        titles.extend(_text_entries(tx_extra, "colorbar_text"))
+
+    tick_labels: List[Dict[str, Any]] = []
+    for tl in ax.get_xticklabels():
+        tick_labels.extend(_text_entries(tl, "xticklabel"))
+    for tl in ax.get_yticklabels():
+        tick_labels.extend(_text_entries(tl, "yticklabel"))
+
+    return {
+        "axes_index": ax_idx,
+        "axes_bbox_pt": cb_bb_pt,
+        "orientation": "horizontal" if cb_w_px >= cb_h_px else "vertical",
+        "titles": titles,
+        "tick_labels": tick_labels,
+    }
+
+
 def extract_scene_graph_v1(
     fig: Any,
     *,
@@ -1307,10 +1403,12 @@ def extract_scene_graph_v1(
     all_ax_bg_entries: Dict[int, List[Tuple[float, float, int, List[float], str, float]]] = {}
     ax_text_meta_by_idx: Dict[int, List[Tuple[Dict[str, Any], Optional[Dict[str, Any]], float, float, float, str, float, float, str]]] = {}
     axes_payload: List[Dict[str, Any]] = []
+    colorbar_axes: List[Dict[str, Any]] = []
     panel_header_boxes_pt: List[Dict[str, Any]] = []
     for ax_idx, ax in enumerate(getattr(fig, "axes", ())):
-        # Skip pure colorbar axes, hidden axes, and zoom insets as primary data panels
+        # Keep pure colorbar axes excluded from primary data panels, but record title/tick geometry separately
         if getattr(ax, "_colorbar", None) is not None or str(ax.get_label() or "") == "<colorbar>":
+            colorbar_axes.append(_extract_colorbar_entry(ax, ax_idx, renderer, px_to_pt, scale))
             continue
         if not ax.get_visible() or getattr(ax, "_danqing_zoom_inset", False):
             continue
@@ -2715,6 +2813,7 @@ def extract_scene_graph_v1(
         "figure_legends": figure_legends,
         "figure_footer_right_margin_pt": fig_footer_rmargin_pt,
         "panel_header_boxes_pt": panel_header_boxes_pt,
+        "colorbar_axes": colorbar_axes,
         "axes": axes_payload,
     }
     scene["scene_sha256"] = _canon_sha256(scene)

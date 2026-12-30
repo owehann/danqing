@@ -25,6 +25,19 @@
     "figure_legends": { "type": "array", "items": { "type": "object" } },
     "figure_footer_right_margin_pt": { "type": ["number", "null"] },
     "panel_header_boxes_pt": { "type": "array", "items": { "type": "object" } },
+    "colorbar_axes": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "properties": {
+          "axes_index": { "type": "integer", "minimum": 0 },
+          "axes_bbox_pt": { "type": "array", "items": { "type": "number" }, "minItems": 4, "maxItems": 4 },
+          "orientation": { "type": "string", "enum": ["horizontal", "vertical"] },
+          "titles": { "type": "array", "items": { "type": "object" } },
+          "tick_labels": { "type": "array", "items": { "type": "object" } }
+        }
+      }
+    },
     "figure_size_in": {
       "type": "array",
       "items": { "type": "number", "exclusiveMinimum": 0 },

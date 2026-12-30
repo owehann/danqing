@@ -723,7 +723,14 @@ def check_legend_diamond_aspect_parity(scene: Mapping[str, Any]) -> List[Dict[st
     svg_root = _svg_load_root(str(scene.get("_svg_path") or ""))
     if svg_root is not None:
         vb_parts = str(svg_root.get("viewBox") or "").split()
+        vb_w = float(vb_parts[2]) if len(vb_parts) == 4 else 0.0
         vb_h = float(vb_parts[3]) if len(vb_parts) == 4 else 0.0
+        _tw_in = scene.get("target_width_in")
+        if isinstance(_tw_in, (int, float)) and not isinstance(_tw_in, bool) and float(_tw_in) > 0.0 and vb_w > 0.0:
+            svg_scale = (float(_tw_in) * 72.0) / vb_w
+        else:
+            _sf = scene.get("scale_factor")
+            svg_scale = float(_sf) if isinstance(_sf, (int, float)) and not isinstance(_sf, bool) and float(_sf) > 0.0 else 1.0
         owner_map: Dict[int, int] = {}
         for ax_el in _iter_svg_desc(svg_root):
             agid = str(ax_el.get("id") or "")
@@ -762,8 +769,8 @@ def check_legend_diamond_aspect_parity(scene: Mapping[str, Any]) -> List[Dict[st
                 nv_d = sum(1 for x, y in pts if abs(x - mx_d) < 0.15 * w_d and abs(y - my_d) > 0.35 * h_d)
                 nh_d = sum(1 for x, y in pts if abs(y - my_d) < 0.15 * h_d and abs(x - mx_d) > 0.35 * w_d)
                 if nv_d == 2 and nh_d == 2:
-                    cx_mpl = mx_d
-                    cy_mpl = (vb_h - my_d) if vb_h > 0.0 else my_d
+                    cx_mpl = mx_d * svg_scale
+                    cy_mpl = ((vb_h - my_d) if vb_h > 0.0 else my_d) * svg_scale
                     if own_ax >= 0:
                         live_list = live_checked_bboxes_by_ax.get(own_ax, [])
                         used_set = used_ax_live.setdefault(own_ax, set())
@@ -791,11 +798,11 @@ def check_legend_diamond_aspect_parity(scene: Mapping[str, Any]) -> List[Dict[st
                             "axes_index": own_ax,
                             "legend_id": lgid,
                             "aspect_ratio": round(ar_f, 3),
-                            "width_pt": round(w_d, 3),
-                            "height_pt": round(h_d, 3),
+                            "width_pt": round(w_d * svg_scale, 3),
+                            "height_pt": round(h_d * svg_scale, 3),
                             "detail": (
                                 f"{lgid} diamond patch has distorted aspect ratio "
-                                f"W/H={ar_f:.3f} (W={w_d:.2f} pt, H={h_d:.2f} pt; allowed [0.87, 1.15])."
+                                f"W/H={ar_f:.3f} (W={w_d * svg_scale:.2f} pt, H={h_d * svg_scale:.2f} pt; allowed [0.87, 1.15])."
                             ),
                         })
     return hits
@@ -863,6 +870,60 @@ def _sample_svg_path_poly_dense(d_s: str) -> List[Tuple[float, float]]:
     if len(dedup) >= 2 and math.hypot(dedup[0][0] - dedup[-1][0], dedup[0][1] - dedup[-1][1]) <= 1e-6:
         dedup.pop()
     return dedup
+
+
+def _is_convex_poly(poly: List[Tuple[float, float]]) -> bool:
+    n = len(poly)
+    if n < 3:
+        return False
+    sign = 0.0
+    for i in range(n):
+        x0, y0 = poly[i]
+        x1, y1 = poly[(i + 1) % n]
+        x2, y2 = poly[(i + 2) % n]
+        cross = (x1 - x0) * (y2 - y1) - (y1 - y0) * (x2 - x1)
+        if abs(cross) <= 1e-7:
+            continue
+        if sign == 0.0:
+            sign = 1.0 if cross > 0.0 else -1.0
+        elif (cross > 0.0) != (sign > 0.0):
+            return False
+    return sign != 0.0
+
+
+def _clipped_inset_poly_area(poly: List[Tuple[float, float]], planes: List[Tuple[float, float, float]]) -> float:
+    """Clip polygon against inward half-planes (nx*x + ny*y >= c) and return shoelace area."""
+    pts = list(poly)
+    for nx, ny, c in planes:
+        if len(pts) < 3:
+            return 0.0
+        out: List[Tuple[float, float]] = []
+        n = len(pts)
+        for i in range(n):
+            ax, ay = pts[i]
+            bx, by = pts[(i + 1) % n]
+            da = nx * ax + ny * ay - c
+            db = nx * bx + ny * by - c
+            in_a = da >= -1e-9
+            in_b = db >= -1e-9
+            if in_a and in_b:
+                out.append((bx, by))
+            elif in_a and not in_b:
+                den = da - db
+                if abs(den) > 1e-12:
+                    t = max(0.0, min(1.0, da / den))
+                    out.append((ax + t * (bx - ax), ay + t * (by - ay)))
+            elif not in_a and in_b:
+                den = da - db
+                if abs(den) > 1e-12:
+                    t = max(0.0, min(1.0, da / den))
+                    out.append((ax + t * (bx - ax), ay + t * (by - ay)))
+                out.append((bx, by))
+        pts = out
+    if len(pts) < 3:
+        return 0.0
+    m = len(pts)
+    return 0.5 * abs(sum(pts[i][0] * pts[(i + 1) % m][1] - pts[(i + 1) % m][0] * pts[i][1] for i in range(m)))
 
 
 def _inset_convex_half_planes(poly: List[Tuple[float, float]], inset: float) -> List[Tuple[float, float, float]]:
@@ -979,7 +1040,13 @@ def check_legend_hatch_phase_invisible_swatch(scene: Mapping[str, Any]) -> List[
             continue
         msw = re.search(r"stroke-width:\s*([0-9.]+)", style)
         sw = float(msw.group(1)) if msw else 0.5
+        if min(w_s, h_s) <= sw + 1.2:
+            continue
+        if not _is_convex_poly(poly):
+            continue
         planes = _inset_convex_half_planes(poly, 0.5 * sw + 0.5)
+        if _clipped_inset_poly_area(poly, planes) <= 1e-3:
+            continue
         k0x, k1x = int(math.floor(min(xs) / pw)), int(math.floor(max(xs) / pw))
         k0y, k1y = int(math.floor(min(ys) / ph)), int(math.floor(max(ys) / ph))
         n_hits = 0
