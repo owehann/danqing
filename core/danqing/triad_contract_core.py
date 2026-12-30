@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Canonical Triad v5.3.0 shared contract core (zero third-party deps).
+"""Canonical Triad v5.4.0 shared contract core (zero third-party deps).
 
 GENERATED / SYNCED from `triad-bench-30/spec/triad_contract_core.py`.
 DO NOT EDIT copies inside individual repositories — edit canonical spec and run:
@@ -18,10 +18,10 @@ import shutil
 import subprocess
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
-SPEC_SHA256 = "d8b0907f7ad6004b4ee0dafc98f383e8ec7fc84c65470cb23a9e96a3e33ef73a"
-CONTRACT_VERSION = "5.3.0"
+SPEC_SHA256 = "3f4346a81e0f2b60d06409d827fb045221f9eb4a0a147b226c16913b576f4054"
+CONTRACT_VERSION = "5.4.0"
 CONTRACT_MAJOR = 5
-SUPPORTED_CONTRACT_VERSIONS: Tuple[str, ...] = ("4.0.0", "5.0.0", "5.1.0", "5.2.0", "5.2.1", "5.3.0")
+SUPPORTED_CONTRACT_VERSIONS: Tuple[str, ...] = ("4.0.0", "5.0.0", "5.1.0", "5.2.0", "5.2.1", "5.3.0", "5.4.0")
 MIN_COMPAT_CONTRACT_MAJOR = 4
 
 TRIAD_ENVELOPE_V1_SCHEMA = "triad.envelope.v1"

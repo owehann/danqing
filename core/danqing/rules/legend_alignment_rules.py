@@ -190,10 +190,19 @@ def check_legend_marker_parity_mismatch(scene: Mapping[str, Any]) -> List[Dict[s
             matching_legs = leg_by_mk_ec.get((mk, ec))
             if not matching_legs:
                 continue
-            # Check if ANY legend handle for this (marker, edgecolor) is filled (non-hollow)
-            has_filled_leg = any(not _is_hollow_fill(_norm_style_color(lh.get("facecolor_hex"))) for lh in matching_legs)
+            # Check if ANY legend handle for this (marker, edgecolor) matches filled facecolor (or is non-hollow)
+            has_filled_leg = any(
+                not _is_hollow_fill(_norm_style_color(lh.get("facecolor_hex")))
+                and (
+                    _norm_style_color(lh.get("facecolor_hex")) == fc
+                    or arch == "heatmap_or_bubble"
+                )
+                for lh in matching_legs
+            )
             if has_filled_leg:
                 continue
+            has_any_nonhollow = any(not _is_hollow_fill(_norm_style_color(lh.get("facecolor_hex"))) for lh in matching_legs)
+            mismatch_kind = "fill_color_mismatch" if has_any_nonhollow else "solid_vs_hollow_mismatch"
             key = (ax_idx, mk, ec)
             if key in emitted:
                 continue
@@ -207,6 +216,7 @@ def check_legend_marker_parity_mismatch(scene: Mapping[str, Any]) -> List[Dict[s
                     "file": fname,
                     "axes_index": ax_idx,
                     "marker": mk,
+                    "mismatch_kind": mismatch_kind,
                     "plotted_facecolor_hex": fc,
                     "plotted_edgecolor_hex": ec,
                     "legend_handles": [
@@ -215,7 +225,7 @@ def check_legend_marker_parity_mismatch(scene: Mapping[str, Any]) -> List[Dict[s
                     ],
                     "detail": (
                         f"Axes[{ax_idx}] plots solid filled marker '{mk}' (fc={fc}, ec={ec}), "
-                        f"but all {len(matching_legs)} matching legend handle(s) for ('{mk}', ec={ec}) are hollow."
+                        f"but matching legend handle(s) for ('{mk}', ec={ec}) disagree in fill ({mismatch_kind})."
                     ),
                 }
             )

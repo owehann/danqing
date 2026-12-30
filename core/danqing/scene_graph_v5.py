@@ -175,7 +175,8 @@ def _is_neutral_dark_hex(hx: str) -> bool:
     rgb = _hex_to_rgb01(hx)
     sat = float(rgb.max() - rgb.min())
     lum = float(0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2])
-    return sat < 0.08 and lum <= 0.35
+    # [P0-3 v5.4.0]: Strictly <= 0.16 so light/mid neutral grays (#767676..#9E9E9E) are audited against 4.5:1!
+    return sat < 0.08 and lum <= 0.16
 
 
 def verify_scene_graph_integrity(
@@ -535,6 +536,97 @@ def _extract_spine_clearances(ax: Any, renderer: Any, px_to_pt: float) -> List[D
                 }
             )
     return clearances
+
+
+def _extract_rendered_legend_entries(leg: Any, renderer: Any, px_to_pt: float) -> Tuple[List[Dict[str, Any]], List[List[float]], bool]:
+    """Introspect rendered Legend row artists (incl. custom HandlerBase swatches) & text bboxes."""
+    from matplotlib.lines import Line2D as _MplL2D
+    from matplotlib.patches import Patch as _MplPatch
+
+    raw_handles = getattr(leg, "legend_handles", None)
+    if raw_handles is None:
+        raw_handles = getattr(leg, "legendHandles", [])
+    raw_texts = leg.get_texts()
+
+    # Walk OffsetBox rows to recover rendered DrawingArea swatches for custom handlers (e.g. X-cross overlays)
+    rendered_das: List[Any] = []
+    hbox = getattr(leg, "_legend_handle_box", None)
+    if hbox is not None:
+        def _collect_das(box: Any) -> None:
+            cls_n = box.__class__.__name__
+            if cls_n == "DrawingArea":
+                rendered_das.append(box)
+                return
+            for ch in (box.get_children() if hasattr(box, "get_children") else ()):
+                _collect_das(ch)
+        _collect_das(hbox)
+
+    out_handles: List[Dict[str, Any]] = []
+    for idx_h, (hd, tx) in enumerate(zip(raw_handles, raw_texts)):
+        st = _extract_legend_style(hd)
+        has_overlay_cross = False
+        if idx_h < len(rendered_das):
+            da = rendered_das[idx_h]
+            da_artists = list(da.get_children() if hasattr(da, "get_children") else ())
+            da_patches = [a for a in da_artists if isinstance(a, _MplPatch) and a.get_visible()]
+            da_lines = [a for a in da_artists if isinstance(a, _MplL2D) and a.get_visible()]
+            if da_patches and st.get("marker") == "patch":
+                rp = da_patches[0]
+                rfc, rfa = _rgba_to_hex(rp.get_facecolor())
+                rec, _ = _rgba_to_hex(rp.get_edgecolor())
+                rht = str(getattr(rp, "get_hatch", lambda: "")() or "").strip()
+                if rfc != "NONE" and rfa > 0.05:
+                    st["facecolor_hex"] = rfc
+                if rec != "NONE":
+                    st["edgecolor_hex"] = rec
+                if rht:
+                    st["hatch"] = rht
+            # Detect opposite-slope diagonal overlay lines forming an 'X' cross inside a swatch
+            diag_slopes: List[float] = []
+            for dl in da_lines:
+                xd = dl.get_xdata()
+                yd = dl.get_ydata()
+                if len(xd) >= 2 and len(yd) >= 2:
+                    try:
+                        dx = float(xd[-1]) - float(xd[0])
+                        dy = float(yd[-1]) - float(yd[0])
+                    except (TypeError, ValueError):
+                        continue
+                    if abs(dx) > 1e-6 and abs(dy) > 1e-6:
+                        diag_slopes.append(dy / dx)
+            if any(s > 0.2 for s in diag_slopes) and any(s < -0.2 for s in diag_slopes):
+                has_overlay_cross = True
+        entry: Dict[str, Any] = {"label": str(tx.get_text() or "").strip(), **st}
+        if has_overlay_cross:
+            entry["has_overlay_cross"] = True
+        out_handles.append(entry)
+
+    txt_bbs: List[List[float]] = []
+    for tx in raw_texts:
+        if not tx.get_visible() or not str(tx.get_text() or "").strip():
+            continue
+        try:
+            tbb = tx.get_window_extent(renderer=renderer)
+            txt_bbs.append([
+                round(float(tbb.x0) * px_to_pt, 2),
+                round(float(tbb.y0) * px_to_pt, 2),
+                round(float(tbb.x1) * px_to_pt, 2),
+                round(float(tbb.y1) * px_to_pt, 2),
+            ])
+        except (RuntimeError, ValueError):
+            continue
+
+    frame_opaque = False
+    try:
+        fp = leg.get_frame()
+        if fp is not None and fp.get_visible():
+            ff_hex, ff_a = _rgba_to_hex(fp.get_facecolor())
+            l_a = leg.get_alpha()
+            eff_fa = float(ff_a) * (float(l_a) if l_a is not None else 1.0)
+            frame_opaque = (ff_hex != "NONE" and eff_fa >= 0.70)
+    except (AttributeError, TypeError, ValueError):
+        frame_opaque = False
+    return out_handles, txt_bbs, frame_opaque
 
 
 def _extract_legend_style(handle: Any) -> Dict[str, Any]:
@@ -1103,13 +1195,39 @@ def extract_scene_graph_v1(
         cmap = getattr(mappable, "cmap", None)
         if cmap is None:
             return
-        for frac in (0.0, 0.25, 0.75, 1.0):
+        for frac in (0.0, 0.25, 0.5, 0.75, 1.0):
             try:
                 hx, _ = _rgba_to_hex(cmap(frac))
                 _add_palette(hx)
             except (TypeError, ValueError):
                 continue
 
+    # [P0-3 v5.4.0]: Collect figure-level background patches before iterating axes
+    fig_bg_patches: List[Tuple[float, float, int, List[float], str, float]] = []
+    _global_bg_ord = 0
+    for fp in getattr(fig, "patches", ()):
+        if not fp.get_visible():
+            continue
+        pfc_f, pfa_f = _rgba_to_hex(fp.get_facecolor())
+        if pfc_f == "NONE" or pfa_f <= 0.05:
+            continue
+        try:
+            fbb_f = fp.get_window_extent(renderer=renderer)
+            if (float(fbb_f.width) * float(fbb_f.height) * (px_to_pt ** 2)) >= 0.96 * fig_area_pt2 and pfc_f == "#FFFFFF":
+                continue
+            f_bb_pt = [
+                round(float(fbb_f.x0) * px_to_pt, 2),
+                round(float(fbb_f.y0) * px_to_pt, 2),
+                round(float(fbb_f.x1) * px_to_pt, 2),
+                round(float(fbb_f.y1) * px_to_pt, 2),
+            ]
+            fig_bg_patches.append((-1e9, float(fp.get_zorder() or 0.0), _global_bg_ord, f_bb_pt, pfc_f, float(pfa_f)))
+            _global_bg_ord += 1
+        except (RuntimeError, ValueError):
+            continue
+
+    all_ax_bg_entries: Dict[int, List[Tuple[float, float, int, List[float], str, float]]] = {}
+    ax_text_meta_by_idx: Dict[int, List[Tuple[Dict[str, Any], Optional[Dict[str, Any]], float, float, float, str, float, float, str]]] = {}
     axes_payload: List[Dict[str, Any]] = []
     panel_header_boxes_pt: List[Dict[str, Any]] = []
     for ax_idx, ax in enumerate(getattr(fig, "axes", ())):
@@ -1149,10 +1267,12 @@ def extract_scene_graph_v1(
         nontext_stroke_contrasts: List[Dict[str, Any]] = []
         curve_polylines_pt: List[Dict[str, Any]] = []
         whisker_segments_pt: List[Dict[str, Any]] = []
+        ref_lines_pt: List[Dict[str, Any]] = []
         leader_line_segments: List[Dict[str, Any]] = []
         elbow_segments_pt: List[Dict[str, Any]] = []
         rug_ticks_pt: List[Dict[str, Any]] = []
         legend_bboxes_pt: List[List[float]] = []
+        legend_meta: List[Dict[str, Any]] = []
         errorbars: List[Dict[str, Any]] = []
         _seen_unlabeled_das: set[Tuple[str, str, str, str]] = set()
 
@@ -1227,11 +1347,13 @@ def extract_scene_graph_v1(
                         verts_p = path_p.vertices
                         sp_disp = tr_p.transform(verts_p[0])
                         ep_disp = tr_p.transform(verts_p[-1])
+                    a_col_p, _ = _rgba_to_hex(p.get_edgecolor())
                     arrows.append(
                         {
                             "start_pt": [round(float(sp_disp[0]) * px_to_pt, 2), round(float(sp_disp[1]) * px_to_pt, 2)],
                             "end_pt": [round(float(ep_disp[0]) * px_to_pt, 2), round(float(ep_disp[1]) * px_to_pt, 2)],
                             "label": lbl,
+                            "color_hex": a_col_p,
                         }
                     )
                 except (RuntimeError, ValueError, TypeError, IndexError):
@@ -1251,7 +1373,7 @@ def extract_scene_graph_v1(
                     if fc_hex != "NONE" and fc_a > 0.05:
                         bg_patches.append((p_z, _bg_order, p_bb_pt, fc_hex, float(fc_a)))
                         _bg_order += 1
-                    if id(p) in bar_patch_ids:
+                    if id(p) in bar_patch_ids or str(getattr(p, "_danqing_role", "") or "").lower() == "bar" or str(p.get_gid() or "").lower() == "bar":
                         bars_pt.append(
                             {
                                 "bbox_pt": p_bb_pt,
@@ -1446,6 +1568,18 @@ def extract_scene_graph_v1(
             if isinstance(col, PathCollection):
                 col_tr = getattr(col, "get_offset_transform", lambda: None)()
                 offs = col.get_offsets() if hasattr(col, "get_offsets") else np.empty((0, 2))
+                # [P1-7 v5.4.0]: Always sample multi-color PathCollection palettes even when len(offs) > 400
+                if offs is not None and len(offs) > 400:
+                    fcs_big = col.get_facecolors()
+                    ecs_big = col.get_edgecolors()
+                    step_fc = max(1, len(fcs_big) // 160) if len(fcs_big) else 1
+                    for bi in range(0, len(fcs_big), step_fc):
+                        bfc, _ = _first_color_hex(fcs_big[bi : bi + 1])
+                        _add_palette(bfc)
+                    step_ec = max(1, len(ecs_big) // 160) if len(ecs_big) else 1
+                    for bi in range(0, len(ecs_big), step_ec):
+                        bec, _ = _first_color_hex(ecs_big[bi : bi + 1])
+                        _add_palette(bec)
                 if offs is not None and len(offs) > 0 and (col_tr is None or col_tr is ax.transData) and len(offs) <= 400:
                     sizes = col.get_sizes() if hasattr(col, "get_sizes") else np.array([36.0])
                     fcs_arr = col.get_facecolors()
@@ -1757,22 +1891,36 @@ def extract_scene_graph_v1(
                     (dx0, dy0), (dx1, dy1) = pts_d_ln[0], pts_d_ln[1]
                     is_h_ln = abs(py1 - py0) <= 0.8 and abs(px1 - px0) >= 1.5
                     is_v_ln = abs(px1 - px0) <= 0.8 and abs(py1 - py0) >= 1.5
-                    span_frac_h = abs(dx1 - dx0) / x_span_lim
-                    span_frac_v = abs(dy1 - dy0) / y_span_lim
-                    # Ignore full-width/height dashed reference lines (e.g. axhline/axvline)
-                    is_ref_line = (ls_ln in ("--", ":", "-.") and (span_frac_h >= 0.85 or span_frac_v >= 0.85))
-                    if not is_ref_line and (is_h_ln or is_v_ln):
+                    span_frac_h = abs(px1 - px0) / max(ax_w_pt, 1.0) if is_h_ln else 0.0
+                    span_frac_v = abs(py1 - py0) / max(ax_h_pt, 1.0) if is_v_ln else 0.0
+                    _, ln_ca = _rgba_to_hex(ln.get_color())
+                    ln_alpha_raw = ln.get_alpha()
+                    eff_ln_a = float(ln_ca) * (float(ln_alpha_raw) if ln_alpha_raw is not None else 1.0)
+                    # [N1 v5.4.0]: Capture axes reference lines (axhline/axvline spanning >=75% width/height)
+                    is_ref_line = (is_h_ln and span_frac_h >= 0.75) or (is_v_ln and span_frac_v >= 0.75)
+                    if is_ref_line and eff_ln_a > 0.05:
+                        ref_lines_pt.append({
+                            "orientation": "h" if is_h_ln else "v",
+                            "p0_pt": [px0, py0],
+                            "p1_pt": [px1, py1],
+                            "color_hex": lc_hex_p,
+                            "linestyle": ls_ln,
+                            "alpha": round(eff_ln_a, 3),
+                            "span_frac": round(max(span_frac_h, span_frac_v), 3),
+                            "label": lbl,
+                        })
+                    elif not is_ref_line and (is_h_ln or is_v_ln):
                         orient_ln = "h" if is_h_ln else "v"
                         seg_len_ln = math.hypot(px1 - px0, py1 - py0)
-                        if seg_len_ln >= 6.0:
+                        if seg_len_ln >= 6.0 and ls_ln == "-":
                             elbow_segments_pt.append({
                                 "p0_pt": [px0, py0],
                                 "p1_pt": [px1, py1],
                                 "kind": "line2d",
                                 "color_hex": lc_hex_p,
                             })
-                        # Track CI/errorbar whiskers (all solid unmarked 2-pt segments inside data axes)
-                        if mk in ("None", "none", "", " ") and ls_ln == "-" and seg_len_ln >= 2.0 and span_frac_h < 0.90 and span_frac_v < 0.90:
+                        # [N2 v5.4.0]: Capture BOTH solid AND dashed/dotted unmarked 2-pt data whiskers (incl. Fine-Gray CI!)
+                        if mk in ("None", "none", "", " ") and ls_ln in ("-", "--", ":", "-.") and seg_len_ln >= 2.0 and span_frac_h < 0.75 and span_frac_v < 0.75 and eff_ln_a > 0.05:
                             hit_w, hside_w = _check_spine_hit(px0, py0, px1, py1, orient_ln)
                             whisker_segments_pt.append({
                                 "orientation": orient_ln,
@@ -1782,6 +1930,8 @@ def extract_scene_graph_v1(
                                 "side": hside_w,
                                 "label": lbl,
                                 "color_hex": lc_hex_p,
+                                "linestyle": ls_ln,
+                                "alpha": round(eff_ln_a, 3),
                             })
                     elif not is_ref_line and ls_ln not in ("None", "none", "", " "):
                         leader_line_segments.append({
@@ -1800,6 +1950,32 @@ def extract_scene_graph_v1(
                                 rug_ticks_pt.append({"p0_pt": [rx, round(ry - ms_rug, 2)], "p1_pt": [rx, round(ry + ms_rug, 2)], "label": lbl})
                             else:
                                 rug_ticks_pt.append({"p0_pt": [round(rx - ms_rug, 2), ry], "p1_pt": [round(rx + ms_rug, 2), ry], "label": lbl})
+            elif len(xd_ln_all) == 2 and len(yd_ln_all) == 2 and ls_ln not in ("None", "none", "", " "):
+                # Handle axhline / axvline blended transforms (get_xdata_transform / get_yaxis_transform)!
+                try:
+                    p0_b = ln_tr.transform((float(xd_ln_all[0]), float(yd_ln_all[0])))
+                    p1_b = ln_tr.transform((float(xd_ln_all[1]), float(yd_ln_all[1])))
+                    px0_b, py0_b = round(float(p0_b[0]) * px_to_pt, 2), round(float(p0_b[1]) * px_to_pt, 2)
+                    px1_b, py1_b = round(float(p1_b[0]) * px_to_pt, 2), round(float(p1_b[1]) * px_to_pt, 2)
+                    is_hb = abs(py1_b - py0_b) <= 0.8 and abs(px1_b - px0_b) >= 0.75 * ax_w_pt
+                    is_vb = abs(px1_b - px0_b) <= 0.8 and abs(py1_b - py0_b) >= 0.75 * ax_h_pt
+                    if is_hb or is_vb:
+                        lc_hx_b, lc_a_b = _rgba_to_hex(ln.get_color())
+                        la_raw_b = ln.get_alpha()
+                        eff_ab = float(lc_a_b) * (float(la_raw_b) if la_raw_b is not None else 1.0)
+                        if eff_ab > 0.05:
+                            ref_lines_pt.append({
+                                "orientation": "h" if is_hb else "v",
+                                "p0_pt": [px0_b, py0_b],
+                                "p1_pt": [px1_b, py1_b],
+                                "color_hex": lc_hx_b,
+                                "linestyle": ls_ln,
+                                "alpha": round(eff_ab, 3),
+                                "span_frac": round(max(abs(px1_b - px0_b) / ax_w_pt, abs(py1_b - py0_b) / ax_h_pt), 3),
+                                "label": lbl,
+                            })
+                except (TypeError, ValueError, RuntimeError):
+                    pass
             if mk in ("None", "none", "", " "):
                 lc_hex, lc_a = _rgba_to_hex(ln.get_color())
                 fc_hex, ec_hex, m_norm = lc_hex, lc_hex, "line"
@@ -1877,32 +2053,28 @@ def extract_scene_graph_v1(
                     }
                 )
 
-        # 6. Legend handles & rendered bbox
+        # 6. Legend handles & rendered bbox (+ custom HandlerBase swatch introspection & N1 frame/text bboxes)
         legend_handles: List[Dict[str, Any]] = []
         leg = ax.get_legend()
         if leg is not None and leg.get_visible():
+            lbb_pt: List[float] = []
             try:
                 lbb = leg.get_window_extent(renderer=renderer)
-                legend_bboxes_pt.append([
+                lbb_pt = [
                     round(float(lbb.x0) * px_to_pt, 2),
                     round(float(lbb.y0) * px_to_pt, 2),
                     round(float(lbb.x1) * px_to_pt, 2),
                     round(float(lbb.y1) * px_to_pt, 2),
-                ])
+                ]
+                legend_bboxes_pt.append(lbb_pt)
             except (RuntimeError, ValueError):
                 pass
-            raw_handles = getattr(leg, "legend_handles", None)
-            if raw_handles is None:
-                raw_handles = getattr(leg, "legendHandles", [])
-            raw_texts = leg.get_texts()
-            for hd, tx in zip(raw_handles, raw_texts):
-                st = _extract_legend_style(hd)
-                legend_handles.append(
-                    {
-                        "label": str(tx.get_text() or "").strip(),
-                        **st,
-                    }
-                )
+            legend_handles, l_txt_bbs, l_frame_opaque = _extract_rendered_legend_entries(leg, renderer, px_to_pt)
+            legend_meta.append({
+                "bbox_pt": lbb_pt,
+                "frame_opaque": l_frame_opaque,
+                "text_bboxes_pt": l_txt_bbs,
+            })
 
         # 7. Text nodes & Annotation arrow_patch
         ax_bg_hex, _ = _rgba_to_hex(ax.get_facecolor())
@@ -1934,11 +2106,13 @@ def extract_scene_graph_v1(
                         vp = ap.get_path().vertices
                         sp_d = tr_a.transform(vp[0])
                         ep_d = tr_a.transform(vp[-1])
+                    a_col_ap, _ = _rgba_to_hex(ap.get_edgecolor())
                     arrows.append(
                         {
                             "start_pt": [round(float(sp_d[0]) * px_to_pt, 2), round(float(sp_d[1]) * px_to_pt, 2)],
                             "end_pt": [round(float(ep_d[0]) * px_to_pt, 2), round(float(ep_d[1]) * px_to_pt, 2)],
                             "label": str(tx.get_text() or "")[:40],
+                            "color_hex": a_col_ap,
                         }
                     )
                     try:
@@ -2033,6 +2207,9 @@ def extract_scene_graph_v1(
             tx_col_hex, tx_col_a = _rgba_to_hex(tx.get_color())
             if tx_col_hex == "NONE":
                 tx_col_hex = "#000000"
+            tx_obj_alpha = tx.get_alpha()
+            eff_tx_a = float(tx_col_a) * (float(tx_obj_alpha) if tx_obj_alpha is not None else 1.0)
+            eff_tx_col_hex = _alpha_composite_hex(tx_col_hex, eff_tx_a, local_bg_hex)
             if role == "title" and (bx1 > bx0 + 1.0):
                 panel_header_boxes_pt.append({
                     "axes_index": ax_idx,
@@ -2040,33 +2217,37 @@ def extract_scene_graph_v1(
                     "bbox_pt": [round(bx0, 2), round(by0, 2), round(bx1, 2), round(by1, 2)],
                 })
             # Record colored or light text WCAG contrast against alpha-composited local background
-            if (not _is_neutral_dark_hex(tx_col_hex)) or (_wcag_rel_luminance(local_bg_hex) < 0.4):
-                colored_text_contrasts.append({
+            ct_entry: Optional[Dict[str, Any]] = None
+            if (not _is_neutral_dark_hex(eff_tx_col_hex)) or (_wcag_rel_luminance(local_bg_hex) < 0.4):
+                ct_entry = {
                     "role": role,
                     "text": t_str[:60],
-                    "text_hex": tx_col_hex,
+                    "text_hex": eff_tx_col_hex,
                     "bg_hex": local_bg_hex,
-                    "contrast_ratio": round(_wcag_contrast_ratio(tx_col_hex, local_bg_hex), 2),
+                    "contrast_ratio": round(_wcag_contrast_ratio(eff_tx_col_hex, local_bg_hex), 2),
                     "eff_font_pt": round(float(tx.get_fontsize() or 0.0) * scale, 2),
                     "bbox_pt": [round(bx0, 2), round(by0, 2), round(bx1, 2), round(by1, 2)],
-                })
-            text_nodes.append(
-                {
-                    "role": role,
-                    "text": t_str,
-                    "x_pt": round(bx0, 2),
-                    "y_pt": round(by0, 2),
-                    "y_center_data": round(yc_data, 4) if yc_data is not None else None,
-                    "y_center_pt": round(yc_pt, 2),
-                    "bbox_pt": [round(bx0, 2), round(by0, 2), round(bx1, 2), round(by1, 2)],
-                    "eff_font_pt": round(float(tx.get_fontsize() or 0.0) * scale, 2),
-                    "weight": str(tx.get_fontweight() or "normal"),
-                    "color_hex": tx_col_hex,
-                    "bg_hex": local_bg_hex,
-                    "has_bbox": bbox_patch_tx is not None,
-                    "bbox_alpha": round(bbox_alpha_tx, 3),
-                    "bbox_facecolor_hex": bbox_fc_hex,
                 }
+                colored_text_contrasts.append(ct_entry)
+            tn_entry = {
+                "role": role,
+                "text": t_str,
+                "x_pt": round(bx0, 2),
+                "y_pt": round(by0, 2),
+                "y_center_data": round(yc_data, 4) if yc_data is not None else None,
+                "y_center_pt": round(yc_pt, 2),
+                "bbox_pt": [round(bx0, 2), round(by0, 2), round(bx1, 2), round(by1, 2)],
+                "eff_font_pt": round(float(tx.get_fontsize() or 0.0) * scale, 2),
+                "weight": str(tx.get_fontweight() or "normal"),
+                "color_hex": eff_tx_col_hex,
+                "bg_hex": local_bg_hex,
+                "has_bbox": bbox_patch_tx is not None,
+                "bbox_alpha": round(bbox_alpha_tx, 3),
+                "bbox_facecolor_hex": bbox_fc_hex,
+            }
+            text_nodes.append(tn_entry)
+            ax_text_meta_by_idx.setdefault(ax_idx, []).append(
+                (tn_entry, ct_entry, tx_xc, yc_pt, tx_z, tx_col_hex, eff_tx_a, bbox_alpha_tx, bbox_fc_hex)
             )
 
         # Collect non-text graphical stroke contrast items (markers, whiskers, thin colored lines) against ax_bg_hex
@@ -2080,14 +2261,20 @@ def extract_scene_graph_v1(
             if mk_ln in ("None", "none", "", " ") and (lw_ln <= 0.6 or ls_ln in ("None", "none", "", " ")):
                 continue
             if mk_ln in ("None", "none", "", " "):
-                s_hex, s_a = _rgba_to_hex(ln.get_color())
-                if s_hex == "NONE" or s_a <= 0.25 or not _is_chromatic_hex(s_hex):
+                s_hex_raw, s_a = _rgba_to_hex(ln.get_color())
+                ln_a_obj = ln.get_alpha()
+                eff_sa = float(s_a) * (float(ln_a_obj) if ln_a_obj is not None else 1.0)
+                if s_hex_raw == "NONE" or eff_sa <= 0.10 or not _is_chromatic_hex(s_hex_raw):
                     continue
+                s_hex = _alpha_composite_hex(s_hex_raw, eff_sa, ax_bg_hex)
                 kind_nt = "line"
             else:
-                s_hex, s_a = _resolve_line2d_marker_color(ln.get_markeredgecolor(), ln.get_color())
-                if s_hex == "NONE" or s_a <= 0.25 or not _is_chromatic_hex(s_hex):
+                s_hex_raw, s_a = _resolve_line2d_marker_color(ln.get_markeredgecolor(), ln.get_color())
+                ln_a_obj = ln.get_alpha()
+                eff_sa = float(s_a) * (float(ln_a_obj) if ln_a_obj is not None else 1.0)
+                if s_hex_raw == "NONE" or eff_sa <= 0.10 or not _is_chromatic_hex(s_hex_raw):
                     continue
+                s_hex = _alpha_composite_hex(s_hex_raw, eff_sa, ax_bg_hex)
                 kind_nt = "marker_edge"
             key_nt = (kind_nt, s_hex)
             if key_nt in _seen_nt:
@@ -2135,9 +2322,16 @@ def extract_scene_graph_v1(
         yl0, yl1 = ax.get_ylim()
         vis_spines = sorted(s for s, sp in ax.spines.items() if sp.get_visible())
 
+        ax_zorder = float(ax.get_zorder() or 0.0)
+        all_ax_bg_entries[ax_idx] = [
+            (ax_zorder, float(pz), int(pord), pbb, pfc, float(pa))
+            for (pz, pord, pbb, pfc, pa) in bg_patches
+        ]
         axes_payload.append(
             {
                 "axes_index": ax_idx,
+                "axes_zorder": round(ax_zorder, 2),
+                "axes_bg_hex": ax_bg_hex,
                 "title": str(ax.get_title() or ""),
                 "xlabel": str(ax.get_xlabel() or ""),
                 "ylabel": str(ax.get_ylabel() or ""),
@@ -2151,6 +2345,7 @@ def extract_scene_graph_v1(
                 "scalar_mappables": scalar_mappables,
                 "legend_handles": legend_handles,
                 "legend_bboxes_pt": legend_bboxes_pt,
+                "legend_meta": legend_meta,
                 "data_artist_styles": data_artist_styles,
                 "plotted_points": plotted_points,
                 "arrows": arrows,
@@ -2163,6 +2358,7 @@ def extract_scene_graph_v1(
                 "nontext_stroke_contrasts": nontext_stroke_contrasts,
                 "curve_polylines_pt": curve_polylines_pt,
                 "whisker_segments_pt": whisker_segments_pt,
+                "ref_lines_pt": ref_lines_pt,
                 "leader_line_segments": leader_line_segments,
                 "elbow_segments_pt": elbow_segments_pt,
                 "rug_ticks_pt": rug_ticks_pt,
@@ -2233,18 +2429,63 @@ def extract_scene_graph_v1(
         except (TypeError, ValueError, RuntimeError):
             continue
 
+    # [P0-3 v5.4.0]: Second-pass background compositing across fig_bg_patches + overlapping sibling axes patches
+    if fig_bg_patches or len(all_ax_bg_entries) > 1:
+        for ax_obj in axes_payload:
+            ai = int(ax_obj["axes_index"])
+            az = float(ax_obj.get("axes_zorder") or 0.0)
+            base_bg = str(ax_obj.get("axes_bg_hex") or "#FFFFFF")
+            ct_list = ax_obj.setdefault("colored_text_contrasts", [])
+            for (tn_entry, ct_entry, txc, tyc, tz, raw_col, eff_a, bp_a, bp_fc) in ax_text_meta_by_idx.get(ai, ()):
+                cands: List[Tuple[float, float, int, str, float]] = []
+                for (fz0, pz0, ord0, pbb0, pfc0, pa0) in fig_bg_patches:
+                    if len(pbb0) == 4 and pbb0[0] <= txc <= pbb0[2] and pbb0[1] <= tyc <= pbb0[3]:
+                        cands.append((fz0, pz0, ord0, pfc0, pa0))
+                for sib_i, sib_list in all_ax_bg_entries.items():
+                    for (sz, spz, sord, spbb, spfc, spa) in sib_list:
+                        if sib_i == ai:
+                            if spz <= tz and len(spbb) == 4 and spbb[0] <= txc <= spbb[2] and spbb[1] <= tyc <= spbb[3]:
+                                cands.append((sz, spz, sord, spfc, spa))
+                        else:
+                            if sz <= az and len(spbb) == 4 and spbb[0] <= txc <= spbb[2] and spbb[1] <= tyc <= spbb[3]:
+                                cands.append((sz, spz, sord, spfc, spa))
+                cands.sort(key=lambda it: (it[0], it[1], it[2]))
+                eff_under = base_bg
+                for _z1, _z2, _o, pfc_c, pa_c in cands:
+                    eff_under = _alpha_composite_hex(pfc_c, pa_c, eff_under)
+                if bp_fc not in ("", "NONE") and bp_a > 0.15:
+                    eff_local = _alpha_composite_hex(bp_fc, bp_a, eff_under)
+                else:
+                    eff_local = eff_under
+                new_tx_hex = _alpha_composite_hex(raw_col, eff_a, eff_local)
+                tn_entry["bg_hex"] = eff_local
+                tn_entry["color_hex"] = new_tx_hex
+                new_cr = round(_wcag_contrast_ratio(new_tx_hex, eff_local), 2)
+                if ct_entry is not None:
+                    ct_entry["bg_hex"] = eff_local
+                    ct_entry["text_hex"] = new_tx_hex
+                    ct_entry["contrast_ratio"] = new_cr
+                elif (not _is_neutral_dark_hex(new_tx_hex)) or (_wcag_rel_luminance(eff_local) < 0.4):
+                    ct_list.append({
+                        "role": tn_entry["role"],
+                        "text": str(tn_entry["text"])[:60],
+                        "text_hex": new_tx_hex,
+                        "bg_hex": eff_local,
+                        "contrast_ratio": new_cr,
+                        "eff_font_pt": tn_entry["eff_font_pt"],
+                        "bbox_pt": tn_entry["bbox_pt"],
+                    })
+
     figure_legends: List[Dict[str, Any]] = []
     for fleg in getattr(fig, "legends", ()):
         if not fleg.get_visible():
             continue
-        raw_h = getattr(fleg, "legend_handles", None)
-        if raw_h is None:
-            raw_h = getattr(fleg, "legendHandles", [])
-        handles_l = [
-            {"label": str(tx.get_text() or "").strip(), **_extract_legend_style(hd)}
-            for hd, tx in zip(raw_h, fleg.get_texts())
-        ]
-        figure_legends.append({"handles": handles_l})
+        handles_l, f_txt_bbs, f_frame_opaque = _extract_rendered_legend_entries(fleg, renderer, px_to_pt)
+        figure_legends.append({
+            "handles": handles_l,
+            "frame_opaque": f_frame_opaque,
+            "text_bboxes_pt": f_txt_bbs,
+        })
 
     eff_out_sha = output_sha256 or output_png_sha256
     fig_w_pt = fig_w * scale * 72.0

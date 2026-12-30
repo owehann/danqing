@@ -686,11 +686,11 @@ def audit_svg_elbow_corner_discontinuity(svg_path: str | Path) -> list[dict[str,
     except ET.ParseError:
         return []
 
-    vb = str(root.attrib.get("viewBox") or "").strip().split()
+    vb_nums = [float(x) for x in _NUM_PAIR_RE.findall(str(root.attrib.get("viewBox") or root.attrib.get("viewbox") or ""))]
     user_to_pt = 1.0
-    if len(vb) == 4:
+    if len(vb_nums) >= 4:
         try:
-            vw = float(vb[2])
+            vw = float(vb_nums[2])
             raw_w = str(root.attrib.get("width") or "").strip()
             if vw > 0 and raw_w:
                 w_pt = _to_pt(raw_w, default_pt=vw)
@@ -705,6 +705,7 @@ def audit_svg_elbow_corner_discontinuity(svg_path: str | Path) -> list[dict[str,
         elem: ET.Element,
         in_tick_or_spine: bool,
         ctm: tuple[float, float, float, float, float, float],
+        inherited_stroke: str,
     ) -> None:
         tag = _strip_ns(elem.tag)
         gid = str(elem.attrib.get("id") or "").strip()
@@ -713,8 +714,10 @@ def audit_svg_elbow_corner_discontinuity(svg_path: str | Path) -> list[dict[str,
             return
         local_t = _parse_svg_transform(str(elem.attrib.get("transform") or ""))
         eff_ctm = _svg_matmul(ctm, local_t)
+        raw_st = _svg_style_prop(elem, "stroke")
+        eff_stroke = raw_st if raw_st else inherited_stroke
         if tag == "line":
-            col = _normalize_svg_color(_svg_style_prop(elem, "stroke"))
+            col = _normalize_svg_color(eff_stroke)
             if not _is_elbow_spine_or_grid_color(col):
                 try:
                     p0 = _apply_svg_mat(eff_ctm, float(elem.attrib["x1"]), float(elem.attrib["y1"]), user_to_pt)
@@ -723,7 +726,7 @@ def audit_svg_elbow_corner_discontinuity(svg_path: str | Path) -> list[dict[str,
                 except (KeyError, ValueError):
                     pass
         elif tag == "polyline":
-            col = _normalize_svg_color(_svg_style_prop(elem, "stroke"))
+            col = _normalize_svg_color(eff_stroke)
             if not _is_elbow_spine_or_grid_color(col):
                 nums = [float(x) for x in re.findall(r"[+-]?(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?", str(elem.attrib.get("points") or ""))]
                 pts = [
@@ -733,7 +736,7 @@ def audit_svg_elbow_corner_discontinuity(svg_path: str | Path) -> list[dict[str,
                 for i in range(len(pts) - 1):
                     segs.append((pts[i], pts[i + 1], col))
         elif tag == "path":
-            col = _normalize_svg_color(_svg_style_prop(elem, "stroke"))
+            col = _normalize_svg_color(eff_stroke)
             if not _is_elbow_spine_or_grid_color(col):
                 d_str = str(elem.attrib.get("d") or "").strip()
                 for q0, q1 in _parse_svg_path_segments(d_str):
@@ -741,9 +744,9 @@ def audit_svg_elbow_corner_discontinuity(svg_path: str | Path) -> list[dict[str,
                     p1 = _apply_svg_mat(eff_ctm, q1[0], q1[1], user_to_pt)
                     segs.append((p0, p1, col))
         for ch in elem:
-            _collect(ch, cur_skip, eff_ctm)
+            _collect(ch, cur_skip, eff_ctm, eff_stroke)
 
-    _collect(root, False, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0))
+    _collect(root, False, (1.0, 0.0, 0.0, 1.0, 0.0, 0.0), "")
 
     # Keep only meaningful schematic/arrow orthogonal arms (8..200 pt) to exclude ticks and frame borders
     ortho_h: list[tuple[tuple[float, float], tuple[float, float], str]] = []

@@ -14,15 +14,15 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_v4_0_10_version_and_contract() -> None:
-    assert danqing.__version__ == "5.3.0"
-    assert json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "5.3.0"
-    assert 'version = "5.3.0"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version: "5.3.0"' in (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
-    assert CONTRACT_VERSION == "5.3.0"
+    assert danqing.__version__ == "5.4.0"
+    assert json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "5.4.0"
+    assert 'version = "5.4.0"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version: "5.4.0"' in (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
+    assert CONTRACT_VERSION == "5.4.0"
 
 
 def test_undefined_footnote_glyph_positive_and_negative(tmp_path: Path) -> None:
-    # Missing footnote definition -> WARNING TIER2_CONTEXTUAL_CANDIDATE_FOR_PRO_SEAT
+    # v5.4.0 N3: Missing footnote definition -> HIGH TIER1_HARD_BLOCK_PROVEN
     svg_bad = tmp_path / "missing_fn.svg"
     svg_bad.write_text(
         '<svg xmlns="http://www.w3.org/2000/svg" width="400pt" height="200pt" viewBox="0 0 400 200">'
@@ -35,9 +35,8 @@ def test_undefined_footnote_glyph_positive_and_negative(tmp_path: Path) -> None:
     man_bad = inspect_svg_canvas(svg_bad, target_width_in=5.5)
     warns_bad = man_bad["advisory_warnings"]
     assert {w["glyph"] for w in warns_bad if w["rule_code"] == "UNDEFINED_FOOTNOTE_GLYPH"} == {"†", "‡", "§"}
-    assert all(w["severity"] == "WARNING" for w in warns_bad)
-    assert all(w["evidence_tier"] == "TIER2_CONTEXTUAL_CANDIDATE_FOR_PRO_SEAT" for w in warns_bad)
-    assert man_bad["strict_passed"] is True
+    assert all(w["severity"] == "HIGH" for w in warns_bad if w["rule_code"] == "UNDEFINED_FOOTNOTE_GLYPH")
+    assert all(w["evidence_tier"] == "TIER1_HARD_BLOCK_PROVEN" for w in warns_bad if w["rule_code"] == "UNDEFINED_FOOTNOTE_GLYPH")
 
     # Defined footnotes -> 0 UNDEFINED_FOOTNOTE_GLYPH warnings
     svg_ok = tmp_path / "defined_fn.svg"
@@ -101,5 +100,6 @@ def test_audit_visual_bundle_surfaces_advisory_warnings_non_blocking(tmp_path: P
     assert "UNDEFINED_FOOTNOTE_GLYPH" in warn_codes
     assert "MIXED_INFERENCE_LEVEL_CI_VS_P" in warn_codes
     assert rep["warning_count"] == 2
-    assert rep["passed"] is True
-    assert rep["verdict"] == "VISUAL-CLEAN"
+    # v5.4.0 N3: UNDEFINED_FOOTNOTE_GLYPH is now HIGH/TIER1 so undefined '†' rejects the bundle
+    assert rep["passed"] is False
+    assert rep["verdict"] == "VISUAL-REJECTED"

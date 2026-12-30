@@ -134,7 +134,8 @@
                 "marker": { "type": "string" },
                 "facecolor_hex": { "type": "string" },
                 "edgecolor_hex": { "type": "string" },
-                "hatch": { "type": "string" }
+                "hatch": { "type": "string" },
+                "has_overlay_cross": { "type": "boolean" }
               }
             }
           },
@@ -205,6 +206,7 @@
           "colored_text_contrasts": { "type": "array", "items": { "type": "object" } },
           "curve_polylines_pt": { "type": "array", "items": { "type": "object" } },
           "whisker_segments_pt": { "type": "array", "items": { "type": "object" } },
+          "ref_lines_pt": { "type": "array", "items": { "type": "object" } },
           "leader_line_segments": { "type": "array", "items": { "type": "object" } },
           "nontext_stroke_contrasts": { "type": "array", "items": { "type": "object" } },
           "rug_ticks_pt": { "type": "array", "items": { "type": "object" } },

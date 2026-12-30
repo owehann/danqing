@@ -3787,7 +3787,7 @@ def savefig_verified(
     ):
         for p10_hit in manifest.get(hit_key) or []:
             h_sev = str(p10_hit.get("severity") or "").upper()
-            h_tier = str(p10_hit.get("evidence_tier") or "").upper()
+            h_tier = str(p10_hit.get("evidence_tier") or ("TIER1_HARD_BLOCK_PROVEN" if h_sev == "HIGH" else "")).upper()
             is_hard_block = (h_sev == "CRITICAL") or (
                 h_sev == "HIGH" and h_tier == "TIER1_HARD_BLOCK_PROVEN"
             )
@@ -3913,14 +3913,49 @@ def savefig_verified(
             ci_lo = fact_m.get("ci_lo")
             ci_hi = fact_m.get("ci_hi")
             fval = fact_m.get("value")
-            if isinstance(ci_lo, (int, float)) and isinstance(ci_hi, (int, float)) and float(ci_lo) > float(ci_hi):
+            p_raw_m = fact_m.get("p_raw")
+            q_bh_m = fact_m.get("q_bh")
+            p_ok_m = isinstance(p_raw_m, (int, float)) and not isinstance(p_raw_m, bool) and math.isfinite(float(p_raw_m))
+            q_ok_m = isinstance(q_bh_m, (int, float)) and not isinstance(q_bh_m, bool) and math.isfinite(float(q_bh_m))
+            lo_ok_m = isinstance(ci_lo, (int, float)) and not isinstance(ci_lo, bool) and math.isfinite(float(ci_lo))
+            hi_ok_m = isinstance(ci_hi, (int, float)) and not isinstance(ci_hi, bool) and math.isfinite(float(ci_hi))
+            val_ok_m = isinstance(fval, (int, float)) and not isinstance(fval, bool) and math.isfinite(float(fval))
+            if p_ok_m and q_ok_m and float(q_bh_m) < float(p_raw_m) - 1e-12:
+                fg_errors.append({
+                    "rule_code": "IMPOSSIBLE_ADJ_P_LT_RAW_P",
+                    "severity": "CRITICAL",
+                    "fact_id": fid_m,
+                    "detail": f"Fact {fid_m!r} has q_bh={q_bh_m} < p_raw={p_raw_m}.",
+                })
+            if sig_m == "SIGNIFICANT_BH_005" and (not q_ok_m or float(q_bh_m) >= 0.05):
+                fg_errors.append({
+                    "rule_code": "FACT_SIG_CALL_CONTRADICTS_Q_BH",
+                    "severity": "CRITICAL",
+                    "fact_id": fid_m,
+                    "detail": f"Fact {fid_m!r} claims SIGNIFICANT_BH_005 with q_bh={q_bh_m!r}.",
+                })
+            elif sig_m == "SUGGESTIVE_BH_010" and (not q_ok_m or not (0.05 <= float(q_bh_m) < 0.10)):
+                fg_errors.append({
+                    "rule_code": "FACT_SIG_CALL_CONTRADICTS_Q_BH",
+                    "severity": "CRITICAL",
+                    "fact_id": fid_m,
+                    "detail": f"Fact {fid_m!r} claims SUGGESTIVE_BH_010 with q_bh={q_bh_m!r}.",
+                })
+            elif sig_m in {"NS", "NULL_VERIFIED", "MANDATORY_NULL"} and q_ok_m and float(q_bh_m) < 0.05:
+                fg_errors.append({
+                    "rule_code": "FACT_SIG_CALL_CONTRADICTS_Q_BH",
+                    "severity": "CRITICAL",
+                    "fact_id": fid_m,
+                    "detail": f"Fact {fid_m!r} claims {sig_m} with q_bh={q_bh_m!r} < 0.05.",
+                })
+            if lo_ok_m and hi_ok_m and float(ci_lo) > float(ci_hi):
                 fg_errors.append({
                     "rule_code": "FACT_CI_BOUNDS_INVERTED",
                     "severity": "HIGH",
                     "fact_id": fid_m,
                     "detail": f"Fact {fid_m!r} has inverted CI bounds [{ci_lo}, {ci_hi}].",
                 })
-            elif isinstance(ci_lo, (int, float)) and isinstance(ci_hi, (int, float)) and isinstance(fval, (int, float)):
+            elif lo_ok_m and hi_ok_m and val_ok_m:
                 if not (float(ci_lo) - 1e-6 <= float(fval) <= float(ci_hi) + 1e-6):
                     fg_errors.append({
                         "rule_code": "FACT_VALUE_OUTSIDE_CI",

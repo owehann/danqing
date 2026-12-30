@@ -1253,9 +1253,10 @@ def check_stacked_bar_on_log_scale(scene: Mapping[str, Any]) -> List[Dict[str, A
         x_is_log = str(ax.get("xscale") or "linear").lower() == "log"
         if not (y_is_log or x_is_log):
             continue
-        # Combine explicit bars_pt and non-bar boxes (e.g. manual mpatches.Rectangle stacked bars like S15!)
+        # [P0-4 v5.4.0]: Inspect ONLY true bar patches (`bars_pt` from BarContainer or bar-role rectangles);
+        # never mix non-bar annotation/legend/card `boxes`. Detect stacked bars even with thin white edge gaps (<= 4.5 pt).
         rects = [
-            r for r in (list(ax.get("bars_pt") or []) + list(ax.get("boxes") or []))
+            r for r in list(ax.get("bars_pt") or [])
             if _bbox_valid(r.get("bbox_pt")) and float(r.get("alpha", 1.0)) > 0.05
         ]
         if len(rects) < 2:
@@ -1286,7 +1287,7 @@ def check_stacked_bar_on_log_scale(scene: Mapping[str, Any]) -> List[Dict[str, A
                 for k in range(1, len(grp_s)):
                     prev_y1 = float(grp_s[k - 1]["bbox_pt"][3])
                     cur_y0 = float(grp_s[k]["bbox_pt"][1])
-                    if cur_y0 >= y0_first + 1.0 and abs(cur_y0 - prev_y1) <= 2.0:
+                    if cur_y0 >= y0_first + 1.0 and -1.0 <= (cur_y0 - prev_y1) <= 4.5:
                         stacked_pairs += 1
                 if stacked_pairs >= 1:
                     hits.append({
@@ -1329,7 +1330,7 @@ def check_stacked_bar_on_log_scale(scene: Mapping[str, Any]) -> List[Dict[str, A
                 for k in range(1, len(grp_s)):
                     prev_x1 = float(grp_s[k - 1]["bbox_pt"][2])
                     cur_x0 = float(grp_s[k]["bbox_pt"][0])
-                    if cur_x0 >= x0_first + 1.0 and abs(cur_x0 - prev_x1) <= 2.0:
+                    if cur_x0 >= x0_first + 1.0 and -1.0 <= (cur_x0 - prev_x1) <= 4.5:
                         stacked_pairs += 1
                 if stacked_pairs >= 1:
                     hits.append({
@@ -1374,6 +1375,21 @@ def check_cross_axes_xtick_title_collision(scene: Mapping[str, Any]) -> List[Dic
         for j, ax_b in enumerate(axes):
             if i == j:
                 continue
+            # [P1-7 v5.4.0]: Skip intentional overlapping inset / legend / colorbar axes
+            role_a = str(ax_a.get("axes_role") or "").lower()
+            role_b = str(ax_b.get("axes_role") or "").lower()
+            if any(k in role_a or k in role_b for k in ("legend", "inset", "colorbar")):
+                continue
+            abb_a = ax_a.get("axes_bbox_pt") or []
+            abb_b = ax_b.get("axes_bbox_pt") or []
+            if _bbox_valid(abb_a) and _bbox_valid(abb_b):
+                ox_ax, oy_ax = _overlap_dims(abb_a, abb_b)
+                if ox_ax > 0 and oy_ax > 0:
+                    inter_a = ox_ax * oy_ax
+                    area_a = max(1e-6, (float(abb_a[2]) - float(abb_a[0])) * (float(abb_a[3]) - float(abb_a[1])))
+                    area_b = max(1e-6, (float(abb_b[2]) - float(abb_b[0])) * (float(abb_b[3]) - float(abb_b[1])))
+                    if inter_a >= 0.30 * min(area_a, area_b):
+                        continue
             b_idx = int(ax_b.get("axes_index") if ax_b.get("axes_index") is not None else j)
             b_targets = [
                 tn for tn in (ax_b.get("text_nodes") or [])
@@ -1430,6 +1446,8 @@ def check_footer_line_strikethrough(scene: Mapping[str, Any]) -> List[Dict[str, 
     if not fig_lines or not fig_texts:
         return []
     for fl in fig_lines:
+        if float(fl.get("alpha", 1.0)) <= 0.01:
+            continue
         p0 = fl.get("p0_pt") or []
         p1 = fl.get("p1_pt") or []
         if len(p0) != 2 or len(p1) != 2:
@@ -1563,8 +1581,499 @@ def check_text_halo_whisker_occlusion(scene: Mapping[str, Any]) -> List[Dict[str
     return hits
 
 
+# --- v5.4.0 R99 Blindspot Gates (N1, N2, N3, N4) ---
+
+def _hex_lum01(hx: str) -> float:
+    rgb = _hex_to_rgb01(hx)
+    return 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2]
+
+
+@register_visual_rule(
+    "LEGEND_REFERENCE_LINE_COLLISION",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag axes reference lines (axhline/axvline) cutting through a transparent legend bbox or any legend text bbox.",
+)
+def check_legend_reference_line_collision(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    for ax in scene.get("axes") or []:
+        ax_idx = int(ax.get("axes_index") or 0)
+        ref_lines = list(ax.get("ref_lines_pt") or [])
+        if not ref_lines:
+            continue
+        lmeta_list = list(ax.get("legend_meta") or [])
+        # Fallback for legacy scene graphs without legend_meta
+        if not lmeta_list and ax.get("legend_bboxes_pt"):
+            lmeta_list = [{"bbox_pt": bb, "frame_opaque": False, "text_bboxes_pt": []} for bb in ax["legend_bboxes_pt"]]
+        for lm in lmeta_list:
+            lbb = lm.get("bbox_pt") or []
+            frame_opaque = bool(lm.get("frame_opaque", False))
+            txt_bbs = [tb for tb in (lm.get("text_bboxes_pt") or []) if _bbox_valid(tb)]
+            target_bbs: List[Tuple[str, Sequence[float]]] = []
+            for tb in txt_bbs:
+                target_bbs.append(("legend_text", tb))
+            if not frame_opaque and _bbox_valid(lbb):
+                target_bbs.append(("transparent_legend_box", lbb))
+            for rl in ref_lines:
+                if float(rl.get("alpha", 1.0)) <= 0.05:
+                    continue
+                p0 = rl.get("p0_pt") or []
+                p1 = rl.get("p1_pt") or []
+                if len(p0) != 2 or len(p1) != 2:
+                    continue
+                q0 = (float(p0[0]), float(p0[1]))
+                q1 = (float(p1[0]), float(p1[1]))
+                for kind_t, tbb in target_bbs:
+                    if _segment_intersects_bbox(q0, q1, tbb, shrink=0.25):
+                        hits.append({
+                            "rule_code": "LEGEND_REFERENCE_LINE_COLLISION",
+                            "severity": "HIGH",
+                            "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                            "line": 1,
+                            "file": fname,
+                            "axes_index": ax_idx,
+                            "collision_target": kind_t,
+                            "ref_line_label": str(rl.get("label") or ""),
+                            "ref_line_color": str(rl.get("color_hex") or ""),
+                            "detail": (
+                                f"Axes[{ax_idx}] reference line {rl.get('label') or rl.get('color_hex') or '<ref>'} "
+                                f"({rl.get('linestyle', '-')}) cuts through {kind_t} bbox."
+                            ),
+                        })
+                        break
+    return hits
+
+
+@register_visual_rule(
+    "TEXT_OR_HALO_REFLINE_OR_WHISKER_OCCLUSION",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag (a) opaque white-halo text boxes slicing across solid/dashed/dotted CI whiskers or reference lines, and (b) unboxed dark whiskers piercing directly into axes_text glyph bboxes (>=2.0 pt overlap).",
+)
+def check_text_or_halo_refline_or_whisker_occlusion(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    for ax in scene.get("axes") or []:
+        ax_idx = int(ax.get("axes_index") or 0)
+        whiskers = list(ax.get("whisker_segments_pt") or [])
+        ref_lines = list(ax.get("ref_lines_pt") or [])
+        if not (whiskers or ref_lines):
+            continue
+        for tn in ax.get("text_nodes") or []:
+            if str(tn.get("role") or "") != "axes_text":
+                continue
+            t_bb = tn.get("bbox_pt") or []
+            if not _bbox_valid(t_bb):
+                continue
+            bx0, by0, bx1, by1 = (float(v) for v in t_bb)
+            txt = str(tn.get("text") or "").strip()[:40]
+            has_halo = (
+                bool(tn.get("has_bbox"))
+                and float(tn.get("bbox_alpha", 0.0)) > 0.15
+                and _is_white_or_near_white(str(tn.get("bbox_facecolor_hex") or tn.get("bg_hex") or ""))
+            )
+            if has_halo:
+                # (a1) Halo slicing reference lines (e.g. Q95 lines, dotted cohort dividers)
+                matched_ref = False
+                for rl in ref_lines:
+                    if float(rl.get("alpha", 1.0)) <= 0.05:
+                        continue
+                    p0, p1 = rl.get("p0_pt") or [], rl.get("p1_pt") or []
+                    if len(p0) == 2 and len(p1) == 2:
+                        if _segment_intersects_bbox((float(p0[0]), float(p0[1])), (float(p1[0]), float(p1[1])), t_bb, shrink=0.25):
+                            hits.append({
+                                "rule_code": "TEXT_OR_HALO_REFLINE_OR_WHISKER_OCCLUSION",
+                                "severity": "HIGH",
+                                "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                                "line": 1,
+                                "file": fname,
+                                "axes_index": ax_idx,
+                                "kind": "halo_erases_refline",
+                                "text": txt,
+                                "ref_line_label": str(rl.get("label") or ""),
+                                "detail": (
+                                    f"Axes[{ax_idx}] opaque white-halo box {txt!r} erases reference line "
+                                    f"{rl.get('label') or rl.get('linestyle') or '<ref>'}."
+                                ),
+                            })
+                            matched_ref = True
+                            break
+                # (a2) Halo slicing dashed/dotted CI whiskers (solid already covered by TEXT_HALO_WHISKER_OCCLUSION, also catch here)
+                for ws in whiskers:
+                    ls_w = str(ws.get("linestyle") or "-")
+                    if matched_ref and ls_w == "-":
+                        continue
+                    p0, p1 = ws.get("p0_pt") or [], ws.get("p1_pt") or []
+                    if len(p0) == 2 and len(p1) == 2:
+                        if _segment_intersects_bbox((float(p0[0]), float(p0[1])), (float(p1[0]), float(p1[1])), t_bb, shrink=0.25):
+                            hits.append({
+                                "rule_code": "TEXT_OR_HALO_REFLINE_OR_WHISKER_OCCLUSION",
+                                "severity": "HIGH",
+                                "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                                "line": 1,
+                                "file": fname,
+                                "axes_index": ax_idx,
+                                "kind": "halo_erases_dashed_whisker" if ls_w != "-" else "halo_erases_whisker",
+                                "text": txt,
+                                "linestyle": ls_w,
+                                "detail": (
+                                    f"Axes[{ax_idx}] opaque white-halo box {txt!r} slices across "
+                                    f"CI whisker (ls={ls_w!r})."
+                                ),
+                            })
+                            break
+            else:
+                # (b) Unboxed dark/chromatic whisker piercing directly into dark/chromatic axes_text glyph bbox (>= 2.0 pt)
+                t_col = str(tn.get("color_hex") or "#000000")
+                if _hex_lum01(t_col) > 0.55:
+                    continue
+                for ws in whiskers:
+                    if float(ws.get("alpha", 1.0)) <= 0.15:
+                        continue
+                    w_col = str(ws.get("color_hex") or "#000000")
+                    if w_col == "NONE" or _hex_lum01(w_col) > 0.45:
+                        continue
+                    p0, p1 = ws.get("p0_pt") or [], ws.get("p1_pt") or []
+                    if len(p0) != 2 or len(p1) != 2:
+                        continue
+                    x0_w, y0_w = float(p0[0]), float(p0[1])
+                    x1_w, y1_w = float(p1[0]), float(p1[1])
+                    orient_w = str(ws.get("orientation") or "")
+                    pierced = False
+                    if orient_w == "v" or abs(x1_w - x0_w) <= 0.8:
+                        xw = 0.5 * (x0_w + x1_w)
+                        y_ov = min(max(y0_w, y1_w), by1) - max(min(y0_w, y1_w), by0)
+                        if (bx0 + 0.5 <= xw <= bx1 - 0.5) and y_ov >= 2.0:
+                            pierced = True
+                    elif orient_w == "h" or abs(y1_w - y0_w) <= 0.8:
+                        yw = 0.5 * (y0_w + y1_w)
+                        x_ov = min(max(x0_w, x1_w), bx1) - max(min(x0_w, x1_w), bx0)
+                        if (by0 + 0.5 <= yw <= by1 - 0.5) and x_ov >= 2.0:
+                            pierced = True
+                    if pierced:
+                        hits.append({
+                            "rule_code": "TEXT_OR_HALO_REFLINE_OR_WHISKER_OCCLUSION",
+                            "severity": "HIGH",
+                            "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                            "line": 1,
+                            "file": fname,
+                            "axes_index": ax_idx,
+                            "kind": "unboxed_whisker_pierces_text",
+                            "text": txt,
+                            "whisker_color": w_col,
+                            "detail": (
+                                f"Axes[{ax_idx}] unboxed dark whisker ({w_col}) pierces directly through "
+                                f"text glyph bbox {txt!r} (>= 2.0 pt overlap)."
+                            ),
+                        })
+                        break
+    return hits
+
+
+@register_visual_rule(
+    "LEGEND_HATCH_FILL_PARITY_MISMATCH",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag legend hatched swatches whose facecolor, edgecolor, or overlay cross disagrees with plotted hatched patches sharing the same hatch pattern.",
+)
+def check_legend_hatch_fill_parity_mismatch(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+
+    def _norm_hx(val: Any) -> str:
+        s = str(val or "").strip().upper()
+        return "NONE" if s in ("", "NONE", "TRANSPARENT") else s
+
+    def _norm_ht(val: Any) -> str:
+        return "".join(sorted(set(str(val or "").strip())))
+
+    all_plotted: List[Mapping[str, Any]] = []
+    for ax in scene.get("axes") or []:
+        all_plotted.extend(ax.get("hatched_patches") or [])
+    if not all_plotted:
+        return []
+
+    plotted_by_hatch: Dict[str, List[Mapping[str, Any]]] = {}
+    for hp in all_plotted:
+        ht = _norm_ht(hp.get("hatch"))
+        if ht:
+            plotted_by_hatch.setdefault(ht, []).append(hp)
+
+    sources: List[Tuple[int, List[Mapping[str, Any]]]] = []
+    for ax in scene.get("axes") or []:
+        if ax.get("legend_handles"):
+            sources.append((int(ax.get("axes_index") or 0), list(ax["legend_handles"])))
+    for fl in scene.get("figure_legends") or []:
+        if fl.get("handles"):
+            sources.append((-1, list(fl["handles"])))
+
+    seen_keys: set[Tuple[int, str, str]] = set()
+    for ax_idx, handles in sources:
+        for lh in handles:
+            ht = _norm_ht(lh.get("hatch"))
+            if not ht or ht not in plotted_by_hatch:
+                continue
+            l_fc = _norm_hx(lh.get("facecolor_hex"))
+            l_ec = _norm_hx(lh.get("edgecolor_hex"))
+            l_cross = bool(lh.get("has_overlay_cross", False))
+            p_list = plotted_by_hatch[ht]
+            matched_fc_ec = any(
+                _norm_hx(pp.get("facecolor_hex")) == l_fc
+                and (_norm_hx(pp.get("edgecolor_hex")) == l_ec or l_ec == "NONE" or _norm_hx(pp.get("edgecolor_hex")) == "NONE")
+                for pp in p_list
+            )
+            if l_cross or not matched_fc_ec:
+                lbl = str(lh.get("label") or "").strip()
+                key = (ax_idx, lbl, ht)
+                if key in seen_keys:
+                    continue
+                seen_keys.add(key)
+                p0 = p_list[0]
+                hits.append({
+                    "rule_code": "LEGEND_HATCH_FILL_PARITY_MISMATCH",
+                    "severity": "HIGH",
+                    "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                    "line": 1,
+                    "file": fname,
+                    "axes_index": ax_idx,
+                    "label": lbl,
+                    "hatch": str(lh.get("hatch") or ""),
+                    "legend_facecolor_hex": l_fc,
+                    "plotted_facecolor_hex": _norm_hx(p0.get("facecolor_hex")),
+                    "legend_has_overlay_cross": l_cross,
+                    "detail": (
+                        f"Legend hatched swatch {lbl!r} (fc={l_fc}, ec={l_ec}, hatch={lh.get('hatch')!r}, cross={l_cross}) "
+                        f"mismatches plotted hatch patch (fc={_norm_hx(p0.get('facecolor_hex'))}, ec={_norm_hx(p0.get('edgecolor_hex'))})."
+                    ),
+                })
+    return hits
+
+
+@register_visual_rule(
+    "PANEL_SPINE_GUTTER_OVERFLOW",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag axes_text protruding > 6.0 pt past its own panel right spine into an adjacent sibling panel's inter-panel gutter.",
+)
+def check_panel_spine_gutter_overflow(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    axes = list(scene.get("axes") or [])
+    if len(axes) < 2:
+        return []
+    for i, ax in enumerate(axes):
+        abb = ax.get("axes_bbox_pt") or []
+        if not _bbox_valid(abb):
+            continue
+        ax_idx = int(ax.get("axes_index") if ax.get("axes_index") is not None else i)
+        ax_x0, ax_y0, ax_x1, ax_y1 = (float(v) for v in abb)
+        ax_h = max(ax_y1 - ax_y0, 1.0)
+        # Find right-hand sibling panels sharing >=20% vertical overlap
+        right_sibs = []
+        for j, sib in enumerate(axes):
+            if i == j:
+                continue
+            sbb = sib.get("axes_bbox_pt") or []
+            if not _bbox_valid(sbb):
+                continue
+            sx0, sy0, _sx1, sy1 = (float(v) for v in sbb)
+            oy = min(ax_y1, sy1) - max(ax_y0, sy0)
+            if oy >= 0.20 * min(ax_h, max(sy1 - sy0, 1.0)) and sx0 >= ax_x1 - 2.0:
+                right_sibs.append((sx0, sib))
+        if not right_sibs:
+            continue
+        for tn in ax.get("text_nodes") or []:
+            if str(tn.get("role") or "") != "axes_text":
+                continue
+            tbb = tn.get("bbox_pt") or []
+            if not _bbox_valid(tbb):
+                continue
+            over_pt = float(tbb[2]) - ax_x1
+            if over_pt > 6.0:
+                txt = str(tn.get("text") or "").strip()[:40]
+                hits.append({
+                    "rule_code": "PANEL_SPINE_GUTTER_OVERFLOW",
+                    "severity": "HIGH",
+                    "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                    "line": 1,
+                    "file": fname,
+                    "axes_index": ax_idx,
+                    "text": txt,
+                    "overflow_pt": round(over_pt, 2),
+                    "detail": (
+                        f"Axes[{ax_idx}] axes_text {txt!r} protrudes {over_pt:.2f} pt (> 6.0 pt) "
+                        f"past right spine ({ax_x1:.2f} pt) into the sibling inter-panel gutter."
+                    ),
+                })
+    return hits
+
+
+_CLIP_FOOTNOTE_RE = re.compile(r"(†|‡|§)?\s*clip(?:ped)?\s*(?:at\s*)?(±|\+/-)\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
+
+
+@register_visual_rule(
+    "PHANTOM_CLIP_FOOTNOTE_GLYPH",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag †/‡/§ clip±X annotations that either lack a footnote definition or claim clipping when zero plotted markers/bars/whiskers reach the stated clip bound.",
+)
+def check_phantom_clip_footnote_glyph(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    fig_txts = [str(ft.get("text") or "") for ft in (scene.get("figure_texts") or [])]
+    for ax in scene.get("axes") or []:
+        ax_idx = int(ax.get("axes_index") or 0)
+        labels = [
+            str(ax.get("xlabel") or ""),
+            str(ax.get("ylabel") or ""),
+            str(ax.get("title") or ""),
+            *[str(tn.get("text") or "") for tn in (ax.get("text_nodes") or []) if tn.get("role") in ("xlabel", "ylabel", "title", "axes_text")],
+        ]
+        for lbl in labels:
+            m = _CLIP_FOOTNOTE_RE.search(lbl)
+            if not m:
+                continue
+            glyph = str(m.group(1) or "")
+            bound = float(m.group(3))
+            if bound <= 0.0:
+                continue
+            has_def = False
+            if glyph:
+                def_pat = re.compile(rf"(?:^|[;\s·|]){re.escape(glyph)}\s*(?:[:=]|[A-Za-z\u4e00-\u9fff]{{2,}})")
+                has_def = any(def_pat.search(ft) for ft in fig_txts)
+            # Check whether any plotted point/whisker reaches near +-bound
+            reaches_bound = False
+            for pt in ax.get("plotted_points") or []:
+                xd = pt.get("x_data")
+                yd = pt.get("y_data")
+                if (isinstance(xd, (int, float)) and abs(float(xd)) >= bound - 0.05) or (isinstance(yd, (int, float)) and abs(float(yd)) >= bound - 0.05):
+                    reaches_bound = True
+                    break
+            if not reaches_bound:
+                abb = ax.get("axes_bbox_pt") or []
+                xlim = ax.get("xlim") or []
+                ylim = ax.get("ylim") or []
+                if _bbox_valid(abb) and len(xlim) == 2 and len(ylim) == 2:
+                    dx = float(xlim[1]) - float(xlim[0])
+                    if abs(dx) > 1e-9:
+                        for ws in ax.get("whisker_segments_pt") or []:
+                            for pk in ("p0_pt", "p1_pt"):
+                                pv = ws.get(pk) or []
+                                if len(pv) == 2:
+                                    x_est = float(xlim[0]) + (float(pv[0]) - float(abb[0])) / max(float(abb[2]) - float(abb[0]), 1.0) * dx
+                                    if abs(x_est) >= bound - 0.05:
+                                        reaches_bound = True
+                                        break
+            if (glyph and not has_def) or (not reaches_bound):
+                reasons = []
+                if glyph and not has_def:
+                    reasons.append(f"glyph {glyph!r} undefined in footer")
+                if not reaches_bound:
+                    reasons.append(f"zero plotted points/whiskers reach ±{bound:g}")
+                hits.append({
+                    "rule_code": "PHANTOM_CLIP_FOOTNOTE_GLYPH",
+                    "severity": "HIGH",
+                    "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                    "line": 1,
+                    "file": fname,
+                    "axes_index": ax_idx,
+                    "glyph": glyph,
+                    "clip_bound": bound,
+                    "label": lbl[:80],
+                    "detail": f"Axes[{ax_idx}] clip annotation {lbl!r} is unsubstantiated ({'; '.join(reasons)}).",
+                })
+                break
+    return hits
+
+
+_BROKEN_AXIS_DISCLOSE_RE = re.compile(r"\b(?:expanded|rescaled|zoomed?|scale\s*(?:break|jump|change)|broken\s*axis|axis\s*break)\b", re.IGNORECASE)
+
+
+@register_visual_rule(
+    "BROKEN_AXIS_UNDISCLOSED_SCALE_DISTORTION",
+    tier="TIER2_CONTEXTUAL_CANDIDATE_FOR_PRO_SEAT",
+    stage="scene_graph",
+    description="Flag adjacent split-axis pairs (same y span, gap < 15 pt, non-overlapping xlim) whose pt/data_unit ratio differs by > 2.0x without explicit scale/expanded disclosure.",
+)
+def check_broken_axis_undisclosed_scale_distortion(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    axes = list(scene.get("axes") or [])
+    if len(axes) < 2:
+        return []
+    text_blob = " ".join(str(ft.get("text") or "") for ft in (scene.get("figure_texts") or []))
+    for i in range(len(axes)):
+        a = axes[i]
+        abb = a.get("axes_bbox_pt") or []
+        axlim = a.get("xlim") or []
+        if not _bbox_valid(abb) or len(axlim) != 2:
+            continue
+        if str(a.get("xscale") or "linear").lower() != "linear":
+            continue
+        ax0, ay0, ax1, ay1 = (float(v) for v in abb)
+        aspan = abs(float(axlim[1]) - float(axlim[0]))
+        if aspan <= 1e-9 or (ax1 - ax0) <= 5.0:
+            continue
+        aratio = (ax1 - ax0) / aspan
+        for j in range(i + 1, len(axes)):
+            b = axes[j]
+            bbb = b.get("axes_bbox_pt") or []
+            bxlim = b.get("xlim") or []
+            if not _bbox_valid(bbb) or len(bxlim) != 2:
+                continue
+            if str(b.get("xscale") or "linear").lower() != "linear":
+                continue
+            bx0, by0, bx1, by1 = (float(v) for v in bbb)
+            if abs(by0 - ay0) > 4.0 or abs(by1 - ay1) > 4.0:
+                continue
+            left_x1, right_x0 = (ax1, bx0) if ax1 <= bx0 + 2.0 else (bx1, ax0)
+            gap = right_x0 - left_x1
+            if not (-2.0 <= gap < 15.0):
+                continue
+            # Check non-overlapping xlim ranges
+            alo, ahi = min(float(axlim[0]), float(axlim[1])), max(float(axlim[0]), float(axlim[1]))
+            blo, bhi = min(float(bxlim[0]), float(bxlim[1])), max(float(bxlim[0]), float(bxlim[1]))
+            if min(ahi, bhi) > max(alo, blo) + 1e-6:
+                continue
+            bspan = abs(bhi - blo)
+            if bspan <= 1e-9 or (bx1 - bx0) <= 5.0:
+                continue
+            bratio = (bx1 - bx0) / bspan
+            jump = max(aratio, bratio) / max(min(aratio, bratio), 1e-9)
+            if jump <= 2.0:
+                continue
+            local_txt = " ".join([
+                text_blob,
+                str(a.get("title") or ""), str(a.get("xlabel") or ""),
+                str(b.get("title") or ""), str(b.get("xlabel") or ""),
+                *[str(tn.get("text") or "") for tn in (a.get("text_nodes") or []) if tn.get("role") == "axes_text"],
+                *[str(tn.get("text") or "") for tn in (b.get("text_nodes") or []) if tn.get("role") == "axes_text"],
+            ])
+            if _BROKEN_AXIS_DISCLOSE_RE.search(local_txt):
+                continue
+            is_high = jump > 2.5
+            hits.append({
+                "rule_code": "BROKEN_AXIS_UNDISCLOSED_SCALE_DISTORTION",
+                "severity": "HIGH" if is_high else "WARNING",
+                "evidence_tier": "TIER1_HARD_BLOCK_PROVEN" if is_high else "TIER2_CONTEXTUAL_CANDIDATE_FOR_PRO_SEAT",
+                "line": 1,
+                "file": fname,
+                "axes_pair": [int(a.get("axes_index") or i), int(b.get("axes_index") or j)],
+                "scale_ratio_jump": round(jump, 2),
+                "gap_pt": round(gap, 2),
+                "detail": (
+                    f"Split-axis pair Axes[{a.get('axes_index', i)}]/[{b.get('axes_index', j)}] "
+                    f"(gap={gap:.1f} pt) changes pt/unit scale by {jump:.2f}× (> 2.0×) without "
+                    "'expanded'/'scale' disclosure."
+                ),
+            })
+    return hits
+
+
 __all__ = [
     "check_bidirectional_legend_completeness",
+    "check_broken_axis_undisclosed_scale_distortion",
     "check_cross_axes_xtick_title_collision",
     "check_cross_panel_text_or_spine_intrusion",
     "check_data_marker_collision",
@@ -1572,15 +2081,20 @@ __all__ = [
     "check_errorbar_or_whisker_spine_clipping",
     "check_footer_line_strikethrough",
     "check_label_or_legend_curve_rug_occlusion",
+    "check_legend_hatch_fill_parity_mismatch",
+    "check_legend_reference_line_collision",
     "check_linear_zero_bar_for_ratio_or_hr",
     "check_nd_cell_indistinguishable",
     "check_paired_subpanel_row_drift",
     "check_panel_header_or_footer_margin_collision",
+    "check_panel_spine_gutter_overflow",
+    "check_phantom_clip_footnote_glyph",
     "check_schematic_arrow_pierces_box",
     "check_stacked_bar_on_log_scale",
     "check_subpanel_x_or_edge_alignment_drift",
     "check_svg_elbow_corner_discontinuity",
     "check_text_halo_whisker_occlusion",
+    "check_text_or_halo_refline_or_whisker_occlusion",
     "check_wcag_nontext_stroke_contrast_low",
     "check_wcag_text_contrast_failure",
 ]

@@ -54,7 +54,7 @@ def check_cvd_deutan_unsafe_palette(scene: Mapping[str, Any]) -> List[Dict[str, 
         mode_min = 999.0
         for i in range(len(uniq)):
             for j in range(i + 1, len(uniq)):
-                if float(de_norm[i, j]) < 10.0:
+                if float(de_norm[i, j]) < 8.0:
                     continue
                 val = float(de_sim[i, j])
                 if val < mode_min:

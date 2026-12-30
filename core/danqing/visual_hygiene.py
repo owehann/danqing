@@ -5093,7 +5093,12 @@ def verify_figure_provenance_bundle(
     # Parallelized via ProcessPoolExecutor to bypass pypdfium2's in-process PDFIUM_LOCK.
     from .visual_forensics_v321 import detect_mixed_metric_axis_label
 
-    vec_files = sorted(p for p in fdir.rglob("*") if p.is_file() and p.suffix.lower() in {".pdf", ".svg"})
+    vec_files = sorted({
+        p.resolve()
+        for vd in valid_fdirs
+        for p in vd.rglob("*")
+        if p.is_file() and p.suffix.lower() in {".pdf", ".svg"}
+    })
     vec_strs = [str(p) for p in vec_files]
     vec_results: list[dict[str, Any]] = []
     if not serial and len(vec_strs) >= 3:

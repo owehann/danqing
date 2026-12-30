@@ -17,10 +17,10 @@ from danqing.visual_hygiene import audit_visual_bundle, detect_leader_line_cross
 
 def test_v4_0_6_version_consistency() -> None:
     root = Path(__file__).resolve().parent.parent
-    assert danqing.__version__ == "5.3.0"
-    assert json.loads((root / "plugin.json").read_text(encoding="utf-8"))["version"] == "5.3.0"
-    assert 'version = "5.3.0"' in (root / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version: "5.3.0"' in (root / "CITATION.cff").read_text(encoding="utf-8")
+    assert danqing.__version__ == "5.4.0"
+    assert json.loads((root / "plugin.json").read_text(encoding="utf-8"))["version"] == "5.4.0"
+    assert 'version = "5.4.0"' in (root / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version: "5.4.0"' in (root / "CITATION.cff").read_text(encoding="utf-8")
 
 
 def _build_s12_forest_figure(*, swapped_clean: bool) -> plt.Figure:

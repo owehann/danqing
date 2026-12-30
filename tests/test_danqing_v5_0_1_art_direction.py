@@ -50,9 +50,9 @@ def _make_forest_fig(title: str = "Forest panel") -> plt.Figure:
 
 
 def test_version_parity_and_zero_orphan_v5_0_1_rules(tmp_path: Path) -> None:
-    assert danqing.__version__ == "5.3.0"
-    assert DANQING_VERSION == "5.3.0"
-    assert CONTRACT_VERSION == "5.3.0"
+    assert danqing.__version__ == "5.4.0"
+    assert DANQING_VERSION == "5.4.0"
+    assert CONTRACT_VERSION == "5.4.0"
 
     parser = _build_parser()
     sub_actions = [a for a in parser._actions if hasattr(a, "choices") and isinstance(a.choices, dict)]

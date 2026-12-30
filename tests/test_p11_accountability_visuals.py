@@ -270,7 +270,7 @@ def test_p11_fix8_refline_bracket_patch_clip_and_high_dpi_collisions(tmp_path: P
         savefig_verified(fig_rl, tmp_path / "refline_hit.png", target_width_in=9.2, strict=True)
     plt.close(fig_rl)
 
-    # 8a Clean exemption: opaque white bbox shields text from axvline
+    # 8a Clean exemption: REF_LINE_TEXT_COLLISION ignores haloed text, while v5.4.0 N2 blocks halo erasing refline!
     fig_rl_ok, ax_rlo = plt.subplots(figsize=(9.2, 4.5), dpi=120)
     ax_rlo.scatter([0.2, 0.4, 1.6, 1.8], [1.0, 2.0, 3.0, 4.0], color="#4E79A7", s=36)
     ax_rlo.axvline(1.0, linestyle="--", color="#555555")
@@ -285,8 +285,21 @@ def test_p11_fix8_refline_bracket_patch_clip_and_high_dpi_collisions(tmp_path: P
     )
     ax_rlo.set_title("Reference Line Masked", fontsize=10.5, fontweight="bold")
     ax_rlo.tick_params(labelsize=8.5)
-    m_rlo = savefig_verified(fig_rl_ok, tmp_path / "refline_ok.png", target_width_in=9.2, strict=True)
+    col_rl_ok = check_figure_collisions(fig_rl_ok, min_pad_px=2.0)
+    assert not any(c["rule_code"] == "REF_LINE_TEXT_COLLISION" for c in col_rl_ok["collisions"])
+    with pytest.raises(ValueError, match="TEXT_OR_HALO_REFLINE_OR_WHISKER_OCCLUSION"):
+        savefig_verified(fig_rl_ok, tmp_path / "refline_halo_blocked.png", target_width_in=9.2, strict=True)
     plt.close(fig_rl_ok)
+
+    # Properly offset label beside axvline passes strictly
+    fig_rl_clean, ax_rlc = plt.subplots(figsize=(9.2, 4.5), dpi=120)
+    ax_rlc.scatter([0.2, 0.4, 1.6, 1.8], [1.0, 2.0, 3.0, 4.0], color="#4E79A7", s=36)
+    ax_rlc.axvline(1.0, linestyle="--", color="#555555")
+    ax_rlc.text(1.06, 2.5, "Offset Label", ha="left", va="center", fontsize=9.0)
+    ax_rlc.set_title("Reference Line Offset", fontsize=10.5, fontweight="bold")
+    ax_rlc.tick_params(labelsize=8.5)
+    m_rlo = savefig_verified(fig_rl_clean, tmp_path / "refline_ok.png", target_width_in=9.2, strict=True)
+    plt.close(fig_rl_clean)
     assert m_rlo["strict_passed"] is True
 
     # 8a Violation 2: horizontal significance bracket collides with p-value text -> TEXT_BRACKET_COLLISION

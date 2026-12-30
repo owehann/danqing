@@ -1541,8 +1541,32 @@ def verify_slides_sync(
 
     pptx_roi_map: dict[int, tuple[list[float], str | None]] = {}
     pptx_sync_meta: dict[str, Any] | None = None
-    if pptx_path is not None and Path(pptx_path).expanduser().is_file():
-        pptx_sync_meta = verify_pptx_media_sync(pptx_path, pdir)
+    if pptx_path is not None:
+        pp_chk = Path(pptx_path).expanduser().resolve()
+        if not pp_chk.is_file():
+            return {
+                "schema_version": "danqing.slides_sync.v1.0",
+                "status": "SLIDES-SYNC-REJECTED",
+                "passed": False,
+                "sync_clean": False,
+                "slides_dir": str(sdir),
+                "plates_dir": str(pdir),
+                "paired_count": 0,
+                "stale_count": 0,
+                "chroma_swap_count": 0,
+                "comparisons": [],
+                "pairs": [],
+                "findings": [
+                    {
+                        "rule_code": "PPTX_FILE_NOT_FOUND",
+                        "severity": "CRITICAL",
+                        "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                        "file": str(pp_chk),
+                        "detail": f"Explicit pptx_path not found: {pp_chk}",
+                    }
+                ],
+            }
+        pptx_sync_meta = verify_pptx_media_sync(pp_chk, pdir)
         for sn_s, recs in (pptx_sync_meta.get("slide_roi_by_num") or {}).items():
             if not recs:
                 continue
@@ -1553,27 +1577,49 @@ def verify_slides_sync(
 
     pairs: list[tuple[int, Path, Path]] = []
     if blueprint_json:
-        bp_p = Path(blueprint_json).resolve()
-        if bp_p.is_file():
-            bp_obj = json.loads(bp_p.read_text(encoding="utf-8"))
-            slides_list = bp_obj.get("slides") if isinstance(bp_obj, dict) else bp_obj
-            if isinstance(slides_list, list):
-                for s_rec in slides_list:
-                    if not isinstance(s_rec, dict):
-                        continue
-                    sn = s_rec.get("slide_num")
-                    fig_ref = s_rec.get("figure_file") or s_rec.get("plate_file") or s_rec.get("image_path")
-                    if sn is None or not fig_ref:
-                        continue
-                    sn_int = int(sn)
-                    sp = _find_slide_render_png(sdir, sn_int)
-                    pp = pdir / Path(str(fig_ref)).name
-                    if not pp.is_file():
-                        cand_pp = Path(str(fig_ref))
-                        if cand_pp.is_file():
-                            pp = cand_pp
-                    if sp is not None and sp.is_file() and pp.is_file():
-                        pairs.append((sn_int, sp, pp))
+        bp_p = Path(blueprint_json).expanduser().resolve()
+        if not bp_p.is_file():
+            return {
+                "schema_version": "danqing.slides_sync.v1.0",
+                "status": "SLIDES-SYNC-REJECTED",
+                "passed": False,
+                "sync_clean": False,
+                "slides_dir": str(sdir),
+                "plates_dir": str(pdir),
+                "paired_count": 0,
+                "stale_count": 0,
+                "chroma_swap_count": 0,
+                "comparisons": [],
+                "pairs": [],
+                "findings": [
+                    {
+                        "rule_code": "BLUEPRINT_JSON_NOT_FOUND",
+                        "severity": "CRITICAL",
+                        "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                        "file": str(bp_p),
+                        "detail": f"Explicit blueprint_json not found: {bp_p}",
+                    }
+                ],
+            }
+        bp_obj = json.loads(bp_p.read_text(encoding="utf-8"))
+        slides_list = bp_obj.get("slides") if isinstance(bp_obj, dict) else bp_obj
+        if isinstance(slides_list, list):
+            for s_rec in slides_list:
+                if not isinstance(s_rec, dict):
+                    continue
+                sn = s_rec.get("slide_num")
+                fig_ref = s_rec.get("figure_file") or s_rec.get("plate_file") or s_rec.get("image_path")
+                if sn is None or not fig_ref:
+                    continue
+                sn_int = int(sn)
+                sp = _find_slide_render_png(sdir, sn_int)
+                pp = pdir / Path(str(fig_ref)).name
+                if not pp.is_file():
+                    cand_pp = Path(str(fig_ref))
+                    if cand_pp.is_file():
+                        pp = cand_pp
+                if sp is not None and sp.is_file() and pp.is_file():
+                    pairs.append((sn_int, sp, pp))
 
     unmatched_pptx_pattern = False
     if not pairs and pptx_roi_map:
@@ -1592,19 +1638,87 @@ def verify_slides_sync(
         plate_pngs = sorted(p for p in pdir.glob("*.png") if not p.name.lower().startswith("contact_sheet"))
         plate_by_stem = {p.stem.lower(): p for p in plate_pngs}
         plate_by_slide_num: dict[int, Path] = {}
+        dup_plate_prefixes: dict[int, list[str]] = {}
         for pp in plate_pngs:
             m_pp = re.match(r"^(?:slide[_-]?|s)(\d{1,3})(?=[_.\-\s]|$)", pp.stem, re.IGNORECASE)
             if m_pp:
-                plate_by_slide_num.setdefault(int(m_pp.group(1)), pp)
+                snum_p = int(m_pp.group(1))
+                if snum_p in plate_by_slide_num:
+                    dup_plate_prefixes.setdefault(snum_p, [plate_by_slide_num[snum_p].name]).append(pp.name)
+                else:
+                    plate_by_slide_num[snum_p] = pp
+        if dup_plate_prefixes and not allow_positional_fallback:
+            return {
+                "schema_version": "danqing.slides_sync.v1.0",
+                "status": "SLIDES-SYNC-REJECTED",
+                "passed": False,
+                "sync_clean": False,
+                "slides_dir": str(sdir),
+                "plates_dir": str(pdir),
+                "paired_count": 0,
+                "stale_count": 0,
+                "chroma_swap_count": 0,
+                "comparisons": [],
+                "pairs": [],
+                "findings": [
+                    {
+                        "rule_code": "DUPLICATE_SLIDE_PLATE_PREFIX",
+                        "severity": "CRITICAL",
+                        "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                        "slide_num": sn_dup,
+                        "plates": names_dup,
+                        "detail": f"Multiple plate PNGs share slide prefix S{sn_dup:02d}: {names_dup}",
+                    }
+                    for sn_dup, names_dup in sorted(dup_plate_prefixes.items())
+                ],
+            }
+        matched_plate_paths: set[Path] = set()
+        unmatched_slides: list[str] = []
         for idx_s, sp in enumerate(slide_pngs, start=1):
             if sp.stem.lower() in plate_by_stem:
                 m_sn = re.search(r"(\d+)", sp.stem)
-                pairs.append((int(m_sn.group(1)) if m_sn else idx_s, sp, plate_by_stem[sp.stem.lower()]))
+                mp = plate_by_stem[sp.stem.lower()]
+                pairs.append((int(m_sn.group(1)) if m_sn else idx_s, sp, mp))
+                matched_plate_paths.add(mp)
                 continue
             m_sp = re.match(r"^(?:slide[_-]?|s)(\d{1,3})(?=[_.\-\s]|$)", sp.stem, re.IGNORECASE)
             if m_sp and int(m_sp.group(1)) in plate_by_slide_num:
                 sn_int = int(m_sp.group(1))
-                pairs.append((sn_int, sp, plate_by_slide_num[sn_int]))
+                mp = plate_by_slide_num[sn_int]
+                pairs.append((sn_int, sp, mp))
+                matched_plate_paths.add(mp)
+            else:
+                # Allow a single cover slide (S01) without a plate only when slide_01 has no plate
+                if not (m_sp and int(m_sp.group(1)) == 1 and 1 not in plate_by_slide_num):
+                    unmatched_slides.append(sp.name)
+        unmatched_plates = [pp.name for pp in plate_pngs if pp not in matched_plate_paths]
+        if (unmatched_slides or unmatched_plates) and pairs and not allow_positional_fallback:
+            return {
+                "schema_version": "danqing.slides_sync.v1.0",
+                "status": "SLIDES-SYNC-UNMATCHED",
+                "passed": False,
+                "sync_clean": False,
+                "slides_dir": str(sdir),
+                "plates_dir": str(pdir),
+                "paired_count": len(pairs),
+                "stale_count": 0,
+                "chroma_swap_count": 0,
+                "comparisons": [],
+                "pairs": [],
+                "findings": [
+                    {
+                        "rule_code": "SLIDE_KEY_MISMATCH",
+                        "severity": "CRITICAL",
+                        "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                        "unmatched_slides": unmatched_slides,
+                        "unmatched_plates": unmatched_plates,
+                        "detail": (
+                            f"Partial slide-number mismatch: unmatched_slides={unmatched_slides}, "
+                            f"unmatched_plates={unmatched_plates}. Pass allow_positional_fallback=True only when explicitly intended."
+                        ),
+                    }
+                ],
+            }
         if not pairs and slide_pngs and plate_pngs:
             if not allow_positional_fallback:
                 return {

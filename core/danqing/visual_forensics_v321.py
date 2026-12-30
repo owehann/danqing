@@ -2262,8 +2262,8 @@ def audit_canvas_footnote_and_inference_labels(
             findings.append(
                 {
                     "rule_code": "UNDEFINED_FOOTNOTE_GLYPH",
-                    "severity": "WARNING",
-                    "evidence_tier": "TIER2_CONTEXTUAL_CANDIDATE_FOR_PRO_SEAT",
+                    "severity": "HIGH",
+                    "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
                     "line": 1,
                     "file": file_name,
                     "glyph": g,
