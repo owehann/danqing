@@ -1,11 +1,39 @@
-"""Legend-artist parity, marker fill parity, y-label row-center drift, and spine-marker clearance rules (Danqing v5.3.0)."""
+"""Legend-artist parity, marker fill/edge parity, size-key scale parity, diamond aspect parity, y-label row-center drift, and spine-marker clearance rules (Danqing v5.5.0)."""
 from __future__ import annotations
 
-from typing import Any, Dict, List, Mapping, Tuple
+import math
+from pathlib import Path
+import re
+from typing import Any, Dict, List, Mapping, Optional, Tuple
+import xml.etree.ElementTree as ET
 
 from . import register_visual_rule
 
 MAX_ROW_CENTER_DRIFT_PT = 1.5
+_SIZE_KEY_LABEL_RE = re.compile(r"(?:\|Δ[^|]*\||Δρ|size)\s*=\s*\d|\b\d+(?:\.\d+)?\s*%", re.IGNORECASE)
+_SVG_XLINK_HREF = "{http://www.w3.org/1999/xlink}href"
+
+
+def _svg_tag(el: ET.Element) -> str:
+    return el.tag.split("}", 1)[-1]
+
+
+def _iter_svg_desc(el: ET.Element):
+    for ch in el:
+        yield ch
+        yield from _iter_svg_desc(ch)
+
+
+def _svg_load_root(svg_path: str) -> Optional[ET.Element]:
+    if not svg_path:
+        return None
+    sp = Path(svg_path)
+    if not sp.is_file():
+        return None
+    try:
+        return ET.fromstring(sp.read_bytes())
+    except (OSError, ET.ParseError):
+        return None
 
 
 def _norm_style_color(val: Any) -> str:
@@ -39,7 +67,42 @@ def check_legend_artist_parity(scene: Mapping[str, Any]) -> List[Dict[str, Any]]
         ax_idx = int(ax.get("axes_index") or 0)
         leg_handles = list(ax.get("legend_handles") or [])
         data_styles = list(ax.get("data_artist_styles") or [])
-        if not leg_handles or not data_styles:
+        if not leg_handles:
+            continue
+        if not data_styles:
+            arch = str(ax.get("chart_archetype") or "").strip().lower()
+            ax_role = str(ax.get("axes_role") or "").strip().lower()
+            if arch in ("schematic_or_diagram", "text_or_table_only") or ax_role in ("legend", "colorbar", "schematic"):
+                continue
+            has_nonstyle_artists = bool(
+                (ax.get("bars_pt") or [])
+                or (ax.get("heatmap_cells") or [])
+                or (ax.get("curve_polylines_pt") or [])
+                or (ax.get("hatched_patches") or [])
+            )
+            if has_nonstyle_artists:
+                continue
+            non_empty_labels = [
+                str(lh.get("label") or "").strip()
+                for lh in leg_handles
+                if str(lh.get("label") or "").strip() and not str(lh.get("label") or "").strip().startswith("_")
+            ]
+            if non_empty_labels:
+                hits.append(
+                    {
+                        "rule_code": "LEGEND_ARTIST_PARITY_MISMATCH",
+                        "severity": "HIGH",
+                        "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                        "line": 1,
+                        "file": fname,
+                        "axes_index": ax_idx,
+                        "labels": non_empty_labels,
+                        "detail": (
+                            f"Axes[{ax_idx}] declares legend handle(s) {non_empty_labels[:5]} "
+                            "with zero recorded plotted data_artist_styles."
+                        ),
+                    }
+                )
             continue
         by_label: Dict[str, List[Mapping[str, Any]]] = {}
         unlabeled_styles: List[Mapping[str, Any]] = []
@@ -189,6 +252,44 @@ def check_legend_marker_parity_mismatch(scene: Mapping[str, Any]) -> List[Dict[s
                 continue
             matching_legs = leg_by_mk_ec.get((mk, ec))
             if not matching_legs:
+                # [V4 P1-3]: Also flag distinct edgecolor mismatch when legend declares the same marker shape
+                # with a conflicting border color (e.g. solid/hollow colored-border encoding), excluding continuous dotplots.
+                same_mk_legs = [lh for lh in point_legs if _norm_marker(lh.get("marker")) == mk]
+                conflicting_ec_legs = [
+                    lh for lh in same_mk_legs
+                    if _norm_style_color(lh.get("edgecolor_hex")) != ec
+                    and (
+                        _norm_style_color(lh.get("facecolor_hex")) == fc
+                        or (_is_hollow_fill(_norm_style_color(lh.get("facecolor_hex"))) and ec not in ("NONE", "#0F172A", "#000000"))
+                    )
+                ]
+                if arch != "heatmap_or_bubble" and conflicting_ec_legs:
+                    key_ec = (ax_idx, mk, ec)
+                    if key_ec not in emitted:
+                        emitted.add(key_ec)
+                        hits.append(
+                            {
+                                "rule_code": "LEGEND_MARKER_PARITY_MISMATCH",
+                                "severity": "HIGH",
+                                "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                                "line": 1,
+                                "file": fname,
+                                "axes_index": ax_idx,
+                                "marker": mk,
+                                "mismatch_kind": "edgecolor_mismatch",
+                                "plotted_facecolor_hex": fc,
+                                "plotted_edgecolor_hex": ec,
+                                "legend_handles": [
+                                    {"label": str(lh.get("label") or ""), "fc": _norm_style_color(lh.get("facecolor_hex")), "ec": _norm_style_color(lh.get("edgecolor_hex"))}
+                                    for lh in conflicting_ec_legs
+                                ],
+                                "detail": (
+                                    f"Axes[{ax_idx}] plots marker '{mk}' (fc={fc}, ec={ec}), "
+                                    f"but legend handle(s) for '{mk}' carry conflicting edgecolor(s): "
+                                    f"{[_norm_style_color(lh.get('edgecolor_hex')) for lh in conflicting_ec_legs]}."
+                                ),
+                            }
+                        )
                 continue
             # Check if ANY legend handle for this (marker, edgecolor) matches filled facecolor (or is non-hollow)
             has_filled_leg = any(
@@ -295,10 +396,226 @@ def check_spine_marker_bisection(scene: Mapping[str, Any]) -> List[Dict[str, Any
                         "min_clearance_pt": round(cl, 2),
                         "edge_clearance_pt": round(edge_gap, 2),
                         "marker_radius_pt": round(mr, 2),
+                    "detail": (
+                        f"Axes[{ax_idx}] marker bisects/grazes {sc.get('side')} spine "
+                        f"(center_clearance={cl:.2f} pt, edge_gap={edge_gap:.2f} pt, r={mr:.2f} pt)."
+                    ),
+                }
+            )
+    return hits
+
+
+@register_visual_rule(
+    "LEGEND_SIZE_KEY_SCALE_MISMATCH",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag numeric bubble/marker size-key legends whose max legend marker radius diverges > 1.6x (area > 2.5x) from plotted scatter radii.",
+)
+def check_legend_size_key_scale_mismatch(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    live_checked_axes: set[int] = set()
+    for ax in scene.get("axes") or []:
+        ax_idx = int(ax.get("axes_index") or 0)
+        leg_handles = list(ax.get("legend_handles") or [])
+        size_legs = [
+            lh for lh in leg_handles
+            if _SIZE_KEY_LABEL_RE.search(str(lh.get("label") or ""))
+            and _norm_marker(lh.get("marker")) not in ("patch", "line", "|", "_")
+        ]
+        if not size_legs:
+            continue
+        leg_radii = []
+        for lh in size_legs:
+            rv = lh.get("radius_pt")
+            if rv is None and lh.get("markersize_pt") is not None:
+                rv = 0.5 * float(lh["markersize_pt"])
+            if isinstance(rv, (int, float)) and float(rv) > 0.0:
+                leg_radii.append(float(rv))
+        plotted_radii = [
+            float(p["r_pt"]) for p in (ax.get("plotted_points") or [])
+            if not p.get("from_curve") and isinstance(p.get("r_pt"), (int, float)) and float(p["r_pt"]) > 0.0
+        ]
+        if not plotted_radii:
+            sr = ax.get("plotted_size_range_pt") or []
+            if len(sr) == 2 and all(isinstance(v, (int, float)) and float(v) > 0.0 for v in sr):
+                plotted_radii = [float(sr[0]), float(sr[1])]
+        if leg_radii and plotted_radii:
+            live_checked_axes.add(ax_idx)
+            max_leg_r = max(leg_radii)
+            max_plt_r = max(plotted_radii)
+            r_ratio = max(max_plt_r / max_leg_r, max_leg_r / max_plt_r)
+            if r_ratio > 1.6:
+                hits.append({
+                    "rule_code": "LEGEND_SIZE_KEY_SCALE_MISMATCH",
+                    "severity": "HIGH",
+                    "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                    "line": 1,
+                    "file": fname,
+                    "axes_index": ax_idx,
+                    "max_legend_r_pt": round(max_leg_r, 2),
+                    "max_plotted_r_pt": round(max_plt_r, 2),
+                    "radius_ratio": round(r_ratio, 2),
+                    "area_ratio": round(r_ratio * r_ratio, 2),
+                    "detail": (
+                        f"Axes[{ax_idx}] numeric size-key legend max radius ({max_leg_r:.2f} pt) "
+                        f"diverges {r_ratio:.2f}x ({r_ratio * r_ratio:.2f}x area) from plotted max radius ({max_plt_r:.2f} pt)."
+                    ),
+                })
+
+    # SVG fallback for legacy scene_graphs lacking radius_pt / plotted_points.r_pt
+    svg_root = _svg_load_root(str(scene.get("_svg_path") or ""))
+    if svg_root is not None:
+        def_r: Dict[str, float] = {}
+        for el in _iter_svg_desc(svg_root):
+            if _svg_tag(el) == "path" and el.get("id"):
+                m_c = re.match(r"^\s*M\s+0\s+([0-9.]+)\s+C\s", el.get("d") or "")
+                if m_c:
+                    def_r[str(el.get("id"))] = float(m_c.group(1))
+        if def_r:
+            for ax_el in _iter_svg_desc(svg_root):
+                agid = str(ax_el.get("id") or "")
+                if _svg_tag(ax_el) != "g" or not agid.startswith("axes_"):
+                    continue
+                try:
+                    svg_ax_idx = int(agid.split("_", 1)[1]) - 1
+                except ValueError:
+                    svg_ax_idx = 0
+                if svg_ax_idx in live_checked_axes:
+                    continue
+                pc_rs: List[float] = []
+                for el in _iter_svg_desc(ax_el):
+                    if _svg_tag(el) == "g" and str(el.get("id") or "").startswith("PathCollection_"):
+                        for p in _iter_svg_desc(el):
+                            if _svg_tag(p) == "path":
+                                d_s = p.get("d") or ""
+                                if "C" in d_s:
+                                    coords = [(float(x), float(y)) for x, y in re.findall(r"([0-9.eE+-]+)\s+([0-9.eE+-]+)", d_s)]
+                                    if coords:
+                                        xs_c = [c[0] for c in coords]
+                                        ys_c = [c[1] for c in coords]
+                                        r_c = 0.25 * ((max(xs_c) - min(xs_c)) + (max(ys_c) - min(ys_c)))
+                                        if r_c > 0.2:
+                                            pc_rs.append(r_c)
+                if not pc_rs:
+                    continue
+                for leg in _iter_svg_desc(ax_el):
+                    lgid = str(leg.get("id") or "")
+                    if _svg_tag(leg) != "g" or not lgid.startswith("legend_"):
+                        continue
+                    l_txt = " ".join((t.text or "").strip() for t in _iter_svg_desc(leg) if _svg_tag(t) == "text" and (t.text or "").strip())
+                    if not _SIZE_KEY_LABEL_RE.search(l_txt):
+                        continue
+                    l_rs = [
+                        def_r[(u.get(_SVG_XLINK_HREF) or u.get("href") or "").lstrip("#")]
+                        for u in _iter_svg_desc(leg)
+                        if _svg_tag(u) == "use" and (u.get(_SVG_XLINK_HREF) or u.get("href") or "").lstrip("#") in def_r
+                    ]
+                    if not l_rs:
+                        continue
+                    max_leg_r = max(l_rs)
+                    max_plt_r = max(pc_rs)
+                    r_ratio = max(max_plt_r / max_leg_r, max_leg_r / max_plt_r)
+                    if r_ratio > 1.6:
+                        hits.append({
+                            "rule_code": "LEGEND_SIZE_KEY_SCALE_MISMATCH",
+                            "severity": "HIGH",
+                            "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                            "line": 1,
+                            "file": fname,
+                            "axes_index": svg_ax_idx,
+                            "legend_id": lgid,
+                            "max_legend_r_pt": round(max_leg_r, 2),
+                            "max_plotted_r_pt": round(max_plt_r, 2),
+                            "radius_ratio": round(r_ratio, 2),
+                            "area_ratio": round(r_ratio * r_ratio, 2),
+                            "detail": (
+                                f"Axes[{svg_ax_idx}] {lgid} numeric size-key max radius ({max_leg_r:.2f} pt) "
+                                f"diverges {r_ratio:.2f}x ({r_ratio * r_ratio:.2f}x area) from plotted max radius ({max_plt_r:.2f} pt)."
+                            ),
+                        })
+    return hits
+
+
+@register_visual_rule(
+    "LEGEND_DIAMOND_ASPECT_PARITY",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag legend diamond markers whose rendered W/H aspect ratio deviates from 1.0 by > 15% (> 1.15 or < 0.87).",
+)
+def check_legend_diamond_aspect_parity(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    live_found = False
+
+    def _check_handles(handles: List[Mapping[str, Any]], scope: str, ax_idx: int) -> None:
+        nonlocal live_found
+        for lh in handles:
+            ar = lh.get("marker_aspect_ratio")
+            if isinstance(ar, (int, float)) and not isinstance(ar, bool):
+                live_found = True
+                ar_f = float(ar)
+                if ar_f > 1.15 or ar_f < 0.87:
+                    hits.append({
+                        "rule_code": "LEGEND_DIAMOND_ASPECT_PARITY",
+                        "severity": "HIGH",
+                        "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                        "line": 1,
+                        "file": fname,
+                        "axes_index": ax_idx,
+                        "scope": scope,
+                        "label": str(lh.get("label") or ""),
+                        "aspect_ratio": round(ar_f, 3),
                         "detail": (
-                            f"Axes[{ax_idx}] marker bisects/grazes {sc.get('side')} spine "
-                            f"(center_clearance={cl:.2f} pt, edge_gap={edge_gap:.2f} pt, r={mr:.2f} pt)."
+                            f"{scope} diamond handle {lh.get('label')!r} has distorted aspect ratio "
+                            f"W/H={ar_f:.3f} (allowed [0.87, 1.15])."
                         ),
-                    }
-                )
+                    })
+
+    for ax in scene.get("axes") or []:
+        _check_handles(list(ax.get("legend_handles") or []), f"Axes[{int(ax.get('axes_index') or 0)}]", int(ax.get("axes_index") or 0))
+    for fl_i, fl in enumerate(scene.get("figure_legends") or []):
+        _check_handles(list(fl.get("handles") or []), f"figure_legend[{fl_i}]", -1)
+
+    if not live_found:
+        svg_root = _svg_load_root(str(scene.get("_svg_path") or ""))
+        if svg_root is not None:
+            for el in _iter_svg_desc(svg_root):
+                lgid = str(el.get("id") or "")
+                if _svg_tag(el) != "g" or not lgid.startswith("legend_"):
+                    continue
+                for ch in _iter_svg_desc(el):
+                    if _svg_tag(ch) != "path":
+                        continue
+                    d_s = ch.get("d") or ""
+                    if "C" in d_s or "c" in d_s:
+                        continue
+                    pts = [(float(x), float(y)) for x, y in re.findall(r"[ML]\s*([0-9.eE+-]+)\s+([0-9.eE+-]+)", d_s)]
+                    if len(pts) != 4:
+                        continue
+                    xs_d, ys_d = [p[0] for p in pts], [p[1] for p in pts]
+                    w_d, h_d = max(xs_d) - min(xs_d), max(ys_d) - min(ys_d)
+                    if w_d <= 1.0 or h_d <= 1.0:
+                        continue
+                    mx_d, my_d = 0.5 * (max(xs_d) + min(xs_d)), 0.5 * (max(ys_d) + min(ys_d))
+                    nv_d = sum(1 for x, y in pts if abs(x - mx_d) < 0.15 and abs(y - my_d) > 0.4 * h_d)
+                    nh_d = sum(1 for x, y in pts if abs(y - my_d) < 0.15 and abs(x - mx_d) > 0.4 * w_d)
+                    if nv_d == 2 and nh_d == 2:
+                        ar_f = w_d / h_d
+                        if ar_f > 1.15 or ar_f < 0.87:
+                            hits.append({
+                                "rule_code": "LEGEND_DIAMOND_ASPECT_PARITY",
+                                "severity": "HIGH",
+                                "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                                "line": 1,
+                                "file": fname,
+                                "legend_id": lgid,
+                                "aspect_ratio": round(ar_f, 3),
+                                "width_pt": round(w_d, 3),
+                                "height_pt": round(h_d, 3),
+                                "detail": (
+                                    f"{lgid} diamond patch has distorted aspect ratio "
+                                    f"W/H={ar_f:.3f} (W={w_d:.2f} pt, H={h_d:.2f} pt; allowed [0.87, 1.15])."
+                                ),
+                            })
     return hits

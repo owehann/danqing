@@ -83,11 +83,14 @@ def evaluate_scene_graph(
     scene_graph: Mapping[str, Any],
     *,
     file_name: str = "",
+    svg_path: str = "",
 ) -> Dict[str, Any]:
     """Evaluate all registered `stage='scene_graph'` visual invariant rules on a `scene_graph.v1` dict."""
     ctx = dict(scene_graph)
     if file_name:
         ctx["_file_name"] = file_name
+    if svg_path:
+        ctx["_svg_path"] = svg_path
     findings, executed = run_registered_visual_rules(ctx, stage="scene_graph")
     blocking = [f for f in findings if str(f.get("severity") or "HIGH").upper() != "WARNING"]
     return {

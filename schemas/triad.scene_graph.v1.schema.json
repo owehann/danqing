@@ -135,10 +135,15 @@
                 "facecolor_hex": { "type": "string" },
                 "edgecolor_hex": { "type": "string" },
                 "hatch": { "type": "string" },
-                "has_overlay_cross": { "type": "boolean" }
+                "has_overlay_cross": { "type": "boolean" },
+                "radius_pt": { "type": ["number", "null"] },
+                "markersize_pt": { "type": ["number", "null"] },
+                "marker_aspect_ratio": { "type": ["number", "null"] },
+                "diamond_bbox_pt": { "type": "array", "items": { "type": "number" } }
               }
             }
           },
+          "plotted_size_range_pt": { "type": "array", "items": { "type": ["number", "null"] } },
           "data_artist_styles": {
             "type": "array",
             "items": {

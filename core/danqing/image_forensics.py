@@ -1603,6 +1603,7 @@ def verify_slides_sync(
             }
         bp_obj = json.loads(bp_p.read_text(encoding="utf-8"))
         slides_list = bp_obj.get("slides") if isinstance(bp_obj, dict) else bp_obj
+        missing_bp_pairs: list[dict[str, Any]] = []
         if isinstance(slides_list, list):
             for s_rec in slides_list:
                 if not isinstance(s_rec, dict):
@@ -1620,9 +1621,49 @@ def verify_slides_sync(
                         pp = cand_pp
                 if sp is not None and sp.is_file() and pp.is_file():
                     pairs.append((sn_int, sp, pp))
+                else:
+                    missing_bp_pairs.append({
+                        "slide_num": sn_int,
+                        "expected_plate": str(fig_ref),
+                        "missing_slide": not (sp is not None and sp.is_file()),
+                        "missing_plate": not pp.is_file(),
+                    })
+        if missing_bp_pairs:
+            return {
+                "schema_version": "danqing.slides_sync.v1.0",
+                "status": "SLIDES-SYNC-UNMATCHED",
+                "passed": False,
+                "sync_clean": False,
+                "slides_dir": str(sdir),
+                "plates_dir": str(pdir),
+                "paired_count": len(pairs),
+                "stale_count": 0,
+                "chroma_swap_count": 0,
+                "missing_slides": [m["slide_num"] for m in missing_bp_pairs if m["missing_slide"]],
+                "missing_plates": [m["expected_plate"] for m in missing_bp_pairs if m["missing_plate"]],
+                "comparisons": [],
+                "pairs": [],
+                "findings": [
+                    {
+                        "rule_code": "SLIDE_SYNC_MISSING_EXPECTED_PAIR",
+                        "severity": "CRITICAL",
+                        "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                        "slide_num": m["slide_num"],
+                        "expected_plate": m["expected_plate"],
+                        "missing_slide": m["missing_slide"],
+                        "missing_plate": m["missing_plate"],
+                        "detail": (
+                            f"Blueprint S{m['slide_num']:02d} failed to resolve "
+                            f"(missing_slide={m['missing_slide']}, missing_plate={m['missing_plate']}: {m['expected_plate']})."
+                        ),
+                    }
+                    for m in missing_bp_pairs
+                ],
+            }
 
     unmatched_pptx_pattern = False
     if not pairs and pptx_roi_map:
+        missing_roi_pairs: list[dict[str, Any]] = []
         for sn_int, (_roi, plate_name) in sorted(pptx_roi_map.items()):
             if not plate_name:
                 continue
@@ -1630,6 +1671,45 @@ def verify_slides_sync(
             pp_cands = list(pdir.rglob(plate_name))
             if sp is not None and sp.is_file() and pp_cands:
                 pairs.append((sn_int, sp, pp_cands[0]))
+            else:
+                missing_roi_pairs.append({
+                    "slide_num": sn_int,
+                    "expected_plate": plate_name,
+                    "missing_slide": not (sp is not None and sp.is_file()),
+                    "missing_plate": not bool(pp_cands),
+                })
+        if missing_roi_pairs and pairs:
+            return {
+                "schema_version": "danqing.slides_sync.v1.0",
+                "status": "SLIDES-SYNC-UNMATCHED",
+                "passed": False,
+                "sync_clean": False,
+                "slides_dir": str(sdir),
+                "plates_dir": str(pdir),
+                "paired_count": len(pairs),
+                "stale_count": 0,
+                "chroma_swap_count": 0,
+                "missing_slides": [m["slide_num"] for m in missing_roi_pairs if m["missing_slide"]],
+                "missing_plates": [m["expected_plate"] for m in missing_roi_pairs if m["missing_plate"]],
+                "comparisons": [],
+                "pairs": [],
+                "findings": [
+                    {
+                        "rule_code": "SLIDE_SYNC_MISSING_EXPECTED_PAIR",
+                        "severity": "CRITICAL",
+                        "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                        "slide_num": m["slide_num"],
+                        "expected_plate": m["expected_plate"],
+                        "missing_slide": m["missing_slide"],
+                        "missing_plate": m["missing_plate"],
+                        "detail": (
+                            f"PPTX ROI map S{m['slide_num']:02d} failed to resolve "
+                            f"(missing_slide={m['missing_slide']}, missing_plate={m['missing_plate']}: {m['expected_plate']})."
+                        ),
+                    }
+                    for m in missing_roi_pairs
+                ],
+            }
         if not pairs:
             unmatched_pptx_pattern = True
 

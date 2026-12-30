@@ -1,4 +1,4 @@
-"""Full-canvas vector geometry physics & matrix/ratio/contrast integrity rules (Danqing v5.3.0)."""
+"""Full-canvas vector geometry physics & matrix/ratio/contrast integrity rules (Danqing v5.5.0)."""
 from __future__ import annotations
 
 import math
@@ -1854,7 +1854,7 @@ def check_legend_hatch_fill_parity_mismatch(scene: Mapping[str, Any]) -> List[Di
     "PANEL_SPINE_GUTTER_OVERFLOW",
     tier="TIER1_HARD_BLOCK_PROVEN",
     stage="scene_graph",
-    description="Flag axes_text protruding > 6.0 pt past its own panel right spine into an adjacent sibling panel's inter-panel gutter.",
+    description="Flag axes_text protruding > 1.0 pt past its own panel right spine into an adjacent sibling panel's inter-panel gutter.",
 )
 def check_panel_spine_gutter_overflow(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
     hits: List[Dict[str, Any]] = []
@@ -1890,7 +1890,7 @@ def check_panel_spine_gutter_overflow(scene: Mapping[str, Any]) -> List[Dict[str
             if not _bbox_valid(tbb):
                 continue
             over_pt = float(tbb[2]) - ax_x1
-            if over_pt > 6.0:
+            if over_pt > 1.0:
                 txt = str(tn.get("text") or "").strip()[:40]
                 hits.append({
                     "rule_code": "PANEL_SPINE_GUTTER_OVERFLOW",
@@ -1902,21 +1902,24 @@ def check_panel_spine_gutter_overflow(scene: Mapping[str, Any]) -> List[Dict[str
                     "text": txt,
                     "overflow_pt": round(over_pt, 2),
                     "detail": (
-                        f"Axes[{ax_idx}] axes_text {txt!r} protrudes {over_pt:.2f} pt (> 6.0 pt) "
+                        f"Axes[{ax_idx}] axes_text {txt!r} protrudes {over_pt:.2f} pt (> 1.0 pt) "
                         f"past right spine ({ax_x1:.2f} pt) into the sibling inter-panel gutter."
                     ),
                 })
     return hits
 
 
-_CLIP_FOOTNOTE_RE = re.compile(r"(†|‡|§)?\s*clip(?:ped)?\s*(?:at\s*)?(±|\+/-)\s*(\d+(?:\.\d+)?)", re.IGNORECASE)
+_CLIP_FOOTNOTE_RE = re.compile(
+    r"(†|‡|§)?\s*clip(?:ped)?\s*(?:(?:at|to)\s*)?(?:(±|\+/-)\s*(\d+(?:\.\d+)?)|\[\s*([+-]?\d+(?:\.\d+)?)\s*,\s*([+-]?\d+(?:\.\d+)?)\s*\])",
+    re.IGNORECASE,
+)
 
 
 @register_visual_rule(
     "PHANTOM_CLIP_FOOTNOTE_GLYPH",
     tier="TIER1_HARD_BLOCK_PROVEN",
     stage="scene_graph",
-    description="Flag †/‡/§ clip±X annotations that either lack a footnote definition or claim clipping when zero plotted markers/bars/whiskers reach the stated clip bound.",
+    description="Flag †/‡/§ clip±X or clip [lo, hi] annotations that either lack a footnote definition or claim clipping when zero plotted markers/bars/whiskers reach the stated clip bound.",
 )
 def check_phantom_clip_footnote_glyph(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
     hits: List[Dict[str, Any]] = []
@@ -1935,19 +1938,31 @@ def check_phantom_clip_footnote_glyph(scene: Mapping[str, Any]) -> List[Dict[str
             if not m:
                 continue
             glyph = str(m.group(1) or "")
-            bound = float(m.group(3))
-            if bound <= 0.0:
-                continue
+            if m.group(3) is not None:
+                b_val = float(m.group(3))
+                if b_val <= 0.0:
+                    continue
+                lo_bound, hi_bound = -b_val, b_val
+                bound_desc = f"±{b_val:g}"
+            else:
+                lo_bound = float(m.group(4))
+                hi_bound = float(m.group(5))
+                if hi_bound <= lo_bound:
+                    continue
+                bound_desc = f"[{lo_bound:g}, {hi_bound:g}]"
             has_def = False
             if glyph:
                 def_pat = re.compile(rf"(?:^|[;\s·|]){re.escape(glyph)}\s*(?:[:=]|[A-Za-z\u4e00-\u9fff]{{2,}})")
                 has_def = any(def_pat.search(ft) for ft in fig_txts)
-            # Check whether any plotted point/whisker reaches near +-bound
+
+            def _hits_bound(val: float) -> bool:
+                return val <= lo_bound + 0.05 or val >= hi_bound - 0.05
+
             reaches_bound = False
             for pt in ax.get("plotted_points") or []:
                 xd = pt.get("x_data")
                 yd = pt.get("y_data")
-                if (isinstance(xd, (int, float)) and abs(float(xd)) >= bound - 0.05) or (isinstance(yd, (int, float)) and abs(float(yd)) >= bound - 0.05):
+                if (isinstance(xd, (int, float)) and _hits_bound(float(xd))) or (isinstance(yd, (int, float)) and _hits_bound(float(yd))):
                     reaches_bound = True
                     break
             if not reaches_bound:
@@ -1956,21 +1971,50 @@ def check_phantom_clip_footnote_glyph(scene: Mapping[str, Any]) -> List[Dict[str
                 ylim = ax.get("ylim") or []
                 if _bbox_valid(abb) and len(xlim) == 2 and len(ylim) == 2:
                     dx = float(xlim[1]) - float(xlim[0])
-                    if abs(dx) > 1e-9:
-                        for ws in ax.get("whisker_segments_pt") or []:
-                            for pk in ("p0_pt", "p1_pt"):
-                                pv = ws.get(pk) or []
-                                if len(pv) == 2:
-                                    x_est = float(xlim[0]) + (float(pv[0]) - float(abb[0])) / max(float(abb[2]) - float(abb[0]), 1.0) * dx
-                                    if abs(x_est) >= bound - 0.05:
+                    dy = float(ylim[1]) - float(ylim[0])
+                    aw = max(float(abb[2]) - float(abb[0]), 1.0)
+                    ah = max(float(abb[3]) - float(abb[1]), 1.0)
+                    for ws in ax.get("whisker_segments_pt") or []:
+                        for pk in ("p0_pt", "p1_pt"):
+                            pv = ws.get(pk) or []
+                            if len(pv) == 2:
+                                if abs(dx) > 1e-9:
+                                    x_est = float(xlim[0]) + (float(pv[0]) - float(abb[0])) / aw * dx
+                                    if _hits_bound(x_est):
                                         reaches_bound = True
                                         break
+                                if abs(dy) > 1e-9:
+                                    y_est = float(ylim[0]) + (float(pv[1]) - float(abb[1])) / ah * dy
+                                    if _hits_bound(y_est):
+                                        reaches_bound = True
+                                        break
+                        if reaches_bound:
+                            break
+                    if not reaches_bound:
+                        for bar in ax.get("bars_pt") or []:
+                            bbb = bar.get("bbox_pt") or []
+                            if not _bbox_valid(bbb):
+                                continue
+                            if abs(dx) > 1e-9:
+                                for bx in (float(bbb[0]), float(bbb[2])):
+                                    x_est_b = float(xlim[0]) + (bx - float(abb[0])) / aw * dx
+                                    if _hits_bound(x_est_b):
+                                        reaches_bound = True
+                                        break
+                            if not reaches_bound and abs(dy) > 1e-9:
+                                for by in (float(bbb[1]), float(bbb[3])):
+                                    y_est_b = float(ylim[0]) + (by - float(abb[1])) / ah * dy
+                                    if _hits_bound(y_est_b):
+                                        reaches_bound = True
+                                        break
+                            if reaches_bound:
+                                break
             if (glyph and not has_def) or (not reaches_bound):
                 reasons = []
                 if glyph and not has_def:
                     reasons.append(f"glyph {glyph!r} undefined in footer")
                 if not reaches_bound:
-                    reasons.append(f"zero plotted points/whiskers reach ±{bound:g}")
+                    reasons.append(f"zero plotted points/bars/whiskers reach {bound_desc}")
                 hits.append({
                     "rule_code": "PHANTOM_CLIP_FOOTNOTE_GLYPH",
                     "severity": "HIGH",
@@ -1979,7 +2023,7 @@ def check_phantom_clip_footnote_glyph(scene: Mapping[str, Any]) -> List[Dict[str
                     "file": fname,
                     "axes_index": ax_idx,
                     "glyph": glyph,
-                    "clip_bound": bound,
+                    "clip_bound": [lo_bound, hi_bound] if m.group(4) is not None else hi_bound,
                     "label": lbl[:80],
                     "detail": f"Axes[{ax_idx}] clip annotation {lbl!r} is unsubstantiated ({'; '.join(reasons)}).",
                 })
@@ -2071,6 +2115,166 @@ def check_broken_axis_undisclosed_scale_distortion(scene: Mapping[str, Any]) -> 
     return hits
 
 
+@register_visual_rule(
+    "LEADER_ENDPOINT_TEXT_CENTER_COLLISION",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag annotation arrows or leader line segments whose path enters the inner 60% core of an unboxed text label bbox.",
+)
+def check_leader_endpoint_text_center_collision(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    for ax in scene.get("axes") or []:
+        ax_idx = int(ax.get("axes_index") or 0)
+        segs: List[Tuple[Tuple[float, float], Tuple[float, float], str]] = []
+        for ls in ax.get("leader_line_segments") or []:
+            p0 = ls.get("p0_pt") or []
+            p1 = ls.get("p1_pt") or []
+            if len(p0) == 2 and len(p1) == 2:
+                segs.append(((float(p0[0]), float(p0[1])), (float(p1[0]), float(p1[1])), str(ls.get("label") or "")))
+        for ar in ax.get("annotation_arrows_pt") or []:
+            p0 = ar.get("tail_pt") or []
+            p1 = ar.get("head_pt") or []
+            if len(p0) == 2 and len(p1) == 2:
+                segs.append(((float(p0[0]), float(p0[1])), (float(p1[0]), float(p1[1])), str(ar.get("text") or "")))
+        if not segs:
+            continue
+        unboxed_texts = [
+            tn for tn in (ax.get("text_nodes") or [])
+            if str(tn.get("role") or "") == "axes_text"
+            and not bool(tn.get("has_bbox"))
+            and not bool(tn.get("has_opaque_box"))
+            and _bbox_valid(tn.get("bbox_pt") or [])
+        ]
+        seen_pairs: set[Tuple[int, str]] = set()
+        for p0, p1, seg_lbl in segs:
+            for tn in unboxed_texts:
+                tbb = [float(v) for v in tn["bbox_pt"]]
+                w_t = tbb[2] - tbb[0]
+                h_t = tbb[3] - tbb[1]
+                core_bb = [tbb[0] + 0.20 * w_t, tbb[1] + 0.20 * h_t, tbb[2] - 0.20 * w_t, tbb[3] - 0.20 * h_t]
+                if _segment_intersects_bbox(p0, p1, core_bb):
+                    txt = str(tn.get("text") or "").strip()[:40]
+                    key = (ax_idx, txt)
+                    if key in seen_pairs:
+                        continue
+                    seen_pairs.add(key)
+                    hits.append({
+                        "rule_code": "LEADER_ENDPOINT_TEXT_CENTER_COLLISION",
+                        "severity": "HIGH",
+                        "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                        "line": 1,
+                        "file": fname,
+                        "axes_index": ax_idx,
+                        "text": txt,
+                        "leader_label": seg_lbl[:40],
+                        "detail": (
+                            f"Axes[{ax_idx}] leader/arrow segment ({seg_lbl!r}) enters the inner 60% core "
+                            f"of unboxed label {txt!r} instead of terminating at its outer margin."
+                        ),
+                    })
+    return hits
+
+
+def _is_discrete_axis_values(vals: List[float]) -> bool:
+    uniq = sorted({round(v, 3) for v in vals if math.isfinite(v)})
+    if len(uniq) < 1:
+        return False
+    # Reused categorical positions (e.g. rank 1, 2 with multiple series points per position)
+    if len(uniq) <= 4 and len(vals) > len(uniq):
+        return True
+    # Uniformly spaced discrete comparative rows (e.g. step 0.22 across subgroup blocks)
+    if 2 <= len(uniq) <= 12:
+        diffs = [round(uniq[k + 1] - uniq[k], 3) for k in range(len(uniq) - 1) if uniq[k + 1] - uniq[k] > 1e-4]
+        if diffs:
+            counts: Dict[float, int] = {}
+            for d in diffs:
+                matched = False
+                for dk in counts:
+                    if abs(d - dk) <= 0.02 * max(abs(dk), 1.0):
+                        counts[dk] += 1
+                        matched = True
+                        break
+                if not matched:
+                    counts[d] = 1
+            if max(counts.values()) >= max(2, int(math.ceil(0.60 * len(diffs)))):
+                return True
+    return False
+
+
+@register_visual_rule(
+    "MARKER_APEX_OVERLAP",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="On discrete comparative panels (<= 40 markers/series, non-heatmap/dense clouds), flag pairs from distinct series with center_dist < (r1 + r2) - 0.1 pt.",
+)
+def check_marker_apex_overlap(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    for ax in scene.get("axes") or []:
+        arch = str(ax.get("chart_archetype") or "").strip().lower()
+        if arch in ("heatmap_or_bubble", "umap_or_embedding"):
+            continue
+        ax_idx = int(ax.get("axes_index") or 0)
+        pts = [
+            p for p in (ax.get("plotted_points") or [])
+            if not p.get("from_curve") and isinstance(p.get("r_pt"), (int, float)) and float(p["r_pt"]) > 0.2
+        ]
+        if len(pts) < 2 or len(pts) > 40:
+            continue
+        by_series: Dict[str, List[Mapping[str, Any]]] = {}
+        for p in pts:
+            sk = str(p.get("style_key") or f"{p.get('marker')}|{p.get('facecolor_hex')}|{p.get('edgecolor_hex')}")
+            by_series.setdefault(sk, []).append(p)
+        if any(len(v) > 40 for v in by_series.values()):
+            continue
+        xs = [float(p["x_data"]) for p in pts if isinstance(p.get("x_data"), (int, float))]
+        ys = [float(p["y_data"]) for p in pts if isinstance(p.get("y_data"), (int, float))]
+        is_discrete_comp = (
+            arch == "horizontal_forest_or_lollipop"
+            or _is_discrete_axis_values(xs)
+            or _is_discrete_axis_values(ys)
+        )
+        if not is_discrete_comp:
+            continue
+        emitted = 0
+        for i in range(len(pts)):
+            pi = pts[i]
+            ski = str(pi.get("style_key") or f"{pi.get('marker')}|{pi.get('facecolor_hex')}|{pi.get('edgecolor_hex')}")
+            xi, yi, ri = float(pi["x_pt"]), float(pi["y_pt"]), float(pi["r_pt"])
+            for j in range(i + 1, len(pts)):
+                pj = pts[j]
+                skj = str(pj.get("style_key") or f"{pj.get('marker')}|{pj.get('facecolor_hex')}|{pj.get('edgecolor_hex')}")
+                if ski == skj:
+                    continue
+                xj, yj, rj = float(pj["x_pt"]), float(pj["y_pt"]), float(pj["r_pt"])
+                dist = math.hypot(xi - xj, yi - yj)
+                clearance = dist - (ri + rj)
+                if clearance < -0.1:
+                    hits.append({
+                        "rule_code": "MARKER_APEX_OVERLAP",
+                        "severity": "HIGH",
+                        "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                        "line": 1,
+                        "file": fname,
+                        "axes_index": ax_idx,
+                        "distance_pt": round(dist, 2),
+                        "clearance_pt": round(clearance, 2),
+                        "markers": [f"{pi.get('marker')}({pi.get('edgecolor_hex')})", f"{pj.get('marker')}({pj.get('edgecolor_hex')})"],
+                        "detail": (
+                            f"Axes[{ax_idx}] distinct markers {pi.get('marker')} ({pi.get('edgecolor_hex')}) and "
+                            f"{pj.get('marker')} ({pj.get('edgecolor_hex')}) overlap with clearance {clearance:.2f} pt "
+                            f"(center_dist={dist:.2f} pt < r1+r2={ri + rj:.2f} pt)."
+                        ),
+                    })
+                    emitted += 1
+                    if emitted >= 8:
+                        break
+            if emitted >= 8:
+                break
+    return hits
+
+
 __all__ = [
     "check_bidirectional_legend_completeness",
     "check_broken_axis_undisclosed_scale_distortion",
@@ -2081,9 +2285,11 @@ __all__ = [
     "check_errorbar_or_whisker_spine_clipping",
     "check_footer_line_strikethrough",
     "check_label_or_legend_curve_rug_occlusion",
+    "check_leader_endpoint_text_center_collision",
     "check_legend_hatch_fill_parity_mismatch",
     "check_legend_reference_line_collision",
     "check_linear_zero_bar_for_ratio_or_hr",
+    "check_marker_apex_overlap",
     "check_nd_cell_indistinguishable",
     "check_paired_subpanel_row_drift",
     "check_panel_header_or_footer_margin_collision",

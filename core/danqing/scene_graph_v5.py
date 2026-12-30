@@ -570,17 +570,44 @@ def _extract_rendered_legend_entries(leg: Any, renderer: Any, px_to_pt: float) -
             da_artists = list(da.get_children() if hasattr(da, "get_children") else ())
             da_patches = [a for a in da_artists if isinstance(a, _MplPatch) and a.get_visible()]
             da_lines = [a for a in da_artists if isinstance(a, _MplL2D) and a.get_visible()]
-            if da_patches and st.get("marker") == "patch":
+            if da_patches:
                 rp = da_patches[0]
-                rfc, rfa = _rgba_to_hex(rp.get_facecolor())
-                rec, _ = _rgba_to_hex(rp.get_edgecolor())
-                rht = str(getattr(rp, "get_hatch", lambda: "")() or "").strip()
-                if rfc != "NONE" and rfa > 0.05:
-                    st["facecolor_hex"] = rfc
-                if rec != "NONE":
-                    st["edgecolor_hex"] = rec
-                if rht:
-                    st["hatch"] = rht
+                if st.get("marker") == "patch":
+                    rfc, rfa = _rgba_to_hex(rp.get_facecolor())
+                    rec, _ = _rgba_to_hex(rp.get_edgecolor())
+                    rht = str(getattr(rp, "get_hatch", lambda: "")() or "").strip()
+                    if rfc != "NONE" and rfa > 0.05:
+                        st["facecolor_hex"] = rfc
+                    if rec != "NONE":
+                        st["edgecolor_hex"] = rec
+                    if rht:
+                        st["hatch"] = rht
+                # Detect rotated 4-vertex diamond patch aspect ratio in rendered display points
+                try:
+                    p_path = rp.get_path()
+                    p_tr = rp.get_transform()
+                    verts_raw = np.asarray(p_path.vertices, dtype=float)
+                    if len(verts_raw) >= 5 and np.allclose(verts_raw[0], verts_raw[-1]):
+                        verts_raw = verts_raw[:-1]
+                    if len(verts_raw) == 4:
+                        v_disp = p_tr.transform(verts_raw) * px_to_pt
+                        xs_d, ys_d = v_disp[:, 0], v_disp[:, 1]
+                        w_d, h_d = float(xs_d.max() - xs_d.min()), float(ys_d.max() - ys_d.min())
+                        if w_d > 0.8 and h_d > 0.8:
+                            mx_d, my_d = 0.5 * (xs_d.max() + xs_d.min()), 0.5 * (ys_d.max() + ys_d.min())
+                            nv_d = int(np.sum((np.abs(xs_d - mx_d) < 0.15 * w_d) & (np.abs(ys_d - my_d) > 0.35 * h_d)))
+                            nh_d = int(np.sum((np.abs(ys_d - my_d) < 0.15 * h_d) & (np.abs(xs_d - mx_d) > 0.35 * w_d)))
+                            if nv_d == 2 and nh_d == 2:
+                                st["marker"] = "D"
+                                st["marker_aspect_ratio"] = round(w_d / h_d, 3)
+                                st["diamond_bbox_pt"] = [
+                                    round(float(xs_d.min()), 2),
+                                    round(float(ys_d.min()), 2),
+                                    round(float(xs_d.max()), 2),
+                                    round(float(ys_d.max()), 2),
+                                ]
+                except (AttributeError, TypeError, ValueError, RuntimeError):
+                    pass
             # Detect opposite-slope diagonal overlay lines forming an 'X' cross inside a swatch
             diag_slopes: List[float] = []
             for dl in da_lines:
@@ -630,10 +657,12 @@ def _extract_rendered_legend_entries(leg: Any, renderer: Any, px_to_pt: float) -
 
 
 def _extract_legend_style(handle: Any) -> Dict[str, Any]:
-    """Normalize a Matplotlib Legend handle to `(marker, facecolor_hex, edgecolor_hex, hatch)`."""
+    """Normalize a Matplotlib Legend handle to `(marker, facecolor_hex, edgecolor_hex, hatch)` + size/radius."""
     hatch = str(getattr(handle, "get_hatch", lambda: "")() or "").strip()
     marker = "patch"
     fc_hex, ec_hex = "NONE", "NONE"
+    radius_pt: Optional[float] = None
+    markersize_pt: Optional[float] = None
     cls_name = handle.__class__.__name__
     if "Line2D" in cls_name:
         mk = str(handle.get_marker() or "None")
@@ -644,21 +673,42 @@ def _extract_legend_style(handle: Any) -> Dict[str, Any]:
         else:
             fc_hex, _ = _resolve_line2d_marker_color(handle.get_markerfacecolor(), handle.get_color())
             ec_hex, _ = _resolve_line2d_marker_color(handle.get_markeredgecolor(), handle.get_color())
-    elif "PathCollection" in cls_name:
-        marker = _extract_marker_from_path_collection(handle)
+            try:
+                ms_val = float(handle.get_markersize() or 0.0)
+                if math.isfinite(ms_val) and ms_val > 0.0:
+                    markersize_pt = round(ms_val, 3)
+                    radius_pt = round(0.5 * ms_val, 3)
+            except (TypeError, ValueError):
+                pass
+    elif "PathCollection" in cls_name or "CircleCollection" in cls_name or "EllipseCollection" in cls_name:
+        marker = _extract_marker_from_path_collection(handle) if hasattr(handle, "get_paths") else "o"
         fc_hex, _ = _first_color_hex(handle.get_facecolors())
         ec_hex, _ = _first_color_hex(handle.get_edgecolors())
+        if hasattr(handle, "get_sizes"):
+            try:
+                szs = handle.get_sizes()
+                if szs is not None and len(szs) > 0 and float(szs[0]) > 0.0:
+                    s0 = float(szs[0])
+                    radius_pt = round(math.sqrt(s0 / math.pi), 3)
+                    markersize_pt = round(2.0 * radius_pt, 3)
+            except (TypeError, ValueError, IndexError):
+                pass
     else:
         if hasattr(handle, "get_facecolor"):
             fc_hex, _ = _rgba_to_hex(handle.get_facecolor())
         if hasattr(handle, "get_edgecolor"):
             ec_hex, _ = _rgba_to_hex(handle.get_edgecolor())
-    return {
+    out: Dict[str, Any] = {
         "marker": marker,
         "facecolor_hex": fc_hex,
         "edgecolor_hex": ec_hex,
         "hatch": hatch,
     }
+    if radius_pt is not None:
+        out["radius_pt"] = radius_pt
+    if markersize_pt is not None:
+        out["markersize_pt"] = markersize_pt
+    return out
 
 
 def _detect_axes_role(ax: Any) -> str:
@@ -1565,7 +1615,7 @@ def extract_scene_graph_v1(
                             })
                 if len(short_edge_ticks) >= 3:
                     rug_ticks_pt.extend(short_edge_ticks)
-            if isinstance(col, PathCollection):
+            if isinstance(col, PathCollection) or col.__class__.__name__ in ("CircleCollection", "EllipseCollection"):
                 col_tr = getattr(col, "get_offset_transform", lambda: None)()
                 offs = col.get_offsets() if hasattr(col, "get_offsets") else np.empty((0, 2))
                 # [P1-7 v5.4.0]: Always sample multi-color PathCollection palettes even when len(offs) > 400
@@ -1581,7 +1631,9 @@ def extract_scene_graph_v1(
                         bec, _ = _first_color_hex(ecs_big[bi : bi + 1])
                         _add_palette(bec)
                 if offs is not None and len(offs) > 0 and (col_tr is None or col_tr is ax.transData) and len(offs) <= 400:
-                    sizes = col.get_sizes() if hasattr(col, "get_sizes") else np.array([36.0])
+                    sizes = col.get_sizes() if hasattr(col, "get_sizes") else np.array([])
+                    col_trs = col.get_transforms() if hasattr(col, "get_transforms") else ()
+                    col_paths = col.get_paths() if hasattr(col, "get_paths") else ()
                     fcs_arr = col.get_facecolors()
                     ecs_arr = col.get_edgecolors()
                     pt_labels = getattr(col, "_danqing_point_labels", None)
@@ -1590,8 +1642,24 @@ def extract_scene_graph_v1(
                         if not (math.isfinite(xf) and math.isfinite(yf)):
                             continue
                         xp, yp = ax.transData.transform((xf, yf))
-                        s_val = float(sizes[row_i]) if len(sizes) > row_i else (float(sizes[0]) if len(sizes) else 36.0)
-                        r_pt = max(math.sqrt(max(s_val, 0.0) / math.pi), 0.45 * math.sqrt(max(s_val, 0.0)))
+                        s_val = float(sizes[row_i]) if len(sizes) > row_i else (float(sizes[0]) if len(sizes) else 0.0)
+                        if s_val > 0.0:
+                            r_pt = max(math.sqrt(s_val / math.pi), 0.45 * math.sqrt(s_val))
+                        elif len(col_paths) > 0:
+                            try:
+                                p_obj = col_paths[row_i] if len(col_paths) > row_i else col_paths[0]
+                                vs = np.asarray(p_obj.vertices, dtype=float)
+                                if len(col_trs) > 0:
+                                    t_mat = np.asarray(col_trs[row_i] if len(col_trs) > row_i else col_trs[0], dtype=float)
+                                    hom = np.column_stack([vs, np.ones(len(vs))])
+                                    v_px = (hom @ t_mat.T)[:, :2]
+                                    r_pt = 0.25 * ((float(v_px[:, 0].max() - v_px[:, 0].min())) + (float(v_px[:, 1].max() - v_px[:, 1].min()))) * px_to_pt
+                                else:
+                                    r_pt = 0.25 * ((float(vs[:, 0].max() - vs[:, 0].min())) + (float(vs[:, 1].max() - vs[:, 1].min())))
+                            except (TypeError, ValueError, IndexError):
+                                r_pt = 0.0
+                        else:
+                            r_pt = 0.0
                         p_fc, _ = _first_color_hex(fcs_arr[row_i : row_i + 1]) if len(fcs_arr) > row_i else (fc_hex, fc_a)
                         p_ec, _ = _first_color_hex(ecs_arr[row_i : row_i + 1]) if len(ecs_arr) > row_i else (ec_hex, ec_a)
                         _add_palette(p_fc)
@@ -2327,6 +2395,8 @@ def extract_scene_graph_v1(
             (ax_zorder, float(pz), int(pord), pbb, pfc, float(pa))
             for (pz, pord, pbb, pfc, pa) in bg_patches
         ]
+        _pos_radii = [float(p["r_pt"]) for p in plotted_points if float(p.get("r_pt") or 0.0) > 0.0 and not p.get("from_curve")]
+        plotted_size_range_pt = [round(min(_pos_radii), 3), round(max(_pos_radii), 3)] if _pos_radii else []
         axes_payload.append(
             {
                 "axes_index": ax_idx,
@@ -2341,6 +2411,7 @@ def extract_scene_graph_v1(
                 "yscale": str(ax.get_yscale() or "linear"),
                 "visible_spines": vis_spines,
                 "axes_bbox_pt": bbox_pt,
+                "plotted_size_range_pt": plotted_size_range_pt,
                 "hatched_patches": hatched_patches,
                 "scalar_mappables": scalar_mappables,
                 "legend_handles": legend_handles,
@@ -2445,10 +2516,11 @@ def extract_scene_graph_v1(
                     for (sz, spz, sord, spbb, spfc, spa) in sib_list:
                         if sib_i == ai:
                             if spz <= tz and len(spbb) == 4 and spbb[0] <= txc <= spbb[2] and spbb[1] <= tyc <= spbb[3]:
-                                cands.append((sz, spz, sord, spfc, spa))
+                                cands.append((sz, spz, sib_i * 100000 + sord, spfc, spa))
                         else:
-                            if sz <= az and len(spbb) == 4 and spbb[0] <= txc <= spbb[2] and spbb[1] <= tyc <= spbb[3]:
-                                cands.append((sz, spz, sord, spfc, spa))
+                            # Equal-zorder sibling axes respect Matplotlib draw order: sib_i < ai lies behind ai.
+                            if (sz < az or (sz == az and sib_i < ai)) and len(spbb) == 4 and spbb[0] <= txc <= spbb[2] and spbb[1] <= tyc <= spbb[3]:
+                                cands.append((sz, spz, sib_i * 100000 + sord, spfc, spa))
                 cands.sort(key=lambda it: (it[0], it[1], it[2]))
                 eff_under = base_bg
                 for _z1, _z2, _o, pfc_c, pa_c in cands:

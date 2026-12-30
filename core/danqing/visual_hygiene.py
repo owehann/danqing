@@ -5681,7 +5681,14 @@ def audit_visual_bundle(
             })
             continue
         _sg_dicts_loaded.append(sg_data)
-        sg_rep = evaluate_scene_graph(sg_data, file_name=str(sg_data.get("output_file") or sg_p.name))
+        _svg_cand = sg_p.with_name(sg_p.name.replace(".scene_graph.v1.json", ".svg"))
+        if not _svg_cand.is_file() and out_cand_sg is not None:
+            _svg_cand = out_cand_sg.with_suffix(".svg")
+        sg_rep = evaluate_scene_graph(
+            sg_data,
+            file_name=str(sg_data.get("output_file") or sg_p.name),
+            svg_path=str(_svg_cand) if _svg_cand.is_file() else "",
+        )
         _visual_rules_executed.update(sg_rep.get("rules_executed") or [])
         scene_graph_audits.append({"file": sg_p.name, **sg_rep})
         for sg_f in sg_rep.get("findings") or []:
