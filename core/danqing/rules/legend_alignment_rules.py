@@ -594,15 +594,17 @@ def check_legend_diamond_aspect_parity(scene: Mapping[str, Any]) -> List[Dict[st
                     if "C" in d_s or "c" in d_s:
                         continue
                     pts = [(float(x), float(y)) for x, y in re.findall(r"[ML]\s*([0-9.eE+-]+)\s+([0-9.eE+-]+)", d_s)]
+                    if len(pts) >= 5 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 1e-6:
+                        pts = pts[:-1]
                     if len(pts) != 4:
                         continue
                     xs_d, ys_d = [p[0] for p in pts], [p[1] for p in pts]
                     w_d, h_d = max(xs_d) - min(xs_d), max(ys_d) - min(ys_d)
-                    if w_d <= 1.0 or h_d <= 1.0:
+                    if w_d <= 0.8 or h_d <= 0.8:
                         continue
                     mx_d, my_d = 0.5 * (max(xs_d) + min(xs_d)), 0.5 * (max(ys_d) + min(ys_d))
-                    nv_d = sum(1 for x, y in pts if abs(x - mx_d) < 0.15 * w_d and abs(y - my_d) > 0.4 * h_d)
-                    nh_d = sum(1 for x, y in pts if abs(y - my_d) < 0.15 * h_d and abs(x - mx_d) > 0.4 * w_d)
+                    nv_d = sum(1 for x, y in pts if abs(x - mx_d) < 0.15 * w_d and abs(y - my_d) > 0.35 * h_d)
+                    nh_d = sum(1 for x, y in pts if abs(y - my_d) < 0.15 * h_d and abs(x - mx_d) > 0.35 * w_d)
                     if nv_d == 2 and nh_d == 2:
                         ar_f = w_d / h_d
                         if ar_f > 1.15 or ar_f < 0.87:

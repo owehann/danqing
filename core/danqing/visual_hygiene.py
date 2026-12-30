@@ -1301,11 +1301,19 @@ def audit_plotting_script(
                 }
             )
 
-        # v3.0 / v5.6.0 (V4 P1-2): UNDISCLOSED_DATA_CLIPPING — require disclosure inside a plotting
-        # annotation/label/title/footer/legend call within the same enclosing function (or module top-level).
-        if fn == "clip" and recv in ("np", "numpy", ""):
+        # v3.0 / v5.7.0 (V4 P1-2 / P1-7): UNDISCLOSED_DATA_CLIPPING — catch np.clip, aliased npy.clip,
+        # np.ma.clip, and DataFrame/Series/ndarray .clip(...) method calls; reject negated disclosures!
+        if fn == "clip":
             if not _has_comment_tag(lines, ln, end_ln_call_top, "# CLIP_DISCLOSED:"):
                 _disc_re = re.compile(r"(?:clip|capped|truncat|winsor)", re.IGNORECASE)
+                _neg_disc_re = re.compile(
+                    r"(?:unclipped|uncapped|no\s+clipping|not\s+clipped|without\s+clipping|truncation\s+bias|no\s+truncat)",
+                    re.IGNORECASE,
+                )
+                def _has_affirmative_clip_disc(txt_s: str) -> bool:
+                    scrubbed = _neg_disc_re.sub(" ", str(txt_s or ""))
+                    return bool(_disc_re.search(scrubbed))
+
                 _disc_calls = frozenset({
                     "title", "xlabel", "ylabel",
                     "set_xlabel", "set_ylabel", "set_title", "suptitle",
@@ -1332,7 +1340,7 @@ def audit_plotting_script(
                         if _sc_name in _disc_calls:
                             for _arg_n in list(_sn.args) + [kw.value for kw in _sn.keywords if kw.value is not None]:
                                 for _cn in ast.walk(_arg_n):
-                                    if isinstance(_cn, ast.Constant) and isinstance(_cn.value, str) and _disc_re.search(_cn.value):
+                                    if isinstance(_cn, ast.Constant) and isinstance(_cn.value, str) and _has_affirmative_clip_disc(_cn.value):
                                         has_disclosure = True
                                         break
                                 if has_disclosure:
@@ -1341,7 +1349,7 @@ def audit_plotting_script(
                             for _kw in _sn.keywords:
                                 if _kw.arg in {"label", "title", "footer", "caveat"} and _kw.value is not None:
                                     for _cn in ast.walk(_kw.value):
-                                        if isinstance(_cn, ast.Constant) and isinstance(_cn.value, str) and _disc_re.search(_cn.value):
+                                        if isinstance(_cn, ast.Constant) and isinstance(_cn.value, str) and _has_affirmative_clip_disc(_cn.value):
                                             has_disclosure = True
                                             break
                         if has_disclosure:
@@ -1356,7 +1364,7 @@ def audit_plotting_script(
                             "line": ln,
                             "file": p.name,
                             "detail": (
-                                "np.clip() truncates plotted data values without a disclosure label/caption "
+                                "clip() truncates plotted data values without an affirmative disclosure label/caption "
                                 "('clipped'/'capped'/'winsorized') inside a plot label/title/footer/legend/text call "
                                 "in the same scope or # CLIP_DISCLOSED: tag"
                             ),
@@ -5240,21 +5248,54 @@ def audit_visual_bundle(
     figures_dir: str | Path | Sequence[str | Path] | None = None,
     pptx_path: str | Path | None = None,
     evidence_bundle: str | Path | None = None,
-    target_width_in: float = 9.2,
+    target_width_in: float | None = None,
     min_l: float = 95.0,
     max_delta_l: float = 22.0,
     max_blank_frac: float = 0.35,
     serial: bool = False,
     max_workers: int | None = None,
 ) -> dict[str, Any]:
-    """Run all P5 + v3.0 + v3.2.1 + v3.6.2 visual hygiene, PPTX width/title & provenance gates."""
+    """Run all P5 + v3.0 + v3.2.1 + v3.6.2 + v5.7.0 visual hygiene, PPTX width/title & provenance gates."""
     script_reports: list[dict[str, Any]] = []
     all_findings: list[dict[str, Any]] = []
     _fdirs_audit = _normalize_figures_dirs(figures_dir)
 
+    # v5.7.0: Infer truthful target_width_in from *.canvas.json manifests when not explicitly supplied
+    _inferred_widths: list[float] = []
+    _discovered_dir_pngs: list[Path] = []
+    if _fdirs_audit:
+        _seen_dp: set[Path] = set()
+        for _fd in _fdirs_audit:
+            if not _fd.is_dir():
+                continue
+            for _pp in sorted(_fd.rglob("*.png")):
+                if _pp.is_file() and _pp.resolve() not in _seen_dp:
+                    _seen_dp.add(_pp.resolve())
+                    _discovered_dir_pngs.append(_pp.resolve())
+            for _cj in sorted(_fd.rglob("*.canvas.json")):
+                if not _cj.is_file():
+                    continue
+                try:
+                    _cobj = json.loads(_cj.read_text(encoding="utf-8"))
+                    if isinstance(_cobj, dict):
+                        _tw = _cobj.get("target_width_in")
+                        if isinstance(_tw, (int, float)) and not isinstance(_tw, bool) and math.isfinite(float(_tw)) and float(_tw) > 0:
+                            _inferred_widths.append(float(_tw))
+                except (OSError, json.JSONDecodeError, ValueError):
+                    continue
+
     # v3.6.2: Ground target_width_in and host slide titles against real PPTX when --pptx is provided
     pptx_sync_report: dict[str, Any] | None = None
-    eff_target_width = float(target_width_in)
+    if target_width_in is not None:
+        eff_target_width = float(target_width_in)
+    elif _inferred_widths:
+        eff_target_width = (
+            _inferred_widths[0]
+            if (max(_inferred_widths) - min(_inferred_widths)) <= 1e-3
+            else min(_inferred_widths)
+        )
+    else:
+        eff_target_width = 9.2
     if pptx_path:
         from .image_forensics import verify_pptx_media_sync
 
@@ -5775,7 +5816,7 @@ def audit_visual_bundle(
         "passed": passed,
         "target_width_in": float(eff_target_width),
         "scripts_audited": script_reports,
-        "images_audited": [Path(i).name for i in images],
+        "images_audited": [Path(i).name for i in images] if images else [str(p) for p in _discovered_dir_pngs],
         "microscopy_luminance": lum_report,
         "raster_margin_checks": margin_reports,
         "danqing_recipe_whitelist": recipe_wl,

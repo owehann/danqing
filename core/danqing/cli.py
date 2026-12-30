@@ -38,7 +38,7 @@ from .visual_hygiene import audit_visual_bundle
 from .visual_kb import load_domain_knowledge_context
 from .vlm_forensics import audit_vlm_bundle
 
-DANQING_VERSION = "5.6.0"
+DANQING_VERSION = "5.7.0"
 DANQING_SUPPORTED_SCHEMAS = (
     "triad.envelope.v1",
     "triad.finding.v1",
@@ -628,7 +628,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         eff_width = (
             float(ns.target_width_in)
             if ns.target_width_in is not None
-            else (float(prof_obj["target_width_in"]) if prof_obj else 9.2)
+            else (float(prof_obj["target_width_in"]) if prof_obj else None)
         )
         res = audit_visual_bundle(
             scripts=ns.scripts,

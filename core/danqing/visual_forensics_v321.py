@@ -1644,14 +1644,14 @@ def audit_script_v342_r27_iron_laws(
                     }
                 )
 
-    # 4. v3.6.2 / v5.6.0: PREPLOT_CLIP_WITHOUT_COLORBAR_EXTEND — catch np.clip()/.clip() before scatter/imshow
-    #    paired with colorbar() lacking extend='max'/'min'/'both' (closes S01_Fig07 + V4 P1-2 bypasses)
+    # 4. v3.6.2 / v5.7.0: PREPLOT_CLIP_WITHOUT_COLORBAR_EXTEND — catch np.clip()/.clip() before scatter/imshow
+    #    paired with colorbar() lacking extend='max'/'min'/'both' (scoped to direct non-nested body; AnnAssign + chain unwrap)
     _BOUNDED_PROB_TARGET_RE = re.compile(
         r"(?:prob|alpha|weight|frac|pct|prop|rgba?|cdf|ecdf|norm|p_val|pval|fdr|opacity|^q_)",
         re.IGNORECASE,
     )
     _UNBOUNDED_BIO_TARGET_RE = re.compile(
-        r"(?:surv|hr|score|expr|lfc|log2?fc|beta|delta|cox|wald|odds|t_stat|^z$|^g$|^z_|^g_)",
+        r"(?:surv|hr|score|expr|lfc|log2?fc|log10|neglog|beta|delta|cox|wald|odds|t_stat|change|kg|diversity|hazard|stat|count|fold|^z$|^g$|^z_|^g_)",
         re.IGNORECASE,
     )
     if "# CLIPPING_DISCLOSED:" not in src and "# CLIPPING_OPT_OUT_VERIFIED:" not in src:
@@ -1685,18 +1685,38 @@ def audit_script_v342_r27_iron_laws(
                 return False
             return any(_BOUNDED_PROB_TARGET_RE.search(t) for t in toks)
 
-        def _is_clip_call(expr: ast.AST) -> bool:
+        def _unwrap_array_chain(expr: ast.AST) -> ast.AST:
+            cur = expr
+            for _ in range(5):
+                if isinstance(cur, ast.Attribute) and cur.attr == "values":
+                    cur = cur.value
+                    continue
+                if (
+                    isinstance(cur, ast.Call)
+                    and isinstance(cur.func, ast.Attribute)
+                    and cur.func.attr in {"astype", "to_numpy", "reshape", "ravel", "flatten"}
+                ):
+                    cur = cur.func.value
+                    continue
+                break
+            return cur
+
+        def _is_clip_call(raw_expr: ast.AST) -> bool:
+            expr = _unwrap_array_chain(raw_expr)
             if not isinstance(expr, ast.Call):
                 return False
             is_method = isinstance(expr.func, ast.Attribute) and expr.func.attr == "clip"
             is_func = isinstance(expr.func, ast.Name) and expr.func.id == "clip"
             if not (is_method or is_func):
                 return False
-            # Collect numeric bounds from BOTH positional AND keyword args (fixes mixed np.clip(x, 0, a_max=1))
             lo_val: float | None = None
             hi_val: float | None = None
             target_node: ast.AST | None = None
-            if is_func or (isinstance(expr.func, ast.Attribute) and isinstance(expr.func.value, ast.Name) and expr.func.value.id in ("np", "numpy")):
+            if is_func or (
+                isinstance(expr.func, ast.Attribute)
+                and isinstance(expr.func.value, ast.Name)
+                and expr.func.value.id in ("np", "numpy")
+            ):
                 target_node = expr.args[0] if expr.args else next((kw.value for kw in expr.keywords if kw.arg == "a"), None)
                 if len(expr.args) >= 2:
                     lo_val = _is_num_const(expr.args[1])
@@ -1727,61 +1747,107 @@ def audit_script_v342_r27_iron_laws(
                 return False
             return True
 
+        def _iter_direct_nodes(scope_node: ast.AST):
+            """Yield AST nodes strictly inside `scope_node` without descending into nested def/class."""
+            stack = list(ast.iter_child_nodes(scope_node))
+            while stack:
+                nd = stack.pop()
+                if isinstance(nd, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                    continue
+                yield nd
+                stack.extend(ast.iter_child_nodes(nd))
+
+        def _receiver_key_local(call_nd: ast.Call) -> str:
+            if isinstance(call_nd.func, ast.Attribute):
+                return ast.unparse(call_nd.func.value)
+            return ""
+
         func_scopes_clip: list[ast.AST] = [
             nd for nd in ast.walk(tree) if isinstance(nd, (ast.FunctionDef, ast.AsyncFunctionDef))
         ]
+        # Also inspect module top-level statements if any exist outside defs
+        mod_stmts = [s for s in getattr(tree, "body", []) if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
         if not func_scopes_clip:
             func_scopes_clip = [tree]
+        elif mod_stmts:
+            mod_shell = ast.Module(body=mod_stmts, type_ignores=[])
+            func_scopes_clip.append(mod_shell)
+
         seen_clip_ln: set[int] = set()
         for fsc in func_scopes_clip:
             clipped_vars: set[str] = set()
-            clip_plot_ln: int | None = None
-            has_cbar = False
-            cbar_has_extend = False
-            for nd in ast.walk(fsc):
+            clip_plots: list[tuple[int, str, str]] = []  # (lineno, ax_recv, assigned_mappable)
+            cbar_infos: list[tuple[str, str, bool]] = []  # (mappable_arg, ax_kw, has_extend)
+            direct_nodes = list(_iter_direct_nodes(fsc))
+            for nd in direct_nodes:
                 if isinstance(nd, ast.Assign) and _is_clip_call(nd.value):
                     for tgt in nd.targets:
                         if isinstance(tgt, ast.Name):
                             clipped_vars.add(tgt.id)
+                elif isinstance(nd, ast.AnnAssign) and nd.value is not None and _is_clip_call(nd.value):
+                    if isinstance(nd.target, ast.Name):
+                        clipped_vars.add(nd.target.id)
+            for nd in direct_nodes:
+                if isinstance(nd, ast.Assign) and isinstance(nd.value, ast.Call):
+                    mappable_nm = nd.targets[0].id if (len(nd.targets) == 1 and isinstance(nd.targets[0], ast.Name)) else ""
+                    call_nd = nd.value
+                elif isinstance(nd, ast.AnnAssign) and isinstance(nd.value, ast.Call):
+                    mappable_nm = nd.target.id if isinstance(nd.target, ast.Name) else ""
+                    call_nd = nd.value
                 elif isinstance(nd, ast.Call):
-                    fn_c = nd.func.attr if isinstance(nd.func, ast.Attribute) else (nd.func.id if isinstance(nd.func, ast.Name) else "")
-                    if fn_c == "colorbar":
-                        has_cbar = True
-                        for kw in nd.keywords:
-                            if kw.arg == "extend" and isinstance(kw.value, ast.Constant) and str(kw.value.value).lower() in ("max", "min", "both"):
-                                cbar_has_extend = True
-                    elif fn_c in {"scatter", "imshow", "pcolormesh", "hexbin"}:
-                        # Check c= kwarg or data positional arg for direct np.clip(...) or clipped_vars
-                        check_nodes: list[ast.AST] = []
-                        if fn_c == "scatter":
-                            for kw in nd.keywords:
-                                if kw.arg == "c":
-                                    check_nodes.append(kw.value)
-                            if len(nd.args) >= 4:
-                                check_nodes.append(nd.args[3])
-                        else:
-                            if nd.args:
-                                check_nodes.append(nd.args[0])
-                        for cn in check_nodes:
-                            hit_clip = _is_clip_call(cn) or any(
-                                isinstance(sub, ast.Name) and sub.id in clipped_vars for sub in ast.walk(cn)
-                            )
-                            if hit_clip and clip_plot_ln is None:
-                                clip_plot_ln = getattr(nd, "lineno", 1)
-            if clip_plot_ln is not None and has_cbar and not cbar_has_extend and clip_plot_ln not in seen_clip_ln:
-                seen_clip_ln.add(clip_plot_ln)
-                findings.append(
-                    {
-                        "rule_code": "COLORBAR_CLIPPING_WITHOUT_EXTEND",
-                        "severity": "HIGH",
-                        "line": clip_plot_ln,
-                        "file": fname,
-                        "detail": (
-                            f"Line {clip_plot_ln} passes pre-clipped np.clip()/.clip() data into a color-mapped plot "
-                            "while colorbar() omits extend='max'/'min'/'both' (silent saturation clipping)."
-                        ),
-                    }
-                )
+                    mappable_nm = ""
+                    call_nd = nd
+                else:
+                    continue
+                fn_c = call_nd.func.attr if isinstance(call_nd.func, ast.Attribute) else (call_nd.func.id if isinstance(call_nd.func, ast.Name) else "")
+                if fn_c == "colorbar":
+                    has_ext = any(
+                        kw.arg == "extend" and isinstance(kw.value, ast.Constant) and str(kw.value.value).lower() in ("max", "min", "both")
+                        for kw in call_nd.keywords
+                    )
+                    map_arg = ast.unparse(call_nd.args[0]) if call_nd.args else ""
+                    ax_kw = next((ast.unparse(kw.value) for kw in call_nd.keywords if kw.arg == "ax" and kw.value is not None), "")
+                    cbar_infos.append((map_arg, ax_kw, has_ext))
+                elif fn_c in {"scatter", "imshow", "pcolormesh", "hexbin"}:
+                    check_nodes: list[ast.AST] = []
+                    if fn_c == "scatter":
+                        for kw in call_nd.keywords:
+                            if kw.arg == "c":
+                                check_nodes.append(kw.value)
+                        if len(call_nd.args) >= 4:
+                            check_nodes.append(call_nd.args[3])
+                    else:
+                        if call_nd.args:
+                            check_nodes.append(call_nd.args[0])
+                    hit_clip = any(
+                        _is_clip_call(cn) or any(isinstance(sub, ast.Name) and sub.id in clipped_vars for sub in ast.walk(cn))
+                        for cn in check_nodes
+                    )
+                    if hit_clip:
+                        clip_plots.append((int(getattr(call_nd, "lineno", 1)), _receiver_key_local(call_nd), mappable_nm))
+            # Match each clipped plot strictly against its own mappable/panel colorbar (never let sibling extend="both" excuse it!)
+            for cp_ln, ax_recv, map_nm in clip_plots:
+                if not cbar_infos or cp_ln in seen_clip_ln:
+                    continue
+                matched_cb = [
+                    cb for cb in cbar_infos
+                    if (map_nm and cb[0] == map_nm) or (ax_recv and cb[1] == ax_recv)
+                ]
+                cand_cbs = matched_cb if matched_cb else [cb for cb in cbar_infos if not cb[0] and not cb[1]] or cbar_infos
+                if any(not cb[2] for cb in cand_cbs) and not (matched_cb and all(cb[2] for cb in matched_cb)):
+                    seen_clip_ln.add(cp_ln)
+                    findings.append(
+                        {
+                            "rule_code": "COLORBAR_CLIPPING_WITHOUT_EXTEND",
+                            "severity": "HIGH",
+                            "line": cp_ln,
+                            "file": fname,
+                            "detail": (
+                                f"Line {cp_ln} passes pre-clipped np.clip()/.clip() data into a color-mapped plot "
+                                "while its colorbar() omits extend='max'/'min'/'both' (silent saturation clipping)."
+                            ),
+                        }
+                    )
             # v4.2.0: HEATMAP_MISSING_COLORBAR_WITH_CLIPPING (WARNING) — TwoSlopeNorm + np.clip + heatmap/ScalarMappable without colorbar()
             has_two_slope = any(
                 isinstance(nd, ast.Call)
@@ -1789,18 +1855,18 @@ def audit_script_v342_r27_iron_laws(
                     (isinstance(nd.func, ast.Attribute) and nd.func.attr == "TwoSlopeNorm")
                     or (isinstance(nd.func, ast.Name) and nd.func.id == "TwoSlopeNorm")
                 )
-                for nd in ast.walk(fsc)
+                for nd in direct_nodes
             )
-            has_any_nonprob_clip = any(_is_clip_call(nd) for nd in ast.walk(fsc))
+            has_any_nonprob_clip = any(_is_clip_call(nd) for nd in direct_nodes)
             hm_call_ln: int | None = None
-            for nd in ast.walk(fsc):
+            for nd in direct_nodes:
                 if isinstance(nd, ast.Call):
                     fn_h = nd.func.attr if isinstance(nd.func, ast.Attribute) else (nd.func.id if isinstance(nd.func, ast.Name) else "")
                     if fn_h in {"imshow", "pcolormesh", "pcolor", "ScalarMappable", "Rectangle"}:
                         if fn_h != "Rectangle" or any(kw.arg in {"facecolor", "fc"} for kw in nd.keywords):
                             hm_call_ln = getattr(nd, "lineno", 1)
                             break
-            if has_two_slope and has_any_nonprob_clip and hm_call_ln is not None and not has_cbar:
+            if has_two_slope and has_any_nonprob_clip and hm_call_ln is not None and not cbar_infos:
                 findings.append(
                     {
                         "rule_code": "HEATMAP_MISSING_COLORBAR_WITH_CLIPPING",

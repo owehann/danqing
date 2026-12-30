@@ -2573,6 +2573,125 @@ def check_marker_apex_overlap(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
     return hits
 
 
+@register_visual_rule(
+    "INTRA_AXES_TEXT_SPINE_COLLISION",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag internal axes_text annotations whose y center sits inside the data panel and whose left edge crosses the visible left y-spine by > 0.5 pt.",
+)
+def check_intra_axes_text_spine_collision(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    for i, ax in enumerate(scene.get("axes") or []):
+        ax_idx = int(ax.get("axes_index") if ax.get("axes_index") is not None else i)
+        ax_bb = ax.get("axes_bbox_pt") or []
+        if not _bbox_valid(ax_bb):
+            continue
+        raw_vis = ax.get("visible_spines")
+        if isinstance(raw_vis, list) and "left" not in {str(s).lower() for s in raw_vis}:
+            continue
+        left_x = float(ax_bb[0])
+        y_lo, y_hi = float(ax_bb[1]), float(ax_bb[3])
+        for tn in ax.get("text_nodes") or []:
+            if str(tn.get("role") or "") != "axes_text":
+                continue
+            txt = str(tn.get("text") or "").strip()
+            t_bb = tn.get("bbox_pt") or []
+            if not txt or not _bbox_valid(t_bb):
+                continue
+            yc = 0.5 * (float(t_bb[1]) + float(t_bb[3]))
+            if y_lo <= yc <= y_hi and float(t_bb[0]) < left_x - 0.5 and float(t_bb[2]) > left_x + 1.0:
+                spill = left_x - float(t_bb[0])
+                hits.append({
+                    "rule_code": "INTRA_AXES_TEXT_SPINE_COLLISION",
+                    "severity": "HIGH",
+                    "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                    "line": 1,
+                    "file": fname,
+                    "axes_index": ax_idx,
+                    "spill_pt": round(spill, 3),
+                    "spine_x_pt": round(left_x, 2),
+                    "text": txt[:60],
+                    "bbox_pt": list(t_bb),
+                    "detail": (
+                        f"Axes[{ax_idx}] axes_text {txt[:40]!r} straddles the left visible spine "
+                        f"(x_min={float(t_bb[0]):.2f} pt < spine={left_x:.2f} pt by {spill:.2f} pt > 0.5 pt)."
+                    ),
+                })
+    return hits
+
+
+@register_visual_rule(
+    "TEXT_OVERHANG_PAST_FIGURE_RULE",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag non-rotated, non-tick text extending > 3.0 pt past horizontal framing divider rules spanning > 75% of figure width.",
+)
+def check_text_overhang_past_figure_rule(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    fsize = scene.get("figure_size_in") or []
+    scale = float(scene.get("scale_factor") or 1.0)
+    fig_w_pt = float(fsize[0]) * 72.0 * scale if len(fsize) == 2 else 720.0
+    horiz_rule_xmax: List[float] = []
+    for ln in scene.get("figure_lines") or []:
+        if not isinstance(ln, Mapping):
+            continue
+        p0 = ln.get("p0_pt")
+        p1 = ln.get("p1_pt")
+        if isinstance(p0, (list, tuple)) and isinstance(p1, (list, tuple)) and len(p0) == 2 and len(p1) == 2:
+            if abs(float(p1[1]) - float(p0[1])) < 2.0 and abs(float(p1[0]) - float(p0[0])) > 0.75 * fig_w_pt:
+                horiz_rule_xmax.append(max(float(p0[0]), float(p1[0])))
+        elif all(k in ln for k in ("x0_pt", "x1_pt", "y0_pt", "y1_pt")):
+            if abs(float(ln["y1_pt"]) - float(ln["y0_pt"])) < 2.0 and abs(float(ln["x1_pt"]) - float(ln["x0_pt"])) > 0.75 * fig_w_pt:
+                horiz_rule_xmax.append(max(float(ln["x0_pt"]), float(ln["x1_pt"])))
+    if not horiz_rule_xmax:
+        return hits
+    rule_x_max = max(horiz_rule_xmax)
+    tick_roles = {"xticklabel", "yticklabel"}
+
+    def _scan_node(node: Mapping[str, Any], scope: str, ax_idx: int) -> None:
+        role = str(node.get("role") or "")
+        if role in tick_roles:
+            return
+        if abs(float(node.get("rotation") or 0.0)) >= 5.0:
+            return
+        txt = str(node.get("text") or "").strip()
+        t_bb = node.get("bbox_pt") or []
+        if not txt or not _bbox_valid(t_bb):
+            return
+        if float(t_bb[2]) > rule_x_max + 3.0:
+            overhang = float(t_bb[2]) - rule_x_max
+            hits.append({
+                "rule_code": "TEXT_OVERHANG_PAST_FIGURE_RULE",
+                "severity": "HIGH",
+                "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                "line": 1,
+                "file": fname,
+                "axes_index": ax_idx,
+                "scope": scope,
+                "role": role,
+                "overhang_pt": round(overhang, 2),
+                "rule_x_max_pt": round(rule_x_max, 2),
+                "text": txt[:60],
+                "bbox_pt": list(t_bb),
+                "detail": (
+                    f"{scope} {role or 'text'} {txt[:40]!r} right edge ({float(t_bb[2]):.2f} pt) overhangs "
+                    f"framing rule ({rule_x_max:.2f} pt) by +{overhang:.2f} pt (> 3.0 pt)."
+                ),
+            })
+
+    for ft in scene.get("figure_texts") or []:
+        if isinstance(ft, Mapping):
+            _scan_node(ft, "figure", -1)
+    for i, ax in enumerate(scene.get("axes") or []):
+        ax_idx = int(ax.get("axes_index") if ax.get("axes_index") is not None else i)
+        for tn in ax.get("text_nodes") or []:
+            if isinstance(tn, Mapping):
+                _scan_node(tn, f"Axes[{ax_idx}]", ax_idx)
+    return hits
+
+
 __all__ = [
     "check_bidirectional_legend_completeness",
     "check_broken_axis_undisclosed_scale_distortion",
@@ -2583,6 +2702,7 @@ __all__ = [
     "check_empty_matrix_column",
     "check_errorbar_or_whisker_spine_clipping",
     "check_footer_line_strikethrough",
+    "check_intra_axes_text_spine_collision",
     "check_label_or_legend_curve_rug_occlusion",
     "check_leader_endpoint_text_center_collision",
     "check_legend_hatch_fill_parity_mismatch",
@@ -2600,6 +2720,7 @@ __all__ = [
     "check_svg_elbow_corner_discontinuity",
     "check_text_halo_whisker_occlusion",
     "check_text_or_halo_refline_or_whisker_occlusion",
+    "check_text_overhang_past_figure_rule",
     "check_wcag_nontext_stroke_contrast_low",
     "check_wcag_text_contrast_failure",
 ]

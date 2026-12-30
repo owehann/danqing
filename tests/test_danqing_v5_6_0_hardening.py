@@ -30,7 +30,7 @@ from danqing.visual_hygiene import audit_plotting_script  # noqa: E402
 
 
 def test_version_560():
-    assert danqing.__version__ == "5.6.0"
+    assert danqing.__version__ == "5.7.0"
 
 
 def test_clip_bool_mixed_args_and_target_allowlist(tmp_path: Path):
