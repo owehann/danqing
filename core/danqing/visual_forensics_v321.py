@@ -748,9 +748,50 @@ def audit_script_v321_semantics(
     # 10. SYNTHETIC_BAR_OFFSET_DISTORTION (CRITICAL)
     # ------------------------------------------------------------------
     if "# VISUAL_OFFSET_VERIFIED:" not in src:
+        def _is_exact_log_bar_baseline_cancel(call_node: ast.Call, height_arg: ast.AST, recv_is_log: bool) -> bool:
+            """Return True only when log-y bar() uses height=(val - b) paired with bottom=b (b > 0)."""
+            kw_map = {kw.arg: kw.value for kw in call_node.keywords if kw.arg}
+            is_log = recv_is_log or (
+                isinstance(kw_map.get("log"), ast.Constant) and kw_map["log"].value is True
+            )
+            if not is_log:
+                return False
+            b_node = kw_map.get("bottom")
+            if not (isinstance(b_node, ast.Constant) and isinstance(b_node.value, (int, float)) and not isinstance(b_node.value, bool)):
+                return False
+            b_val = float(b_node.value)
+            if b_val <= 0.0:
+                return False
+            items = list(height_arg.elts) if isinstance(height_arg, (ast.List, ast.Tuple)) else [height_arg]
+            if not items:
+                return False
+            for it in items:
+                if not (isinstance(it, ast.BinOp) and isinstance(it.op, ast.Sub)):
+                    return False
+                if not (isinstance(it.right, ast.Constant) and isinstance(it.right.value, (int, float)) and not isinstance(it.right.value, bool)):
+                    return False
+                if abs(float(it.right.value) - b_val) > 1e-9:
+                    return False
+                nested_off, _ = _has_large_additive_offset(it.left)
+                if nested_off:
+                    return False
+            return True
+
         for sc_name, sc_node, s_ln, e_ln, sc_txt in scopes:
             has_barh = "barh(" in sc_txt
-            has_bar = bool(re.search(r"\.bar\s*\(", sc_txt))
+            log_y_recvs: set[str] = set()
+            for n_log in ast.walk(sc_node):
+                if isinstance(n_log, ast.Call) and n_log.args:
+                    l_fn = n_log.func.attr if isinstance(n_log.func, ast.Attribute) else (n_log.func.id if isinstance(n_log.func, ast.Name) else "")
+                    if l_fn in {"set_yscale", "yscale"}:
+                        if isinstance(n_log.args[0], ast.Constant) and n_log.args[0].value == "log":
+                            if isinstance(n_log.func, ast.Attribute):
+                                try:
+                                    log_y_recvs.add(ast.unparse(n_log.func.value))
+                                except (TypeError, ValueError, AttributeError):
+                                    pass
+                            else:
+                                log_y_recvs.add("<bare>")
             for node in ast.walk(sc_node):
                 if isinstance(node, ast.Call):
                     fn_nm = node.func.attr if isinstance(node.func, ast.Attribute) else (node.func.id if isinstance(node.func, ast.Name) else "")
@@ -759,7 +800,15 @@ def audit_script_v321_semantics(
                         check_args = [node.args[0]] if (fn_nm == "scatter" and has_barh) else (
                             [node.args[1]] if fn_nm in {"barh", "bar"} else [node.args[0], node.args[1]]
                         )
+                        recv_lbl = "<bare>"
+                        if isinstance(node.func, ast.Attribute):
+                            try:
+                                recv_lbl = ast.unparse(node.func.value)
+                            except (TypeError, ValueError, AttributeError):
+                                recv_lbl = ""
                         for ca in check_args:
+                            if fn_nm == "bar" and _is_exact_log_bar_baseline_cancel(node, ca, recv_lbl in log_y_recvs):
+                                continue
                             has_off, expr_s = _has_large_additive_offset(ca)
                             if has_off:
                                 findings.append(

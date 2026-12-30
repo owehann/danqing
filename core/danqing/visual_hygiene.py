@@ -303,6 +303,9 @@ _P10_PVAL_FLOOR_GUARD_RE = re.compile(
     r"(?i)(?:<\s*(?:0\.0+1|1e-\d+|10\^)|\bformat_p\b|\bfmt_p\b|format\.pval|scales::pvalue|"
     r"\bif\b[^\n]*<\s*0\.0|\bifelse\b[^\n]*<\s*0\.0)"
 )
+_P10_CI_PHRASE_RE = re.compile(
+    r"(?i)\b\d{2}(?:\.\d+)?%\s*(?:ci|conf(?:idence)?\s*interval|cr|hdi)\b"
+)
 _P10_PROB_SURV_RE = re.compile(
     r"(?i)(?:\bsurvival\b|\bkm\b|\bkaplan\b|\bprobability\b|\bproportion\b|\bfraction\b|"
     r"\bpercent(?:age)?\b|%|\bcumulative\s+incidence\b|\bggsurvplot\b|\bsurvfit\b|"
@@ -311,6 +314,7 @@ _P10_PROB_SURV_RE = re.compile(
 _P10_SIGNED_METRIC_RE = re.compile(
     r"(?i)(?:\blog2?(?:fc)?\b|\bz[- ]?score\b|\bdelta\b|Δ|\bchange\b|\bdiff(?:erence)?\b|"
     r"\bcorrelat\w*\b|\bresidual\b|\bsigned\b|\bshift\b|\bnet\b|\bfold\b|"
+    r"\bhedges'?\s*g\b|\bub\s*g\b|\bcohen'?s?\s*d\b|\bsmd\b|"
     r"\bpc[1-9]\b|\bpca\b|\bumap\b|\bt-?sne\b)"
 )
 _P10_INTERNAL_JOBID_LEAK_RE = re.compile(
@@ -2052,9 +2056,10 @@ def audit_plotting_script(
 
         # P10: NEGATIVE_PROBABILITY_SURVIVAL_AXIS
         y_ctx_str = " ".join(txt for _, txt in st["ylabel_texts"] + st["title_texts"])
+        y_ctx_clean = _P10_CI_PHRASE_RE.sub("", y_ctx_str)
         if st["ylim"] is not None and (
             st["is_survival_plot"]
-            or (_P10_PROB_SURV_RE.search(y_ctx_str) and not _P10_SIGNED_METRIC_RE.search(y_ctx_str))
+            or (_P10_PROB_SURV_RE.search(y_ctx_clean) and not _P10_SIGNED_METRIC_RE.search(y_ctx_str))
         ):
             y0, y1, lim_ln = st["ylim"]
             if y0 is not None and y0 < -0.01:
@@ -2068,14 +2073,22 @@ def audit_plotting_script(
                     }
                 )
         x_ctx_str = " ".join(txt for _, txt in st["xlabel_texts"])
+        x_ctx_clean = _P10_CI_PHRASE_RE.sub("", x_ctx_str)
         if (
             st["xlim"] is not None
-            and x_ctx_str
-            and _P10_PROB_SURV_RE.search(x_ctx_str)
+            and x_ctx_clean
+            and _P10_PROB_SURV_RE.search(x_ctx_clean)
             and not _P10_SIGNED_METRIC_RE.search(f"{x_ctx_str} {' '.join(t for _, t in st['title_texts'])}")
         ):
             x0, x1, lim_ln = st["xlim"]
-            if x0 is not None and x0 < -0.01:
+            is_sym_signed = (
+                x0 is not None
+                and x1 is not None
+                and x0 < -0.01
+                and x1 > 1.05
+                and abs(abs(x0) - abs(x1)) <= 0.1 * max(abs(x0), abs(x1))
+            )
+            if x0 is not None and x0 < -0.01 and not is_sym_signed:
                 findings.append(
                     {
                         "rule_code": "NEGATIVE_PROBABILITY_SURVIVAL_AXIS",
