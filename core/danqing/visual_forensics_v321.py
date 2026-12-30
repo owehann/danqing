@@ -1644,8 +1644,8 @@ def audit_script_v342_r27_iron_laws(
                     }
                 )
 
-    # 4. v3.6.2 / v5.7.0: PREPLOT_CLIP_WITHOUT_COLORBAR_EXTEND — catch np.clip()/.clip() before scatter/imshow
-    #    paired with colorbar() lacking extend='max'/'min'/'both' (scoped to direct non-nested body; AnnAssign + chain unwrap)
+    # 4. v3.6.2 / v5.8.0: PREPLOT_CLIP_WITHOUT_COLORBAR_EXTEND — catch np.clip()/aliased/.clip() before scatter/imshow
+    #    paired with colorbar() lacking extend='max'/'min'/'both' (scoped to direct non-nested body; no sibling fallback)
     _BOUNDED_PROB_TARGET_RE = re.compile(
         r"(?:prob|alpha|weight|frac|pct|prop|rgba?|cdf|ecdf|norm|p_val|pval|fdr|opacity|^q_)",
         re.IGNORECASE,
@@ -1685,19 +1685,36 @@ def audit_script_v342_r27_iron_laws(
                 return False
             return any(_BOUNDED_PROB_TARGET_RE.search(t) for t in toks)
 
+        _np_aliases: set[str] = {"np", "numpy"}
+        for _imp in ast.walk(tree):
+            if isinstance(_imp, ast.Import):
+                for _al in _imp.names:
+                    if _al.name == "numpy" and _al.asname:
+                        _np_aliases.add(_al.asname)
+
         def _unwrap_array_chain(expr: ast.AST) -> ast.AST:
             cur = expr
-            for _ in range(5):
+            for _ in range(6):
                 if isinstance(cur, ast.Attribute) and cur.attr == "values":
                     cur = cur.value
                     continue
-                if (
-                    isinstance(cur, ast.Call)
-                    and isinstance(cur.func, ast.Attribute)
-                    and cur.func.attr in {"astype", "to_numpy", "reshape", "ravel", "flatten"}
-                ):
-                    cur = cur.func.value
-                    continue
+                if isinstance(cur, ast.Call):
+                    if (
+                        isinstance(cur.func, ast.Attribute)
+                        and cur.func.attr in {"astype", "to_numpy", "reshape", "ravel", "flatten"}
+                    ):
+                        cur = cur.func.value
+                        continue
+                    if (
+                        isinstance(cur.func, ast.Attribute)
+                        and cur.func.attr in {"asarray", "array", "Series"}
+                        and cur.args
+                    ):
+                        cur = cur.args[0]
+                        continue
+                    if isinstance(cur.func, ast.Name) and cur.func.id in {"asarray", "array", "Series"} and cur.args:
+                        cur = cur.args[0]
+                        continue
                 break
             return cur
 
@@ -1712,11 +1729,18 @@ def audit_script_v342_r27_iron_laws(
             lo_val: float | None = None
             hi_val: float | None = None
             target_node: ast.AST | None = None
-            if is_func or (
+            is_np_mod_call = (
                 isinstance(expr.func, ast.Attribute)
                 and isinstance(expr.func.value, ast.Name)
-                and expr.func.value.id in ("np", "numpy")
-            ):
+                and expr.func.value.id in _np_aliases
+            ) or (
+                isinstance(expr.func, ast.Attribute)
+                and isinstance(expr.func.value, ast.Attribute)
+                and expr.func.value.attr == "ma"
+                and isinstance(expr.func.value.value, ast.Name)
+                and expr.func.value.value.id in _np_aliases
+            )
+            if is_func or is_np_mod_call:
                 target_node = expr.args[0] if expr.args else next((kw.value for kw in expr.keywords if kw.arg == "a"), None)
                 if len(expr.args) >= 2:
                     lo_val = _is_num_const(expr.args[1])
@@ -1833,7 +1857,9 @@ def audit_script_v342_r27_iron_laws(
                     cb for cb in cbar_infos
                     if (map_nm and cb[0] == map_nm) or (ax_recv and cb[1] == ax_recv)
                 ]
-                cand_cbs = matched_cb if matched_cb else [cb for cb in cbar_infos if not cb[0] and not cb[1]] or cbar_infos
+                cand_cbs = matched_cb if matched_cb else [cb for cb in cbar_infos if not cb[0] and not cb[1]]
+                if not cand_cbs:
+                    continue
                 if any(not cb[2] for cb in cand_cbs) and not (matched_cb and all(cb[2] for cb in matched_cb)):
                     seen_clip_ln.add(cp_ln)
                     findings.append(

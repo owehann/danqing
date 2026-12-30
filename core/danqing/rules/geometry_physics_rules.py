@@ -1791,8 +1791,6 @@ def check_legend_hatch_fill_parity_mismatch(scene: Mapping[str, Any]) -> List[Di
     all_plotted: List[Mapping[str, Any]] = []
     for ax in scene.get("axes") or []:
         all_plotted.extend(ax.get("hatched_patches") or [])
-    if not all_plotted:
-        return []
 
     plotted_by_hatch: Dict[str, List[Mapping[str, Any]]] = {}
     for hp in all_plotted:
@@ -1809,27 +1807,74 @@ def check_legend_hatch_fill_parity_mismatch(scene: Mapping[str, Any]) -> List[Di
             sources.append((-1, list(fl["handles"])))
 
     seen_keys: set[Tuple[int, str, str]] = set()
-    for ax_idx, handles in sources:
-        for lh in handles:
-            ht = _norm_ht(lh.get("hatch"))
-            if not ht or ht not in plotted_by_hatch:
+    if plotted_by_hatch:
+        for ax_idx, handles in sources:
+            for lh in handles:
+                ht = _norm_ht(lh.get("hatch"))
+                if not ht or ht not in plotted_by_hatch:
+                    continue
+                l_fc = _norm_hx(lh.get("facecolor_hex"))
+                l_ec = _norm_hx(lh.get("edgecolor_hex"))
+                l_cross = bool(lh.get("has_overlay_cross", False))
+                p_list = plotted_by_hatch[ht]
+                matched_fc_ec = any(
+                    _norm_hx(pp.get("facecolor_hex")) == l_fc
+                    and (_norm_hx(pp.get("edgecolor_hex")) == l_ec or l_ec == "NONE" or _norm_hx(pp.get("edgecolor_hex")) == "NONE")
+                    for pp in p_list
+                )
+                if l_cross or not matched_fc_ec:
+                    lbl = str(lh.get("label") or "").strip()
+                    key = (ax_idx, lbl, ht)
+                    if key in seen_keys:
+                        continue
+                    seen_keys.add(key)
+                    p0 = p_list[0]
+                    hits.append({
+                        "rule_code": "LEGEND_HATCH_FILL_PARITY_MISMATCH",
+                        "severity": "HIGH",
+                        "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                        "line": 1,
+                        "file": fname,
+                        "axes_index": ax_idx,
+                        "label": lbl,
+                        "hatch": str(lh.get("hatch") or ""),
+                        "legend_facecolor_hex": l_fc,
+                        "plotted_facecolor_hex": _norm_hx(p0.get("facecolor_hex")),
+                        "legend_has_overlay_cross": l_cross,
+                        "detail": (
+                            f"Legend hatched swatch {lbl!r} (fc={l_fc}, ec={l_ec}, hatch={lh.get('hatch')!r}, cross={l_cross}) "
+                            f"mismatches plotted hatch patch (fc={_norm_hx(p0.get('facecolor_hex'))}, ec={_norm_hx(p0.get('edgecolor_hex'))})."
+                        ),
+                    })
+
+    # [v5.8.0 / V7 P1-2]: Reverse direction — legend handle for an explicit marker shape ('h','^','D','s','v','*')
+    # with empty hatch='' when ALL matching (marker, fc, ec) plotted data_artist_styles (incl. label=='') carry hatch!
+    _EXP_MK_HATCH = frozenset({"h", "^", "d", "s", "v", "*"})
+    for ax in scene.get("axes") or []:
+        ax_idx = int(ax.get("axes_index") or 0)
+        das = list(ax.get("data_artist_styles") or [])
+        if not das:
+            continue
+        for lh in ax.get("legend_handles") or []:
+            ht_l = _norm_ht(lh.get("hatch"))
+            mk_l = str(lh.get("marker") or "").strip().lower()
+            if ht_l or mk_l not in _EXP_MK_HATCH:
                 continue
             l_fc = _norm_hx(lh.get("facecolor_hex"))
             l_ec = _norm_hx(lh.get("edgecolor_hex"))
-            l_cross = bool(lh.get("has_overlay_cross", False))
-            p_list = plotted_by_hatch[ht]
-            matched_fc_ec = any(
-                _norm_hx(pp.get("facecolor_hex")) == l_fc
-                and (_norm_hx(pp.get("edgecolor_hex")) == l_ec or l_ec == "NONE" or _norm_hx(pp.get("edgecolor_hex")) == "NONE")
-                for pp in p_list
-            )
-            if l_cross or not matched_fc_ec:
+            same_mfe = [
+                d for d in das
+                if str(d.get("marker") or "").strip().lower() == mk_l
+                and _norm_hx(d.get("facecolor_hex")) == l_fc
+                and _norm_hx(d.get("edgecolor_hex")) == l_ec
+            ]
+            if same_mfe and all(_norm_ht(d.get("hatch")) for d in same_mfe):
                 lbl = str(lh.get("label") or "").strip()
-                key = (ax_idx, lbl, ht)
-                if key in seen_keys:
+                p_ht = str(same_mfe[0].get("hatch") or "")
+                key_r = (ax_idx, lbl, p_ht)
+                if key_r in seen_keys:
                     continue
-                seen_keys.add(key)
-                p0 = p_list[0]
+                seen_keys.add(key_r)
                 hits.append({
                     "rule_code": "LEGEND_HATCH_FILL_PARITY_MISMATCH",
                     "severity": "HIGH",
@@ -1838,13 +1883,13 @@ def check_legend_hatch_fill_parity_mismatch(scene: Mapping[str, Any]) -> List[Di
                     "file": fname,
                     "axes_index": ax_idx,
                     "label": lbl,
-                    "hatch": str(lh.get("hatch") or ""),
-                    "legend_facecolor_hex": l_fc,
-                    "plotted_facecolor_hex": _norm_hx(p0.get("facecolor_hex")),
-                    "legend_has_overlay_cross": l_cross,
+                    "marker": str(lh.get("marker") or ""),
+                    "hatch": "",
+                    "plotted_hatch": p_ht,
+                    "mismatch_kind": "legend_missing_plotted_hatch",
                     "detail": (
-                        f"Legend hatched swatch {lbl!r} (fc={l_fc}, ec={l_ec}, hatch={lh.get('hatch')!r}, cross={l_cross}) "
-                        f"mismatches plotted hatch patch (fc={_norm_hx(p0.get('facecolor_hex'))}, ec={_norm_hx(p0.get('edgecolor_hex'))})."
+                        f"Axes[{ax_idx}] legend handle {lbl!r} ('{lh.get('marker')}', fc={l_fc}, ec={l_ec}, hatch='') "
+                        f"omits hatch {p_ht!r} carried by all matching plotted artists."
                     ),
                 })
     return hits
@@ -2654,7 +2699,22 @@ def check_text_overhang_past_figure_rule(scene: Mapping[str, Any]) -> List[Dict[
         role = str(node.get("role") or "")
         if role in tick_roles:
             return
-        if abs(float(node.get("rotation") or 0.0)) >= 5.0:
+        raw_rot = node.get("rotation")
+        rot_val = 0.0
+        if isinstance(raw_rot, (int, float)) and not isinstance(raw_rot, bool):
+            rot_val = float(raw_rot)
+        elif isinstance(raw_rot, str):
+            r_low = raw_rot.strip().lower()
+            if r_low == "vertical":
+                rot_val = 90.0
+            elif r_low in ("", "horizontal", "none"):
+                rot_val = 0.0
+            else:
+                try:
+                    rot_val = float(r_low)
+                except ValueError:
+                    rot_val = 0.0
+        if abs(rot_val) >= 5.0:
             return
         txt = str(node.get("text") or "").strip()
         t_bb = node.get("bbox_pt") or []
@@ -2692,10 +2752,85 @@ def check_text_overhang_past_figure_rule(scene: Mapping[str, Any]) -> List[Dict[
     return hits
 
 
+@register_visual_rule(
+    "COLLINEAR_LEADER_INFLATES_ERRORBAR",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="Flag collinear vertical segments overlapping a whisker/errorbar at the same x (<= 1.0 pt) and stroke color that extend > 2.0 pt past the longer whisker endpoint.",
+)
+def check_collinear_leader_inflates_errorbar(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    for i, ax in enumerate(scene.get("axes") or []):
+        ax_idx = int(ax.get("axes_index") if ax.get("axes_index") is not None else i)
+        vsegs: List[Tuple[float, float, float, str, str]] = []
+        for ws in ax.get("whisker_segments_pt") or []:
+            if not isinstance(ws, Mapping):
+                continue
+            p0 = ws.get("p0_pt")
+            p1 = ws.get("p1_pt")
+            if isinstance(p0, (list, tuple)) and isinstance(p1, (list, tuple)) and len(p0) == 2 and len(p1) == 2:
+                x0, y0 = float(p0[0]), float(p0[1])
+                x1, y1 = float(p1[0]), float(p1[1])
+            elif all(k in ws for k in ("x0_pt", "x1_pt", "y0_pt", "y1_pt")):
+                x0, y0 = float(ws["x0_pt"]), float(ws["y0_pt"])
+                x1, y1 = float(ws["x1_pt"]), float(ws["y1_pt"])
+            else:
+                continue
+            if abs(x1 - x0) <= 0.5 and abs(y1 - y0) > 0.5:
+                vsegs.append((
+                    0.5 * (x0 + x1),
+                    min(y0, y1),
+                    max(y0, y1),
+                    str(ws.get("color_hex") or "").strip().upper(),
+                    str(ws.get("label") or ""),
+                ))
+        seen_pairs: set[Tuple[int, int]] = set()
+        for a_i in range(len(vsegs)):
+            ax_x, ay0, ay1, acol, albl = vsegs[a_i]
+            for b_i in range(a_i + 1, len(vsegs)):
+                bx_x, by0, by1, bcol, blbl = vsegs[b_i]
+                if abs(ax_x - bx_x) > 1.0 or acol != bcol:
+                    continue
+                if min(ay1, by1) <= max(ay0, by0):
+                    continue
+                len_a, len_b = ay1 - ay0, by1 - by0
+                if len_a >= len_b:
+                    lng0, lng1, sh0, sh1 = ay0, ay1, by0, by1
+                else:
+                    lng0, lng1, sh0, sh1 = by0, by1, ay0, ay1
+                prot_lo = lng0 - sh0
+                prot_hi = sh1 - lng1
+                protrusion = max(prot_lo, prot_hi)
+                if protrusion > 2.0 and (a_i, b_i) not in seen_pairs:
+                    seen_pairs.add((a_i, b_i))
+                    signed_ext = -prot_lo if prot_lo >= prot_hi else prot_hi
+                    hits.append({
+                        "rule_code": "COLLINEAR_LEADER_INFLATES_ERRORBAR",
+                        "severity": "HIGH",
+                        "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                        "line": 1,
+                        "file": fname,
+                        "axes_index": ax_idx,
+                        "x_pt": round(0.5 * (ax_x + bx_x), 2),
+                        "color_hex": acol,
+                        "protrusion_pt": round(protrusion, 2),
+                        "signed_extension_pt": round(signed_ext, 2),
+                        "segments": [albl, blbl],
+                        "detail": (
+                            f"Axes[{ax_idx}] collinear vertical segment at x={0.5*(ax_x+bx_x):.2f} pt "
+                            f"(color={acol}, {albl or 'seg'} vs {blbl or 'seg'}) overlaps whisker and extends "
+                            f"{signed_ext:+.2f} pt past the longer whisker endpoint (> 2.0 pt)."
+                        ),
+                    })
+    return hits
+
+
 __all__ = [
     "check_bidirectional_legend_completeness",
     "check_broken_axis_undisclosed_scale_distortion",
     "check_ci_whisker_buried_under_marker",
+    "check_collinear_leader_inflates_errorbar",
     "check_cross_axes_xtick_title_collision",
     "check_cross_panel_text_or_spine_intrusion",
     "check_data_marker_collision",

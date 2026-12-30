@@ -241,6 +241,52 @@ def check_legend_marker_parity_mismatch(scene: Mapping[str, Any]) -> List[Dict[s
                 seen_styles.add(sig)
                 candidates.append(sig)
 
+        # [v5.8.0 / V7 P1-1]: Verify explicit non-default legend marker shapes ('h','^','D','s','v','*')
+        # exist among ALL plotted points in the owning axes (including label == "" unlabeled points).
+        _EXPLICIT_SHAPES = frozenset({"h", "^", "d", "s", "v", "*"})
+        ax_role_l = str(ax.get("axes_role") or "").strip().lower()
+        has_any_plotted_data = bool(
+            (ax.get("plotted_points") or [])
+            or (ax.get("data_artist_styles") or [])
+            or (ax.get("diamond_patches_pt") or [])
+        )
+        if (
+            has_any_plotted_data
+            and arch not in ("schematic_or_diagram", "text_or_table_only")
+            and ax_role_l not in ("legend", "colorbar", "schematic")
+        ):
+            plotted_mks: set[str] = {_norm_marker(ds.get("marker")) for ds in (ax.get("data_artist_styles") or [])}
+            plotted_mks.update(_norm_marker(pt.get("marker")) for pt in (ax.get("plotted_points") or []))
+            if ax.get("diamond_patches_pt"):
+                plotted_mks.add("d")
+            seen_missing_mk: set[Tuple[int, str, str]] = set()
+            for lh in point_legs:
+                mk_l = _norm_marker(lh.get("marker"))
+                lbl_l = str(lh.get("label") or "").strip()
+                if mk_l in _EXPLICIT_SHAPES and mk_l not in plotted_mks:
+                    k_mm = (ax_idx, mk_l, lbl_l)
+                    if k_mm not in seen_missing_mk:
+                        seen_missing_mk.add(k_mm)
+                        hits.append(
+                            {
+                                "rule_code": "LEGEND_MARKER_PARITY_MISMATCH",
+                                "severity": "HIGH",
+                                "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                                "line": 1,
+                                "file": fname,
+                                "axes_index": ax_idx,
+                                "marker": str(lh.get("marker") or ""),
+                                "label": lbl_l,
+                                "mismatch_kind": "missing_plotted_marker_shape",
+                                "plotted_markers": sorted(m for m in plotted_mks if m not in ("patch", "line")),
+                                "detail": (
+                                    f"Axes[{ax_idx}] legend handle {lbl_l!r} specifies explicit marker "
+                                    f"'{lh.get('marker')}', but no plotted point or artist in this axes uses that shape "
+                                    f"(found: {sorted(m for m in plotted_mks if m not in ('patch', 'line'))})."
+                                ),
+                            }
+                        )
+
         # Skip continuous colormap dotplots whose fills vary widely across >=5 shades with a different edge color
         distinct_fcs_by_ec: Dict[str, set[str]] = {}
         for _mk_c, fc_c, ec_c in candidates:
@@ -330,6 +376,62 @@ def check_legend_marker_parity_mismatch(scene: Mapping[str, Any]) -> List[Dict[s
                     "detail": (
                         f"Axes[{ax_idx}] plots solid filled marker '{mk}' (fc={fc}, ec={ec}), "
                         f"but matching legend handle(s) for ('{mk}', ec={ec}) disagree in fill ({mismatch_kind})."
+                    ),
+                }
+            )
+    # [v5.8.0 / V6 P1-2]: Check figure_legends handles matching plotted (marker, facecolor_hex) across figure axes
+    # (including label == "" points) for substantive edgecolor contradictions (e.g. legend #FFFFFF vs plotted #0F172A).
+    _DARK_OUTLINES = frozenset({"#0F172A", "#000000", "#111827", "#18181B", "#1E293B"})
+    _EXPLICIT_SHAPES_FL = frozenset({"h", "^", "d", "s", "v", "*"})
+    fig_pts_by_mf: Dict[Tuple[str, str], set[str]] = {}
+    for ax in scene.get("axes") or []:
+        for src_lst in (ax.get("plotted_points") or [], ax.get("data_artist_styles") or []):
+            for item in src_lst:
+                mk_i = _norm_marker(item.get("marker"))
+                if mk_i not in _EXPLICIT_SHAPES_FL:
+                    continue
+                fc_i = _norm_style_color(item.get("facecolor_hex"))
+                ec_i = _norm_style_color(item.get("edgecolor_hex"))
+                if not _is_hollow_fill(fc_i):
+                    fig_pts_by_mf.setdefault((mk_i, fc_i), set()).add(ec_i)
+    seen_fl_ec: set[Tuple[int, str, str, str]] = set()
+    for fl_i, fl in enumerate(scene.get("figure_legends") or []):
+        for lh in fl.get("handles") or []:
+            mk_l = _norm_marker(lh.get("marker"))
+            if mk_l not in _EXPLICIT_SHAPES_FL:
+                continue
+            fc_l = _norm_style_color(lh.get("facecolor_hex"))
+            ec_l = _norm_style_color(lh.get("edgecolor_hex"))
+            plotted_ecs = fig_pts_by_mf.get((mk_l, fc_l))
+            if not plotted_ecs or ec_l in plotted_ecs:
+                continue
+            # Substantive contradiction: ignore harmless white anti-overlap halo on solid borderless markers (leg_ec == leg_fc)
+            is_harmless_halo = (ec_l == fc_l and plotted_ecs <= {"#FFFFFF", "NONE"})
+            has_dark_conflict = (ec_l in _DARK_OUTLINES) != any(pe in _DARK_OUTLINES for pe in plotted_ecs)
+            if is_harmless_halo and not has_dark_conflict:
+                continue
+            k_fl = (fl_i, mk_l, fc_l, ec_l)
+            if k_fl in seen_fl_ec:
+                continue
+            seen_fl_ec.add(k_fl)
+            hits.append(
+                {
+                    "rule_code": "LEGEND_MARKER_PARITY_MISMATCH",
+                    "severity": "HIGH",
+                    "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                    "line": 1,
+                    "file": fname,
+                    "axes_index": -1,
+                    "figure_legend_index": fl_i,
+                    "marker": str(lh.get("marker") or ""),
+                    "label": str(lh.get("label") or ""),
+                    "mismatch_kind": "figure_legend_edgecolor_mismatch",
+                    "legend_facecolor_hex": fc_l,
+                    "legend_edgecolor_hex": ec_l,
+                    "plotted_edgecolors": sorted(plotted_ecs),
+                    "detail": (
+                        f"figure_legend[{fl_i}] handle {lh.get('label')!r} ('{lh.get('marker')}', fc={fc_l}, ec={ec_l}) "
+                        f"contradicts plotted points' edgecolor(s): {sorted(plotted_ecs)}."
                     ),
                 }
             )
@@ -549,14 +651,15 @@ def check_legend_size_key_scale_mismatch(scene: Mapping[str, Any]) -> List[Dict[
 def check_legend_diamond_aspect_parity(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
     hits: List[Dict[str, Any]] = []
     fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
-    live_found = False
+    live_checked_axes: set[int] = set()
+    live_fig_legend_checked = False
 
-    def _check_handles(handles: List[Mapping[str, Any]], scope: str, ax_idx: int) -> None:
-        nonlocal live_found
+    def _check_handles(handles: List[Mapping[str, Any]], scope: str, ax_idx: int) -> bool:
+        checked_any = False
         for lh in handles:
             ar = lh.get("marker_aspect_ratio")
             if isinstance(ar, (int, float)) and not isinstance(ar, bool):
-                live_found = True
+                checked_any = True
                 ar_f = float(ar)
                 if ar_f > 1.15 or ar_f < 0.87:
                     hits.append({
@@ -574,53 +677,86 @@ def check_legend_diamond_aspect_parity(scene: Mapping[str, Any]) -> List[Dict[st
                             f"W/H={ar_f:.3f} (allowed [0.87, 1.15])."
                         ),
                     })
+        return checked_any
 
     for ax in scene.get("axes") or []:
-        _check_handles(list(ax.get("legend_handles") or []), f"Axes[{int(ax.get('axes_index') or 0)}]", int(ax.get("axes_index") or 0))
+        ax_idx_d = int(ax.get("axes_index") or 0)
+        if _check_handles(list(ax.get("legend_handles") or []), f"Axes[{ax_idx_d}]", ax_idx_d):
+            live_checked_axes.add(ax_idx_d)
     for fl_i, fl in enumerate(scene.get("figure_legends") or []):
-        _check_handles(list(fl.get("handles") or []), f"figure_legend[{fl_i}]", -1)
+        if _check_handles(list(fl.get("handles") or []), f"figure_legend[{fl_i}]", -1):
+            live_fig_legend_checked = True
 
-    if not live_found:
-        svg_root = _svg_load_root(str(scene.get("_svg_path") or ""))
-        if svg_root is not None:
-            for el in _iter_svg_desc(svg_root):
-                lgid = str(el.get("id") or "")
-                if _svg_tag(el) != "g" or not lgid.startswith("legend_"):
+    def _parse_svg_poly_pts(d_s: str) -> List[Tuple[float, float]]:
+        pts: List[Tuple[float, float]] = []
+        cx, cy = 0.0, 0.0
+        for cmd, xs_s, ys_s in re.findall(r"([MLml])\s*(-?[0-9.eE+-]+)[\s,]+(-?[0-9.eE+-]+)", d_s):
+            vx, vy = float(xs_s), float(ys_s)
+            if cmd in ("m", "l") and pts:
+                cx += vx
+                cy += vy
+            else:
+                cx, cy = vx, vy
+            pts.append((cx, cy))
+        return pts
+
+    svg_root = _svg_load_root(str(scene.get("_svg_path") or ""))
+    if svg_root is not None:
+        owner_map: Dict[int, int] = {}
+        for ax_el in _iter_svg_desc(svg_root):
+            agid = str(ax_el.get("id") or "")
+            if _svg_tag(ax_el) == "g" and agid.startswith("axes_"):
+                try:
+                    svg_ax_i = int(agid.split("_", 1)[1]) - 1
+                except ValueError:
+                    svg_ax_i = 0
+                for sub_el in _iter_svg_desc(ax_el):
+                    if _svg_tag(sub_el) == "g" and str(sub_el.get("id") or "").startswith("legend_"):
+                        owner_map[id(sub_el)] = svg_ax_i
+        for el in _iter_svg_desc(svg_root):
+            lgid = str(el.get("id") or "")
+            if _svg_tag(el) != "g" or not lgid.startswith("legend_"):
+                continue
+            own_ax = owner_map.get(id(el), -1)
+            if own_ax >= 0 and own_ax in live_checked_axes:
+                continue
+            if own_ax < 0 and live_fig_legend_checked:
+                continue
+            for ch in _iter_svg_desc(el):
+                if _svg_tag(ch) != "path":
                     continue
-                for ch in _iter_svg_desc(el):
-                    if _svg_tag(ch) != "path":
-                        continue
-                    d_s = ch.get("d") or ""
-                    if "C" in d_s or "c" in d_s:
-                        continue
-                    pts = [(float(x), float(y)) for x, y in re.findall(r"[ML]\s*([0-9.eE+-]+)\s+([0-9.eE+-]+)", d_s)]
-                    if len(pts) >= 5 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 1e-6:
-                        pts = pts[:-1]
-                    if len(pts) != 4:
-                        continue
-                    xs_d, ys_d = [p[0] for p in pts], [p[1] for p in pts]
-                    w_d, h_d = max(xs_d) - min(xs_d), max(ys_d) - min(ys_d)
-                    if w_d <= 0.8 or h_d <= 0.8:
-                        continue
-                    mx_d, my_d = 0.5 * (max(xs_d) + min(xs_d)), 0.5 * (max(ys_d) + min(ys_d))
-                    nv_d = sum(1 for x, y in pts if abs(x - mx_d) < 0.15 * w_d and abs(y - my_d) > 0.35 * h_d)
-                    nh_d = sum(1 for x, y in pts if abs(y - my_d) < 0.15 * h_d and abs(x - mx_d) > 0.35 * w_d)
-                    if nv_d == 2 and nh_d == 2:
-                        ar_f = w_d / h_d
-                        if ar_f > 1.15 or ar_f < 0.87:
-                            hits.append({
-                                "rule_code": "LEGEND_DIAMOND_ASPECT_PARITY",
-                                "severity": "HIGH",
-                                "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
-                                "line": 1,
-                                "file": fname,
-                                "legend_id": lgid,
-                                "aspect_ratio": round(ar_f, 3),
-                                "width_pt": round(w_d, 3),
-                                "height_pt": round(h_d, 3),
-                                "detail": (
-                                    f"{lgid} diamond patch has distorted aspect ratio "
-                                    f"W/H={ar_f:.3f} (W={w_d:.2f} pt, H={h_d:.2f} pt; allowed [0.87, 1.15])."
-                                ),
-                            })
+                d_s = ch.get("d") or ""
+                if "C" in d_s or "c" in d_s:
+                    continue
+                pts = _parse_svg_poly_pts(d_s)
+                if len(pts) >= 5 and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 1e-6:
+                    pts = pts[:-1]
+                if len(pts) != 4:
+                    continue
+                xs_d, ys_d = [p[0] for p in pts], [p[1] for p in pts]
+                w_d, h_d = max(xs_d) - min(xs_d), max(ys_d) - min(ys_d)
+                if w_d <= 0.8 or h_d <= 0.8:
+                    continue
+                mx_d, my_d = 0.5 * (max(xs_d) + min(xs_d)), 0.5 * (max(ys_d) + min(ys_d))
+                nv_d = sum(1 for x, y in pts if abs(x - mx_d) < 0.15 * w_d and abs(y - my_d) > 0.35 * h_d)
+                nh_d = sum(1 for x, y in pts if abs(y - my_d) < 0.15 * h_d and abs(x - mx_d) > 0.35 * w_d)
+                if nv_d == 2 and nh_d == 2:
+                    ar_f = w_d / h_d
+                    if ar_f > 1.15 or ar_f < 0.87:
+                        hits.append({
+                            "rule_code": "LEGEND_DIAMOND_ASPECT_PARITY",
+                            "severity": "HIGH",
+                            "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                            "line": 1,
+                            "file": fname,
+                            "axes_index": own_ax,
+                            "legend_id": lgid,
+                            "aspect_ratio": round(ar_f, 3),
+                            "width_pt": round(w_d, 3),
+                            "height_pt": round(h_d, 3),
+                            "detail": (
+                                f"{lgid} diamond patch has distorted aspect ratio "
+                                f"W/H={ar_f:.3f} (W={w_d:.2f} pt, H={h_d:.2f} pt; allowed [0.87, 1.15])."
+                            ),
+                        })
     return hits

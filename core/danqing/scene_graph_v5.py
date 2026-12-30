@@ -302,6 +302,26 @@ def _extract_marker_from_path_collection(coll: Any) -> str:
         n_v = len(verts)
         if n_v >= 12:
             return "o"
+        if n_v == 11:
+            # 5-pointed star ('*'): 10 alternating outer/inner vertices + closing vertex
+            pts10 = verts[:10]
+            cx_s, cy_s = float(pts10[:, 0].mean()), float(pts10[:, 1].mean())
+            rs = np.hypot(pts10[:, 0] - cx_s, pts10[:, 1] - cy_s)
+            r_max = float(rs.max())
+            r_min = float(rs.min())
+            if r_max > 1e-9 and r_min / r_max < 0.65:
+                even_m = float(rs[0::2].mean())
+                odd_m = float(rs[1::2].mean())
+                if min(even_m, odd_m) / max(even_m, odd_m, 1e-9) < 0.65:
+                    return "*"
+            return "o"
+        if n_v == 7:
+            # Regular hexagon ('h'/'H'): 6 roughly equal radii + closing vertex
+            pts6 = verts[:6]
+            cx_h, cy_h = float(pts6[:, 0].mean()), float(pts6[:, 1].mean())
+            rh = np.hypot(pts6[:, 0] - cx_h, pts6[:, 1] - cy_h)
+            if float(rh.max()) > 1e-9 and float(rh.min()) / float(rh.max()) > 0.85:
+                return "h"
         if n_v == 5:
             # Distinguish rotated diamond ('D'/'d') from axis-aligned square ('s')
             xs = verts[:4, 0]

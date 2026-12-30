@@ -4835,6 +4835,26 @@ def _verify_single_png_manifest_worker(args_tuple: tuple[str, bool]) -> dict[str
                 }
             )
             return {"png_name": png.name, "png_ok": False, "findings": out_findings, "row_hash": "", "cutpoints": [], "child_paths": [], "self_canvas": None}
+        # v5.8.0 (V4 P2-1): Verify canonical manifest_sha256 (excluding manifest_sha256 & manifest_path)
+        _st_msha = str(mdata.get("manifest_sha256") or "").strip().lower()
+        _clean_mdata = {k: v for k, v in mdata.items() if k not in ("manifest_sha256", "manifest_path")}
+        _calc_msha = hashlib.sha256(
+            json.dumps(_clean_mdata, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        ).hexdigest()
+        if len(_st_msha) != 64 or _calc_msha != _st_msha:
+            png_ok = False
+            out_findings.append(
+                {
+                    "rule_code": "CANVAS_MANIFEST_SHA_MISMATCH",
+                    "severity": "CRITICAL",
+                    "line": 1,
+                    "file": m_path.name,
+                    "detail": (
+                        f"Canvas manifest '{m_path.name}' manifest_sha256 missing or tampered: "
+                        f"stored={_st_msha[:12] or 'MISSING'} computed={_calc_msha[:12]}."
+                    ),
+                }
+            )
         expected_sha = cm_obj.output_sha256
         if expected_sha and actual_png_sha != expected_sha:
             png_ok = False
@@ -5278,9 +5298,15 @@ def audit_visual_bundle(
                 try:
                     _cobj = json.loads(_cj.read_text(encoding="utf-8"))
                     if isinstance(_cobj, dict):
-                        _tw = _cobj.get("target_width_in")
-                        if isinstance(_tw, (int, float)) and not isinstance(_tw, bool) and math.isfinite(float(_tw)) and float(_tw) > 0:
-                            _inferred_widths.append(float(_tw))
+                        _st_iw = str(_cobj.get("manifest_sha256") or "").strip().lower()
+                        _clean_iw = {k: v for k, v in _cobj.items() if k not in ("manifest_sha256", "manifest_path")}
+                        _calc_iw = hashlib.sha256(
+                            json.dumps(_clean_iw, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+                        ).hexdigest()
+                        if len(_st_iw) == 64 and _calc_iw == _st_iw:
+                            _tw = _cobj.get("target_width_in")
+                            if isinstance(_tw, (int, float)) and not isinstance(_tw, bool) and math.isfinite(float(_tw)) and float(_tw) > 0:
+                                _inferred_widths.append(float(_tw))
                 except (OSError, json.JSONDecodeError, ValueError):
                     continue
 
@@ -5816,7 +5842,7 @@ def audit_visual_bundle(
         "passed": passed,
         "target_width_in": float(eff_target_width),
         "scripts_audited": script_reports,
-        "images_audited": [Path(i).name for i in images] if images else [str(p) for p in _discovered_dir_pngs],
+        "images_audited": [str(Path(i).expanduser().resolve()) for i in images] if images else [str(p) for p in _discovered_dir_pngs],
         "microscopy_luminance": lum_report,
         "raster_margin_checks": margin_reports,
         "danqing_recipe_whitelist": recipe_wl,
