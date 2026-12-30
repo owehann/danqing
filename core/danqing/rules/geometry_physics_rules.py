@@ -1125,8 +1125,10 @@ def check_transition_arrow_inverted_or_collapsed(scene: Mapping[str, Any]) -> Li
                 continue
             if str(ar.get("role") or "") != "transition_arrow" and not str(ar.get("gid") or "").startswith("dq:transition_arrow"):
                 continue
-            if bool(ar.get("shaft_inverted_or_collapsed")):
-                hits.append({
+            if bool(ar.get("shaft_inverted_or_collapsed")) or bool(ar.get("shaft_check_error")):
+                err_txt = str(ar.get("shaft_check_error") or "").strip()
+                err_clause = f", shaft_check_error={err_txt!r}" if err_txt else ""
+                hit_obj: Dict[str, Any] = {
                     "rule_code": "TRANSITION_ARROW_INVERTED_OR_COLLAPSED",
                     "severity": "HIGH",
                     "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
@@ -1137,9 +1139,12 @@ def check_transition_arrow_inverted_or_collapsed(scene: Mapping[str, Any]) -> Li
                     "rendered_length_pt": ar.get("rendered_length_pt"),
                     "detail": (
                         f"Axes[{ax_idx}] transition arrow[{a_i}] shaft collapsed or inverted "
-                        f"(rendered_length_pt={ar.get('rendered_length_pt')})."
+                        f"(rendered_length_pt={ar.get('rendered_length_pt')}{err_clause})."
                     ),
-                })
+                }
+                if err_txt:
+                    hit_obj["shaft_check_error"] = err_txt
+                hits.append(hit_obj)
     return hits
 
 

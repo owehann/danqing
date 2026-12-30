@@ -62,7 +62,7 @@ def test_primitives_v6_real_mpl_scene_graph_and_zero_occlusion() -> None:
     codes = {f["rule_code"] for f in findings}
     assert "ARROW_MASKS_CI_WHISKER_BOUND" not in codes
     assert "COLLINEAR_WHISKER_CONTINUATION_INFLATES_CI" not in codes
-    assert danqing.__version__ == "6.2.0"
+    assert danqing.__version__ == "6.2.1"
     plt.close(fig)
 
 

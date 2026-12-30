@@ -129,6 +129,8 @@ def draw_ci_whisker(
     capthick_f = _require_finite(capthick, "capthick")
     lw_f = _require_finite(lw, "lw")
     ms_f = _require_finite(markersize, "markersize")
+    mew_f = _require_finite(mew, "mew")
+    zorder_f = _require_finite(zorder, "zorder")
     if orient == "h":
         _check_log_axis_pos(ax, lo_f, pos_f, "draw_ci_whisker")
         _check_log_axis_pos(ax, est_f, pos_f, "draw_ci_whisker")
@@ -157,8 +159,8 @@ def draw_ci_whisker(
         markersize=ms_f,
         markerfacecolor=color if mfc is None else mfc,
         markeredgecolor=color if mec is None else mec,
-        markeredgewidth=float(mew),
-        zorder=float(zorder),
+        markeredgewidth=mew_f,
+        zorder=zorder_f,
         label=label,
     )
     if orient == "h":
@@ -215,7 +217,7 @@ class _AdaptiveTransitionArrow(mpatches.FancyArrowPatch):
         if not math.isfinite(dist_pt) or dist_pt <= 0.0:
             self.shrinkA = 0.0
             self.shrinkB = 0.0
-            self._mutation_scale = 0.0
+            self.set_mutation_scale(0.0)
             return 0.0
         # Guarantee shrinkA + shrinkB <= 0.44 * dist_pt (< 0.50 * dist_pt), leaving >= 56% forward shaft.
         eff_a = min(self._base_shrink_a, max(0.4, 0.22 * dist_pt))

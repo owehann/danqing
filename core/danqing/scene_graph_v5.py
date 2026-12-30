@@ -11,6 +11,7 @@ import json
 import math
 from pathlib import Path
 import re
+import sys
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
 
 import numpy as np
@@ -1608,12 +1609,14 @@ def extract_scene_graph_v1(
                                 u_norm = math.hypot(ux, uy)
                                 r_norm = math.hypot(rx, ry)
                                 cos_val = (dot / (u_norm * r_norm)) if (u_norm > 1e-9 and r_norm > 1e-9) else -1.0
-                                # Also verify no intermediate Bezier reversal (e.g. dv[0]->dv[1] vs dv[1]->dv[-1])
+                                # Verify no intermediate Bezier segment reversal across all consecutive segments
                                 sub_inverted = False
-                                if len(dv) >= 3:
-                                    s1x, s1y = float(dv[1][0]) - float(dv[0][0]), float(dv[1][1]) - float(dv[0][1])
-                                    if (ux * s1x + uy * s1y) < -1e-6:
+                                for k in range(len(dv) - 1):
+                                    skx = float(dv[k + 1][0]) - float(dv[k][0])
+                                    sky = float(dv[k + 1][1]) - float(dv[k][1])
+                                    if (ux * skx + uy * sky) < -1e-6:
                                         sub_inverted = True
+                                        break
                                 ar_entry["rendered_length_pt"] = round(r_len_pt, 3)
                                 ar_entry["shaft_cos"] = round(cos_val, 4)
                                 ar_entry["shaft_inverted_or_collapsed"] = bool(
@@ -1621,13 +1624,15 @@ def extract_scene_graph_v1(
                                 )
                             else:
                                 ar_entry["shaft_check_error"] = "EMPTY_DISPLAY_PATH"
-                                ar_entry["shaft_inverted_or_collapsed"] = bool(shrink_exceeds)
+                                ar_entry["shaft_inverted_or_collapsed"] = True
                         except (AttributeError, TypeError, ValueError, RuntimeError) as exc_ar:
                             ar_entry["shaft_check_error"] = str(exc_ar)
-                            ar_entry["shaft_inverted_or_collapsed"] = bool(shrink_exceeds)
+                            ar_entry["shaft_inverted_or_collapsed"] = True
                     arrows.append(ar_entry)
-                except (RuntimeError, ValueError, TypeError, IndexError):
-                    pass
+                except (RuntimeError, ValueError, TypeError, IndexError) as exc_outer_ar:
+                    sys.stderr.write(
+                        f"[danqing.scene_graph_v5] arrow extraction failed (gid={p_gid!r}): {exc_outer_ar}\n"
+                    )
             elif isinstance(p, (FancyBboxPatch, Rectangle, Polygon)):
                 try:
                     pbb = p.get_window_extent(renderer=renderer)
