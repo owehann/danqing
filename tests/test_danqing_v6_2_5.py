@@ -15,7 +15,7 @@ from danqing.scene_graph_v5 import extract_scene_graph_v1
 
 
 def test_v625_version_and_annotation_text_bbox_isfinite(monkeypatch: pytest.MonkeyPatch) -> None:
-    assert danqing.__version__ == "6.2.6"
+    assert danqing.__version__ == "6.2.7"
     fig, ax = plt.subplots(figsize=(3.2, 2.2), dpi=36.0)  # px_to_pt = 2.0
     ax.set_xlim(0.0, 10.0)
     ax.set_ylim(0.0, 10.0)
