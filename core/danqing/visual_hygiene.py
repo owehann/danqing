@@ -29,6 +29,7 @@ import math
 import os
 import re
 import statistics
+import sys
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -5398,6 +5399,8 @@ def audit_visual_bundle(
                     continue
                 try:
                     _cobj = json.loads(_cj.read_text(encoding="utf-8"))
+                    if not isinstance(_cobj, dict):
+                        raise ValueError(f"expected JSON object, got {type(_cobj).__name__}")
                     if isinstance(_cobj, dict):
                         _st_iw = str(_cobj.get("manifest_sha256") or "").strip().lower()
                         _clean_iw = {k: v for k, v in _cobj.items() if k not in ("manifest_sha256", "manifest_path")}
@@ -5463,8 +5466,16 @@ def audit_visual_bundle(
                     raw_scope = eb_obj.get("allowed_claim_scope") or dc_obj.get("allowed_claim_scope")
                     if raw_scope:
                         allowed_scope = str(raw_scope).strip()
-            except (OSError, json.JSONDecodeError, ValueError):
-                pass
+            except (OSError, json.JSONDecodeError, ValueError) as exc_eb:
+                sys.stderr.write(f"[danqing.visual_hygiene] unreadable evidence_bundle '{eb_p}': {exc_eb}\n")
+                all_findings.append({
+                    "rule_code": "UNREADABLE_EVIDENCE_BUNDLE",
+                    "severity": "WARNING",
+                    "evidence_tier": "TIER2_CONTEXTUAL_CANDIDATE_FOR_PRO_SEAT",
+                    "line": 1,
+                    "file": eb_p.name,
+                    "detail": f"Could not read evidence_bundle '{eb_p}': {exc_eb}",
+                })
 
     def _audit_one_script(sp: str | Path) -> dict[str, Any]:
         if Path(sp).suffix.lower() == ".r":
@@ -5728,6 +5739,17 @@ def audit_visual_bundle(
                     })
                 continue
             if not isinstance(cj_data, dict):
+                _rcj3d = cj_p.resolve()
+                if _rcj3d not in _corrupt_canvas_seen:
+                    _corrupt_canvas_seen.add(_rcj3d)
+                    all_findings.append({
+                        "rule_code": "CORRUPT_CANVAS_SIDECAR",
+                        "severity": "CRITICAL",
+                        "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                        "line": 1,
+                        "file": cj_p.name,
+                        "detail": f"Canvas sidecar '{cj_p.name}' must be a JSON object, got {type(cj_data).__name__}.",
+                    })
                 continue
             ll_segs = cj_data.get("leader_line_segments") or []
             if ll_segs:
@@ -5842,6 +5864,17 @@ def audit_visual_bundle(
                     })
                 continue
             if not isinstance(cj_data_w, dict):
+                _rcj4d = cj_p.resolve()
+                if _rcj4d not in _corrupt_canvas_seen:
+                    _corrupt_canvas_seen.add(_rcj4d)
+                    all_findings.append({
+                        "rule_code": "CORRUPT_CANVAS_SIDECAR",
+                        "severity": "CRITICAL",
+                        "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                        "line": 1,
+                        "file": cj_p.name,
+                        "detail": f"Canvas sidecar '{cj_p.name}' must be a JSON object, got {type(cj_data_w).__name__}.",
+                    })
                 continue
             entries_w = cj_data_w.get("text_entries") or cj_data_w.get("canvas_strings") or []
             fig_h_in = cj_data_w.get("fig_height_in")

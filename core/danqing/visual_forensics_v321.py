@@ -6,6 +6,7 @@ import csv
 import math
 import os
 import re
+import sys
 from pathlib import Path
 from typing import Any, Sequence
 
@@ -2071,7 +2072,8 @@ def audit_cross_script_cutpoint_switches(scripts: Sequence[str | Path]) -> list[
             continue
         try:
             src = p.read_text(encoding="utf-8", errors="replace")
-        except OSError:
+        except OSError as exc_p:
+            sys.stderr.write(f"[danqing.visual_forensics_v321] unreadable script '{p}': {exc_p}\n")
             continue
         if "# CROSS_PANEL_CUTPOINT_DISCLOSED:" in src:
             continue

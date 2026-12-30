@@ -177,6 +177,72 @@ def draw_ci_whisker(
     return {"container": container, "marker": data_line, "caps": list(cap_lines), "bars": list(bar_colls)}
 
 
+class _AdaptiveTransitionArrow(mpatches.FancyArrowPatch):
+    """FancyArrowPatch that recomputes shrinkA/shrinkB/mutation_scale at draw time from post-layout coordinates."""
+
+    def __init__(
+        self,
+        posA: Tuple[float, float],
+        posB: Tuple[float, float],
+        *,
+        base_shrink_a: float = 4.2,
+        base_shrink_b: float = 4.2,
+        base_mutation_scale: float = 8.0,
+        **kwargs: Any,
+    ) -> None:
+        self._base_shrink_a = float(base_shrink_a)
+        self._base_shrink_b = float(base_shrink_b)
+        self._base_mutation_scale = float(base_mutation_scale)
+        kwargs.setdefault("arrowstyle", "-|>,head_length=0.45,head_width=0.28")
+        kwargs["shrinkA"] = self._base_shrink_a
+        kwargs["shrinkB"] = self._base_shrink_b
+        kwargs["mutation_scale"] = self._base_mutation_scale
+        super().__init__(posA, posB, **kwargs)
+
+    def _recompute_adaptive_geometry(self) -> float:
+        ax = self.axes
+        fig = self.figure
+        if ax is None or fig is None or self._posA_posB is None:
+            return 12.0
+        pA, pB = self._posA_posB
+        try:
+            d0 = ax.transData.transform(pA)
+            d1 = ax.transData.transform(pB)
+            dpi = float(fig.dpi or 72.0)
+            dist_pt = math.hypot(float(d1[0]) - float(d0[0]), float(d1[1]) - float(d0[1])) * (72.0 / max(dpi, 1.0))
+        except (AttributeError, TypeError, ValueError, RuntimeError):
+            return 12.0
+        if not math.isfinite(dist_pt) or dist_pt <= 0.0:
+            self.shrinkA = 0.0
+            self.shrinkB = 0.0
+            self._mutation_scale = 0.0
+            return 0.0
+        # Guarantee shrinkA + shrinkB <= 0.44 * dist_pt (< 0.50 * dist_pt), leaving >= 56% forward shaft.
+        eff_a = min(self._base_shrink_a, max(0.4, 0.22 * dist_pt))
+        eff_b = min(self._base_shrink_b, max(0.4, 0.22 * dist_pt))
+        if eff_a + eff_b > 0.44 * dist_pt:
+            cap = 0.22 * dist_pt
+            eff_a = min(eff_a, cap)
+            eff_b = min(eff_b, cap)
+        self.shrinkA = eff_a
+        self.shrinkB = eff_b
+        ms_val = min(self._base_mutation_scale, max(3.5, 0.45 * dist_pt))
+        # Ensure arrowhead length (0.45 * mutation_scale) never exceeds remaining shaft length.
+        rem_shaft = max(0.0, dist_pt - (eff_a + eff_b))
+        if 0.45 * ms_val > 0.70 * rem_shaft and rem_shaft > 0.0:
+            ms_val = max(1.0, (0.70 * rem_shaft) / 0.45)
+        self.set_mutation_scale(ms_val)
+        return dist_pt
+
+    def _get_path_in_displaycoord(self):  # type: ignore[override]
+        self._recompute_adaptive_geometry()
+        return super()._get_path_in_displaycoord()
+
+    def draw(self, renderer: Any) -> None:
+        self._recompute_adaptive_geometry()
+        super().draw(renderer)
+
+
 def draw_paired_transition(
     ax: Any,
     y_center: float,
@@ -219,7 +285,7 @@ def draw_paired_transition(
         to_ci = (_require_finite(to_ci[0], "to_ci[0]"), _require_finite(to_ci[1], "to_ci[1]"))
 
     base_marker_z = 4.0
-    base_arrow_z = max(float(kwargs.pop("zorder", base_marker_z + 2.0)), base_marker_z + 1.5)
+    base_arrow_z = max(_require_finite(kwargs.pop("zorder", base_marker_z + 2.0), "zorder"), base_marker_z + 1.5)
 
     if from_ci is not None:
         from_art = draw_ci_whisker(
@@ -273,22 +339,20 @@ def draw_paired_transition(
         _stamp_artist(ln_t, GID_CI_WHISKER, "whisker", claim_id)
         to_art = {"marker": ln_t, "caps": [], "bars": []}
 
-    # Adapt shrinkA/shrinkB to actual segment length so shrinkA + shrinkB never exceeds dist_pt (zero shaft inversion!)
+    # Post-layout adaptive FancyArrowPatch recomputes shrinkA/shrinkB/mutation_scale at draw time
+    # so even if set_xlim()/set_xscale() runs AFTER draw_paired_transition(), shrinkA+shrinkB < 0.50*dist_pt.
     dist_pt = _data_dist_pt(ax, (xf, y_from), (xt, y_to))
-    eff_shrink = min(4.2, max(0.5, 0.25 * dist_pt)) if dist_pt > 2.0 else max(0.0, 0.2 * dist_pt)
-    head_len = min(3.6, max(1.8, 0.35 * dist_pt)) if dist_pt > 2.0 else 1.8
-    head_wid = min(2.2, max(1.2, 0.22 * dist_pt)) if dist_pt > 2.0 else 1.2
+    eff_shrink = min(4.2, 0.22 * dist_pt) if dist_pt > 0.0 else 0.0
 
     arrow_kwargs: Dict[str, Any] = dict(kwargs)
-    arrow_patch = mpatches.FancyArrowPatch(
+    arrow_patch = _AdaptiveTransitionArrow(
         (xf, y_from),
         (xt, y_to),
-        arrowstyle=f"-|>,head_length={head_len:.2f},head_width={head_wid:.2f}",
+        base_shrink_a=4.2,
+        base_shrink_b=4.2,
+        base_mutation_scale=8.0,
         color=arrow_color,
         linewidth=_require_finite(arrow_lw, "arrow_lw"),
-        shrinkA=eff_shrink,
-        shrinkB=eff_shrink,
-        mutation_scale=1.0,
         zorder=base_arrow_z,
         **arrow_kwargs,
     )

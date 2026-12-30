@@ -1622,7 +1622,8 @@ def check_text_halo_whisker_occlusion(scene: Mapping[str, Any]) -> List[Dict[str
     fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
     for ax in scene.get("axes") or []:
         ax_idx = int(ax.get("axes_index") or 0)
-        whiskers = [w for w in (ax.get("whisker_segments_pt") or []) if _is_active_whisker_seg(w)]
+        eb_spans = _collect_errorbar_spans(ax)
+        whiskers = [w for w in (ax.get("whisker_segments_pt") or []) if _is_active_whisker_seg(w, eb_spans)]
         if not whiskers:
             continue
         for tn in ax.get("text_nodes") or []:
@@ -1735,6 +1736,7 @@ def check_text_or_halo_refline_or_whisker_occlusion(scene: Mapping[str, Any]) ->
     fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
     for ax in scene.get("axes") or []:
         ax_idx = int(ax.get("axes_index") or 0)
+        eb_spans = _collect_errorbar_spans(ax)
         whiskers = list(ax.get("whisker_segments_pt") or [])
         ref_lines = list(ax.get("ref_lines_pt") or [])
         if not (whiskers or ref_lines):
@@ -1780,7 +1782,7 @@ def check_text_or_halo_refline_or_whisker_occlusion(scene: Mapping[str, Any]) ->
                             break
                 # (a2) Halo slicing dashed/dotted CI whiskers (solid already covered by TEXT_HALO_WHISKER_OCCLUSION, also catch here)
                 for ws in whiskers:
-                    if not _is_active_whisker_seg(ws):
+                    if not _is_active_whisker_seg(ws, eb_spans):
                         continue
                     ls_w = str(ws.get("linestyle") or "-")
                     if matched_ref and ls_w == "-":
@@ -1810,7 +1812,7 @@ def check_text_or_halo_refline_or_whisker_occlusion(scene: Mapping[str, Any]) ->
                 if _hex_lum01(t_col) > 0.55:
                     continue
                 for ws in whiskers:
-                    if not _is_active_whisker_seg(ws):
+                    if not _is_active_whisker_seg(ws, eb_spans):
                         continue
                     if float(ws.get("alpha", 1.0)) <= 0.15:
                         continue
@@ -2519,9 +2521,10 @@ def check_ci_whisker_buried_under_marker(scene: Mapping[str, Any]) -> List[Dict[
             p for p in (ax.get("plotted_points") or [])
             if not p.get("from_curve") and isinstance(p.get("r_pt"), (int, float)) and float(p["r_pt"]) > 0.2
         ]
+        eb_spans = _collect_errorbar_spans(ax)
         h_ws = [
             w for w in (ax.get("whisker_segments_pt") or [])
-            if _is_active_whisker_seg(w)
+            if _is_active_whisker_seg(w, eb_spans)
             and str(w.get("orientation") or "") == "h"
             and isinstance(w.get("p0_pt"), (list, tuple)) and len(w["p0_pt"]) == 2
             and isinstance(w.get("p1_pt"), (list, tuple)) and len(w["p1_pt"]) == 2
@@ -3327,9 +3330,10 @@ def check_marker_occludes_adjacent_ci_whisker(scene: Mapping[str, Any]) -> List[
         pts_raw = list(ax.get("plotted_points") or [])
         if not whiskers_raw or not pts_raw:
             continue
+        eb_spans = _collect_errorbar_spans(ax)
         whiskers = []
         for w_i, ws in enumerate(whiskers_raw):
-            if not _is_active_whisker_seg(ws):
+            if not _is_active_whisker_seg(ws, eb_spans):
                 continue
             p0, p1 = ws.get("p0_pt"), ws.get("p1_pt")
             if not (isinstance(p0, (list, tuple)) and isinstance(p1, (list, tuple)) and len(p0) == 2 and len(p1) == 2):
@@ -3684,7 +3688,8 @@ def check_leader_crosses_whisker_shaft(scene: Mapping[str, Any]) -> List[Dict[st
     fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
     for i, ax in enumerate(scene.get("axes") or []):
         ax_idx = int(ax.get("axes_index") if ax.get("axes_index") is not None else i)
-        whiskers = [w for w in (ax.get("whisker_segments_pt") or []) if _is_active_whisker_seg(w)]
+        eb_spans = _collect_errorbar_spans(ax)
+        whiskers = [w for w in (ax.get("whisker_segments_pt") or []) if _is_active_whisker_seg(w, eb_spans)]
         raw_ldrs = list(ax.get("leader_line_segments") or [])
         if not whiskers or not raw_ldrs:
             continue
