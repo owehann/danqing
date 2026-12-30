@@ -15,7 +15,7 @@ from danqing.scene_graph_v5 import extract_scene_graph_v1
 
 
 def test_v624_p2_4_linewidth_alias_and_unconditional_markersize() -> None:
-    assert danqing.__version__ == "6.2.4"
+    assert danqing.__version__ == "6.2.5"
     fig, ax = plt.subplots(figsize=(3.0, 2.0), dpi=100)
 
     # arrowprops['linewidth'] <= 0 rejected in draw_callout_leader

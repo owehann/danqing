@@ -2563,12 +2563,15 @@ def extract_scene_graph_v1(
                     )
                     try:
                         tx_bb_a = tx.get_window_extent(renderer=renderer)
-                        tx_bb_pt_a = [
-                            round(float(tx_bb_a.x0) * px_to_pt, 2),
-                            round(float(tx_bb_a.y0) * px_to_pt, 2),
-                            round(float(tx_bb_a.x1) * px_to_pt, 2),
-                            round(float(tx_bb_a.y1) * px_to_pt, 2),
-                        ]
+                        tx_bb_raw = (
+                            float(tx_bb_a.x0) * px_to_pt,
+                            float(tx_bb_a.y0) * px_to_pt,
+                            float(tx_bb_a.x1) * px_to_pt,
+                            float(tx_bb_a.y1) * px_to_pt,
+                        )
+                        if not all(math.isfinite(v) for v in tx_bb_raw):
+                            raise ValueError("NON_FINITE_COORDS")
+                        tx_bb_pt_a = [round(v, 2) for v in tx_bb_raw]
                         annotation_arrows_pt.append({
                             "text": str(tx.get_text() or "").strip()[:60],
                             "tail_pt": sp_pt_a,
