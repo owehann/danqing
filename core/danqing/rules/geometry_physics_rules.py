@@ -287,25 +287,29 @@ def check_cross_panel_text_or_spine_intrusion(scene: Mapping[str, Any]) -> List[
     "DATA_MARKER_COLLISION_OR_OCCLUSION",
     tier="TIER1_HARD_BLOCK_PROVEN",
     stage="scene_graph",
-    description="O(N) spatial-grid check flagging overlapping markers (incl. unlabeled paired dumbbells / strips) when dist < 0.70*(r1+r2).",
+    description="O(N) spatial-grid check flagging overlapping labeled, categorical/paired/dumbbell/forest, or small-summary markers when dist < 0.70*(r1+r2), excluding dense unlabeled 2D continuous scatter clouds.",
 )
 def check_data_marker_collision(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
     hits: List[Dict[str, Any]] = []
     fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    cat_archetypes = {"horizontal_forest_or_lollipop", "bar_or_grouped_bar", "box_violin_strip"}
     for ax in scene.get("axes") or []:
-        if str(ax.get("chart_archetype") or "") == "umap_or_embedding":
+        arch = str(ax.get("chart_archetype") or "")
+        if arch == "umap_or_embedding":
             continue
         ax_idx = int(ax.get("axes_index") or 0)
         pts = [p for p in (ax.get("plotted_points") or []) if float(p.get("r_pt") or 0.0) > 0.2]
         if len(pts) < 2:
             continue
-        # Skip massive dense scatter clouds (>80 markers) with intentional overplotting;
-        # still audit ALL small/medium dot strips, paired dumbbells, and labeled points!
+        n_pts = len(pts)
+        is_cat_arch = arch in cat_archetypes
+        is_small_summary = n_pts <= 15
         has_any_lbl = any(
             str(p.get("label") or "").strip() and not str(p.get("label") or "").strip().startswith("_")
             for p in pts
         )
-        if len(pts) > 80 and not has_any_lbl:
+        # Fast-skip large unlabeled continuous / strip clouds (>25 markers) outside categorical archetypes
+        if n_pts > 25 and not has_any_lbl and not is_cat_arch:
             continue
         max_r = max(float(p.get("r_pt") or 0.5) for p in pts)
         cell_sz = max(2.0 * max_r, 1.0)
@@ -318,14 +322,30 @@ def check_data_marker_collision(scene: Mapping[str, Any]) -> List[Dict[str, Any]
                 for dy in (-1, 0, 1):
                     for j in grid.get((gx + dx, gy + dy), ()):
                         p2 = pts[j]
-                        l1 = str(p1.get("label") or "").strip()
-                        l2 = str(p2.get("label") or "").strip()
+                        l1_raw = str(p1.get("label") or "").strip()
+                        l2_raw = str(p2.get("label") or "").strip()
+                        l1 = "" if l1_raw.startswith("_") else l1_raw
+                        l2 = "" if l2_raw.startswith("_") else l2_raw
                         if l1 and l2 and l1 == l2:
                             continue
-                        # Avoid double-reporting identical same-series scatter points without distinct labels
-                        if (not l1 and not l2) and str(p1.get("style_key") or "") == str(p2.get("style_key") or "") and len(pts) > 25:
-                            continue
+                        pair_labeled = bool(l1 or l2)
                         x2, y2, r2 = float(p2["x_pt"]), float(p2["y_pt"]), float(p2.get("r_pt") or 0.0)
+                        dx_pt = abs(x1 - x2)
+                        dy_pt = abs(y1 - y2)
+                        # Exclude dense unlabeled 2D continuous scatter clouds
+                        if (
+                            arch == "scatter_or_contour"
+                            and n_pts >= 16
+                            and not pair_labeled
+                            and dx_pt > 0.2
+                            and dy_pt > 0.2
+                        ):
+                            continue
+                        # Keep labeled markers, categorical/paired/forest/strip archetypes,
+                        # small summary sets (<=15), or shared x/y row/column pairs (<=25 pts).
+                        shared_row_or_col = n_pts <= 25 and (dx_pt <= 1.0 or dy_pt <= 1.0)
+                        if not (pair_labeled or is_cat_arch or is_small_summary or shared_row_or_col):
+                            continue
                         dist = math.hypot(x1 - x2, y1 - y2)
                         # Connected line series sharing an identical baseline/origin vertex (e.g. t=0 curves)
                         if (
@@ -485,7 +505,9 @@ def check_subpanel_x_or_edge_alignment_drift(scene: Mapping[str, Any]) -> List[D
                                     ),
                                 })
 
-            # Case B: Side-by-side main panels with top or bottom edge misalignment (> 1.5 pt, NO >25 pt blind skip!)
+            # Case B: Side-by-side main panels with top or bottom edge misalignment (> 1.5 pt).
+            # For intentional multi-row splits (abs(h1 - h2) > 25 pt, e.g. 1 tall left vs 2 stacked right),
+            # compare ONLY edges intended to align (1.5 pt < diff <= 25.0 pt).
             if (
                 float(a.get("axes_area_frac") or 0.0) >= 0.08
                 and float(b.get("axes_area_frac") or 0.0) >= 0.08
@@ -493,7 +515,10 @@ def check_subpanel_x_or_edge_alignment_drift(scene: Mapping[str, Any]) -> List[D
             ):
                 top_diff = abs(float(abb[3]) - float(bbb[3]))
                 bot_diff = abs(float(abb[1]) - float(bbb[1]))
-                if top_diff > SUBPANEL_ALIGN_TOL_PT:
+                is_multi_row_split = abs(ah - bh) > 25.0
+                top_intended = (not is_multi_row_split) or (top_diff <= 25.0)
+                bot_intended = (not is_multi_row_split) or (bot_diff <= 25.0)
+                if top_intended and top_diff > SUBPANEL_ALIGN_TOL_PT:
                     hits.append({
                         "rule_code": "SUBPANEL_X_OR_EDGE_ALIGNMENT_DRIFT",
                         "severity": "HIGH",
@@ -508,7 +533,7 @@ def check_subpanel_x_or_edge_alignment_drift(scene: Mapping[str, Any]) -> List[D
                             f"by {top_diff:.2f} pt (>{SUBPANEL_ALIGN_TOL_PT:.1f} pt)."
                         ),
                     })
-                elif bot_diff > SUBPANEL_ALIGN_TOL_PT:
+                elif bot_intended and bot_diff > SUBPANEL_ALIGN_TOL_PT:
                     hits.append({
                         "rule_code": "SUBPANEL_X_OR_EDGE_ALIGNMENT_DRIFT",
                         "severity": "HIGH",

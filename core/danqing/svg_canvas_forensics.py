@@ -553,8 +553,30 @@ def audit_svg_invisible_same_color_hatch(svg_path: str | Path) -> list[dict[str,
     return hits
 
 
+_ELBOW_EXCLUDED_COLORS = frozenset({
+    "#000000", "#0f172a", "#1e293b", "#334155", "#475569", "#64748b",
+    "#94a3b8", "#cbd5e1", "#e2e8f0", "#e8edf2", "#f1f5f9", "#d1d5db", "#ffffff",
+})
+_TICK_OR_SPINE_GROUP_RE = re.compile(r"^(?:[xy]tick(?:_\d+)?|spines?|gridlines?|matplotlib\.axis_\d+)$", re.IGNORECASE)
+
+
+def _is_elbow_spine_or_grid_color(norm_col: str) -> bool:
+    if not norm_col or norm_col in _ELBOW_EXCLUDED_COLORS:
+        return True
+    if len(norm_col) == 7 and norm_col.startswith("#"):
+        try:
+            r = int(norm_col[1:3], 16) / 255.0
+            g = int(norm_col[3:5], 16) / 255.0
+            b = int(norm_col[5:7], 16) / 255.0
+            if min(r, g, b) >= 0.72 and (max(r, g, b) - min(r, g, b)) <= 0.08:
+                return True
+        except ValueError:
+            return False
+    return False
+
+
 def audit_svg_elbow_corner_discontinuity(svg_path: str | Path) -> list[dict[str, Any]]:
-    """Detect orthogonal SVG <path>/<line> elbow corners separated by a 1.0–4.0 pt disconnect gap."""
+    """Detect matching-color non-spine/non-grid orthogonal SVG schematic elbow corners separated by a 1.0–4.0 pt gap."""
     import math as _math
 
     p = Path(svg_path)
@@ -578,48 +600,57 @@ def audit_svg_elbow_corner_discontinuity(svg_path: str | Path) -> list[dict[str,
         except ValueError:
             user_to_pt = 1.0
 
-    segs: list[tuple[tuple[float, float], tuple[float, float]]] = []
-    # 1. Explicit <line> elements
-    for elem in root.iter():
-        tag = _strip_ns(elem.tag)
-        if tag == "line":
-            try:
-                x1, y1 = float(elem.attrib["x1"]) * user_to_pt, float(elem.attrib["y1"]) * user_to_pt
-                x2, y2 = float(elem.attrib["x2"]) * user_to_pt, float(elem.attrib["y2"]) * user_to_pt
-                segs.append(((x1, y1), (x2, y2)))
-            except (KeyError, ValueError):
-                continue
-        elif tag == "path":
-            stroke = _svg_style_prop(elem, "stroke")
-            if not stroke or stroke.lower() in {"none", "transparent"}:
-                continue
-            d_str = str(elem.attrib.get("d") or "").strip()
-            # Simple two-point orthogonal M x y L x y / H / V segments only (skip curves/rects/closed boxes)
-            if any(ch in d_str for ch in ("C", "c", "Q", "q", "S", "s", "A", "a", "Z", "z")):
-                continue
-            m_ml = re.fullmatch(
-                r"\s*M\s*([+-]?\d*\.?\d+)[,\s]+([+-]?\d*\.?\d+)\s*L\s*([+-]?\d*\.?\d+)[,\s]+([+-]?\d*\.?\d+)\s*",
-                d_str,
-            )
-            if m_ml:
-                x1, y1, x2, y2 = (float(m_ml.group(k)) * user_to_pt for k in range(1, 5))
-                segs.append(((x1, y1), (x2, y2)))
+    segs: list[tuple[tuple[float, float], tuple[float, float], str]] = []
 
-    # Keep only meaningful orthogonal segments (3..200 pt) to skip tiny ticks and huge frame borders
-    ortho_h: list[tuple[tuple[float, float], tuple[float, float]]] = []
-    ortho_v: list[tuple[tuple[float, float], tuple[float, float]]] = []
-    for p0, p1 in segs:
+    def _collect(elem: ET.Element, in_tick_or_spine: bool) -> None:
+        tag = _strip_ns(elem.tag)
+        gid = str(elem.attrib.get("id") or "").strip()
+        cur_skip = in_tick_or_spine or bool(_TICK_OR_SPINE_GROUP_RE.match(gid))
+        if cur_skip:
+            return
+        if tag == "line":
+            col = _normalize_svg_color(_svg_style_prop(elem, "stroke"))
+            if not _is_elbow_spine_or_grid_color(col):
+                try:
+                    x1, y1 = float(elem.attrib["x1"]) * user_to_pt, float(elem.attrib["y1"]) * user_to_pt
+                    x2, y2 = float(elem.attrib["x2"]) * user_to_pt, float(elem.attrib["y2"]) * user_to_pt
+                    segs.append(((x1, y1), (x2, y2), col))
+                except (KeyError, ValueError):
+                    pass
+        elif tag == "path":
+            col = _normalize_svg_color(_svg_style_prop(elem, "stroke"))
+            if not _is_elbow_spine_or_grid_color(col):
+                d_str = str(elem.attrib.get("d") or "").strip()
+                # Simple two-point orthogonal M x y L x y segments only (skip curves/rects/closed boxes)
+                if not any(ch in d_str for ch in ("C", "c", "Q", "q", "S", "s", "A", "a", "Z", "z")):
+                    m_ml = re.fullmatch(
+                        r"\s*M\s*([+-]?\d*\.?\d+)[,\s]+([+-]?\d*\.?\d+)\s*L\s*([+-]?\d*\.?\d+)[,\s]+([+-]?\d*\.?\d+)\s*",
+                        d_str,
+                    )
+                    if m_ml:
+                        x1, y1, x2, y2 = (float(m_ml.group(k)) * user_to_pt for k in range(1, 5))
+                        segs.append(((x1, y1), (x2, y2), col))
+        for ch in elem:
+            _collect(ch, cur_skip)
+
+    _collect(root, False)
+
+    # Keep only meaningful schematic/arrow orthogonal arms (8..200 pt) to exclude ticks and frame borders
+    ortho_h: list[tuple[tuple[float, float], tuple[float, float], str]] = []
+    ortho_v: list[tuple[tuple[float, float], tuple[float, float], str]] = []
+    for p0, p1, col in segs:
         dx, dy = abs(p1[0] - p0[0]), abs(p1[1] - p0[1])
-        if dy <= 0.4 and 4.0 <= dx <= 200.0:
-            ortho_h.append((p0, p1))
-        elif dx <= 0.4 and 4.0 <= dy <= 200.0:
-            ortho_v.append((p0, p1))
+        if dy <= 0.4 and 8.0 <= dx <= 200.0:
+            ortho_h.append((p0, p1, col))
+        elif dx <= 0.4 and 8.0 <= dy <= 200.0:
+            ortho_v.append((p0, p1, col))
 
     hits: list[dict[str, Any]] = []
-    seen_gaps: set[tuple[int, int]] = set()
-    for hp0, hp1 in ortho_h:
-        for vp0, vp1 in ortho_v:
-            # Skip full-height/width grid/spine crosses; look for endpoint-to-endpoint near-misses
+    seen_gaps: set[tuple[int, int, str]] = set()
+    for hp0, hp1, hcol in ortho_h:
+        for vp0, vp1, vcol in ortho_v:
+            if hcol != vcol:
+                continue
             best_d = 999.0
             best_pt = (0.0, 0.0)
             for a in (hp0, hp1):
@@ -629,7 +660,7 @@ def audit_svg_elbow_corner_discontinuity(svg_path: str | Path) -> list[dict[str,
                         best_d = d
                         best_pt = a
             if 0.95 <= best_d <= 4.0:
-                gk = (int(round(best_pt[0])), int(round(best_pt[1])))
+                gk = (int(round(best_pt[0])), int(round(best_pt[1])), hcol)
                 if gk in seen_gaps:
                     continue
                 seen_gaps.add(gk)
@@ -640,10 +671,11 @@ def audit_svg_elbow_corner_discontinuity(svg_path: str | Path) -> list[dict[str,
                         "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
                         "line": 1,
                         "file": p.name,
+                        "color_hex": hcol,
                         "gap_pt": round(best_d, 2),
                         "corner_pt": [round(best_pt[0], 2), round(best_pt[1], 2)],
                         "detail": (
-                            f"SVG '{p.name}' orthogonal elbow corner near ({best_pt[0]:.1f}, {best_pt[1]:.1f}) pt "
+                            f"SVG '{p.name}' {hcol} orthogonal elbow corner near ({best_pt[0]:.1f}, {best_pt[1]:.1f}) pt "
                             f"has a {best_d:.2f} pt disconnect gap (1.0–4.0 pt break)."
                         ),
                     }

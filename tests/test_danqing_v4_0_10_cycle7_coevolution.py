@@ -14,11 +14,11 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def test_v4_0_10_version_and_contract() -> None:
-    assert danqing.__version__ == "5.2.0"
-    assert json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "5.2.0"
-    assert 'version = "5.2.0"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
-    assert 'version: "5.2.0"' in (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
-    assert CONTRACT_VERSION == "5.2.0"
+    assert danqing.__version__ == "5.2.1"
+    assert json.loads((REPO_ROOT / "plugin.json").read_text(encoding="utf-8"))["version"] == "5.2.1"
+    assert 'version = "5.2.1"' in (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
+    assert 'version: "5.2.1"' in (REPO_ROOT / "CITATION.cff").read_text(encoding="utf-8")
+    assert CONTRACT_VERSION == "5.2.1"
 
 
 def test_undefined_footnote_glyph_positive_and_negative(tmp_path: Path) -> None:

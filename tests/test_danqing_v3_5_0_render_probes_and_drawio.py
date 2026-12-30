@@ -25,8 +25,8 @@ from danqing.visual_hygiene import audit_plotting_script
 
 def test_version_subcommands_and_resources() -> None:
     repo = Path(__file__).resolve().parent.parent
-    assert danqing.__version__ == "5.2.0"
-    assert json.loads((repo / "plugin.json").read_text(encoding="utf-8"))["version"] == "5.2.0"
+    assert danqing.__version__ == "5.2.1"
+    assert json.loads((repo / "plugin.json").read_text(encoding="utf-8"))["version"] == "5.2.1"
     assert (repo / "resources" / "topconf_25_reject_rules.md").is_file()
     assert len((repo / "rules" / "AGENTS.md").read_bytes()) <= 3500
     parser = _build_parser()
