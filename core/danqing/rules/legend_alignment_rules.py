@@ -1,4 +1,4 @@
-"""Legend-artist parity, marker fill/edge parity, size-key scale parity, diamond aspect parity, y-label row-center drift, and spine-marker clearance rules (Danqing v5.5.0)."""
+"""Legend-artist parity, marker fill/edge parity, size-key scale parity, diamond aspect parity, y-label row-center drift, and spine-marker clearance rules (Danqing v5.6.0)."""
 from __future__ import annotations
 
 import math
@@ -10,7 +10,10 @@ import xml.etree.ElementTree as ET
 from . import register_visual_rule
 
 MAX_ROW_CENTER_DRIFT_PT = 1.5
-_SIZE_KEY_LABEL_RE = re.compile(r"(?:\|Δ[^|]*\||Δρ|size)\s*=\s*\d|\b\d+(?:\.\d+)?\s*%", re.IGNORECASE)
+_SIZE_KEY_LABEL_RE = re.compile(
+    r"(?:\|Δ[^|]*\||Δρ|size)\s*=\s*(?:\d|\||ρ|\|ρ)|\(\s*(?:sm|small|lg|large)(?:\s*~|\s*[\d.]|\s*\))|\b\d+(?:\.\d+)?\s*%",
+    re.IGNORECASE,
+)
 _SVG_XLINK_HREF = "{http://www.w3.org/1999/xlink}href"
 
 
@@ -598,8 +601,8 @@ def check_legend_diamond_aspect_parity(scene: Mapping[str, Any]) -> List[Dict[st
                     if w_d <= 1.0 or h_d <= 1.0:
                         continue
                     mx_d, my_d = 0.5 * (max(xs_d) + min(xs_d)), 0.5 * (max(ys_d) + min(ys_d))
-                    nv_d = sum(1 for x, y in pts if abs(x - mx_d) < 0.15 and abs(y - my_d) > 0.4 * h_d)
-                    nh_d = sum(1 for x, y in pts if abs(y - my_d) < 0.15 and abs(x - mx_d) > 0.4 * w_d)
+                    nv_d = sum(1 for x, y in pts if abs(x - mx_d) < 0.15 * w_d and abs(y - my_d) > 0.4 * h_d)
+                    nh_d = sum(1 for x, y in pts if abs(y - my_d) < 0.15 * h_d and abs(x - mx_d) > 0.4 * w_d)
                     if nv_d == 2 and nh_d == 2:
                         ar_f = w_d / h_d
                         if ar_f > 1.15 or ar_f < 0.87:

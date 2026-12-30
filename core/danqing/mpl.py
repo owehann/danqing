@@ -4038,6 +4038,20 @@ def savefig_verified(
 
         scene_graph_obj["scene_sha256"] = _sg_sha256(scene_graph_obj)
         manifest["scene_graph_v1"] = summarize_scene_graph(scene_graph_obj)
+        sg_leaders: list[dict[str, Any]] = []
+        for _sg_ax in (scene_graph_obj.get("axes") or []):
+            for _lseg in (_sg_ax.get("leader_line_segments") or []):
+                if isinstance(_lseg, dict):
+                    sg_leaders.append(dict(_lseg))
+        if sg_leaders:
+            existing_ls = list(manifest.get("leader_line_segments") or [])
+            seen_ls = {json.dumps(x, sort_keys=True) for x in existing_ls if isinstance(x, dict)}
+            for _lseg in sg_leaders:
+                _lk = json.dumps(_lseg, sort_keys=True)
+                if _lk not in seen_ls:
+                    existing_ls.append(_lseg)
+                    seen_ls.add(_lk)
+            manifest["leader_line_segments"] = existing_ls
     if write_manifest:
         if write_scene_graph:
             sg_path = out_p.with_name(f"{out_p.stem}.scene_graph.v1.json")

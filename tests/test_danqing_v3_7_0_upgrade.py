@@ -104,13 +104,13 @@ def test_danqing002_raster_colorbar_detected_in_svg() -> None:
 
 
 def test_danqing006_and_007_prob_clip_hex_dict_and_multidir(tmp_path: Path) -> None:
-    # DANQING-006: np.clip(arr, 0.0, 1.0) exempt from COLORBAR_CLIPPING_WITHOUT_EXTEND
+    # DANQING-006 (v5.6.0): probability target np.clip(prob_arr, 0.0, 1.0) exempt from COLORBAR_CLIPPING_WITHOUT_EXTEND
     py_clip = tmp_path / "prob_clip.py"
     py_clip.write_text(
         "import numpy as np, matplotlib.pyplot as plt\n"
-        "def plot_p(arr):\n"
+        "def plot_p(prob_arr):\n"
         "    fig, ax = plt.subplots()\n"
-        "    vals = np.clip(arr, 0.0, 1.0)\n"
+        "    vals = np.clip(prob_arr, 0.0, 1.0)\n"
         "    im = ax.imshow(vals)\n"
         "    fig.colorbar(im)\n",
         encoding="utf-8",

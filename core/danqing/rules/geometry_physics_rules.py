@@ -2202,20 +2202,230 @@ def _is_discrete_axis_values(vals: List[float]) -> bool:
     return False
 
 
+def _is_flat_horiz_triangle(mk: str) -> bool:
+    return str(mk or "").strip() in ("v", "^")
+
+
+def _point_in_poly_2d(px: float, py: float, verts: Sequence[Sequence[float]]) -> bool:
+    inside = False
+    n = len(verts)
+    j = n - 1
+    for i in range(n):
+        xi, yi = float(verts[i][0]), float(verts[i][1])
+        xj, yj = float(verts[j][0]), float(verts[j][1])
+        if ((yi > py) != (yj > py)) and (px < (xj - xi) * (py - yi) / ((yj - yi) or 1e-12) + xi):
+            inside = not inside
+        j = i
+    return inside
+
+
+def _point_to_seg_dist(px: float, py: float, ax: float, ay: float, bx: float, by: float) -> float:
+    dx, dy = bx - ax, by - ay
+    denom = dx * dx + dy * dy
+    if denom <= 1e-12:
+        return math.hypot(px - ax, py - ay)
+    t = max(0.0, min(1.0, ((px - ax) * dx + (py - ay) * dy) / denom))
+    return math.hypot(px - (ax + t * dx), py - (ay + t * dy))
+
+
+def _signed_point_to_poly_dist(px: float, py: float, verts: Sequence[Sequence[float]]) -> float:
+    if len(verts) < 3:
+        return 1e9
+    n = len(verts)
+    md = min(
+        _point_to_seg_dist(px, py, float(verts[i][0]), float(verts[i][1]), float(verts[(i + 1) % n][0]), float(verts[(i + 1) % n][1]))
+        for i in range(n)
+    )
+    return -md if _point_in_poly_2d(px, py, verts) else md
+
+
+def _parse_svg_stroke_width(style_s: str) -> float:
+    m = re.search(r"stroke-width\s*:\s*([0-9.]+)", str(style_s or ""))
+    if not m:
+        return 0.0
+    try:
+        return float(m.group(1))
+    except ValueError:
+        return 0.0
+
+
+def _load_svg_axes_diamonds_and_lws(svg_path: str, ax_idx: int, ax_bb_pt: Sequence[float]) -> Tuple[List[Dict[str, Any]], List[Tuple[float, float, float]]]:
+    """Fallback for scene_graphs emitted prior to diamond_patches_pt export."""
+    if not svg_path:
+        return [], []
+    from pathlib import Path
+    import xml.etree.ElementTree as ET
+
+    sp = Path(svg_path)
+    if not sp.is_file():
+        return [], []
+    try:
+        root = ET.fromstring(sp.read_bytes())
+    except (OSError, ET.ParseError):
+        return [], []
+    h_raw = str(root.attrib.get("height") or "").replace("pt", "").strip()
+    vb = str(root.attrib.get("viewBox") or "").split()
+    try:
+        h_pt = float(h_raw) if h_raw else (float(vb[3]) if len(vb) == 4 else 0.0)
+    except ValueError:
+        h_pt = 0.0
+    if h_pt <= 0.0:
+        return [], []
+    ax_gid = f"axes_{ax_idx + 1}"
+    ax_w = float(ax_bb_pt[2]) - float(ax_bb_pt[0]) if _bbox_valid(ax_bb_pt) else 0.0
+    ax_h = float(ax_bb_pt[3]) - float(ax_bb_pt[1]) if _bbox_valid(ax_bb_pt) else 0.0
+    diamonds: List[Dict[str, Any]] = []
+    marker_lws: List[Tuple[float, float, float]] = []
+    for el in root.iter():
+        if not el.tag.endswith("g") or str(el.attrib.get("id") or "") != ax_gid:
+            continue
+        for ch in el.iter():
+            tag = ch.tag.split("}", 1)[-1]
+            if tag == "path":
+                d_s = ch.attrib.get("d") or ""
+                if "C" in d_s or "c" in d_s:
+                    continue
+                pts = [(float(x), h_pt - float(y)) for x, y in re.findall(r"[ML]\s*([0-9.eE+-]+)\s+([0-9.eE+-]+)", d_s)]
+                if len(pts) >= 5 and abs(pts[0][0] - pts[-1][0]) < 1e-4 and abs(pts[0][1] - pts[-1][1]) < 1e-4:
+                    pts = pts[:-1]
+                if len(pts) != 4:
+                    continue
+                xs_d = [p[0] for p in pts]
+                ys_d = [p[1] for p in pts]
+                w_d = max(xs_d) - min(xs_d)
+                h_d = max(ys_d) - min(ys_d)
+                if w_d <= 0.8 or h_d <= 0.8:
+                    continue
+                if ax_w > 0 and ax_h > 0 and w_d >= 0.85 * ax_w and h_d >= 0.85 * ax_h:
+                    continue
+                mx_d = 0.5 * (max(xs_d) + min(xs_d))
+                my_d = 0.5 * (max(ys_d) + min(ys_d))
+                nv_d = sum(1 for x, y in pts if abs(x - mx_d) < 0.15 * w_d and abs(y - my_d) > 0.35 * h_d)
+                nh_d = sum(1 for x, y in pts if abs(y - my_d) < 0.15 * h_d and abs(x - mx_d) > 0.35 * w_d)
+                if nv_d == 2 and nh_d == 2:
+                    lw_d = _parse_svg_stroke_width(ch.attrib.get("style") or "")
+                    diamonds.append({
+                        "vertices_pt": [[round(x, 3), round(y, 3)] for x, y in pts],
+                        "bbox_pt": [round(min(xs_d), 3), round(min(ys_d), 3), round(max(xs_d), 3), round(max(ys_d), 3)],
+                        "linewidth_pt": round(lw_d, 3),
+                        "source": "svg_fallback",
+                    })
+            elif tag == "use":
+                try:
+                    ux = float(ch.attrib.get("x") or 0.0)
+                    uy = h_pt - float(ch.attrib.get("y") or 0.0)
+                except ValueError:
+                    continue
+                lw_u = _parse_svg_stroke_width(ch.attrib.get("style") or "")
+                if lw_u > 0.0:
+                    marker_lws.append((ux, uy, lw_u))
+        break
+    return diamonds, marker_lws
+
+
+def _lookup_marker_lw(px: float, py: float, pt_obj: Mapping[str, Any], svg_lws: Sequence[Tuple[float, float, float]]) -> float:
+    raw = pt_obj.get("linewidth_pt")
+    if isinstance(raw, (int, float)) and float(raw) > 0.0:
+        return float(raw)
+    best_lw = 0.0
+    best_d = 0.8
+    for ux, uy, lw_u in svg_lws:
+        d = math.hypot(ux - px, uy - py)
+        if d < best_d:
+            best_d = d
+            best_lw = lw_u
+    return best_lw if best_lw > 0.0 else 0.6
+
+
+_CI_BRACKET_TEXT_RE = re.compile(r"\[\s*[+−\-]?\d+(?:\.\d+)?\s*,\s*[+−\-]?\d+(?:\.\d+)?\s*\]")
+
+
+@register_visual_rule(
+    "CI_WHISKER_BURIED_UNDER_MARKER",
+    tier="TIER1_HARD_BLOCK_PROVEN",
+    stage="scene_graph",
+    description="On forest/errorbar panels, flag horizontal CI whiskers whose total span <= marker diameter (2*r_pt, 0 pt visible protrusion) with no numeric CI bracket [lo, hi] on the same row.",
+)
+def check_ci_whisker_buried_under_marker(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
+    hits: List[Dict[str, Any]] = []
+    fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    for ax in scene.get("axes") or []:
+        ax_idx = int(ax.get("axes_index") or 0)
+        pts = [
+            p for p in (ax.get("plotted_points") or [])
+            if not p.get("from_curve") and isinstance(p.get("r_pt"), (int, float)) and float(p["r_pt"]) > 0.2
+        ]
+        h_ws = [
+            w for w in (ax.get("whisker_segments_pt") or [])
+            if str(w.get("orientation") or "") == "h"
+            and isinstance(w.get("p0_pt"), (list, tuple)) and len(w["p0_pt"]) == 2
+            and isinstance(w.get("p1_pt"), (list, tuple)) and len(w["p1_pt"]) == 2
+        ]
+        if not pts or not h_ws:
+            continue
+        t_nodes = list(ax.get("text_nodes") or [])
+        seen_rows: set[Tuple[int, int]] = set()
+        for p in pts:
+            px, py, r_pt = float(p["x_pt"]), float(p["y_pt"]), float(p["r_pt"])
+            diam_pt = 2.0 * r_pt
+            for w in h_ws:
+                wx0 = min(float(w["p0_pt"][0]), float(w["p1_pt"][0]))
+                wx1 = max(float(w["p0_pt"][0]), float(w["p1_pt"][0]))
+                wy = 0.5 * (float(w["p0_pt"][1]) + float(w["p1_pt"][1]))
+                span = wx1 - wx0
+                if span < 0.2 or abs(wy - py) > 0.8:
+                    continue
+                if not (wx0 - 0.5 <= px <= wx1 + 0.5):
+                    continue
+                if span <= diam_pt + 1e-6:
+                    has_row_bracket = False
+                    for tn in t_nodes:
+                        bb = tn.get("bbox_pt") or []
+                        if not _bbox_valid(bb):
+                            continue
+                        ty_c = 0.5 * (float(bb[1]) + float(bb[3]))
+                        if abs(ty_c - py) <= 4.5 and _CI_BRACKET_TEXT_RE.search(str(tn.get("text") or "")):
+                            has_row_bracket = True
+                            break
+                    if not has_row_bracket:
+                        rk = (ax_idx, int(round(py * 2)))
+                        if rk in seen_rows:
+                            continue
+                        seen_rows.add(rk)
+                        hits.append({
+                            "rule_code": "CI_WHISKER_BURIED_UNDER_MARKER",
+                            "severity": "HIGH",
+                            "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                            "line": 1,
+                            "file": fname,
+                            "axes_index": ax_idx,
+                            "whisker_span_pt": round(span, 2),
+                            "marker_diameter_pt": round(diam_pt, 2),
+                            "y_pt": round(py, 2),
+                            "detail": (
+                                f"Axes[{ax_idx}] horizontal CI whisker at y={py:.2f} pt spans {span:.2f} pt "
+                                f"<= marker diameter {diam_pt:.2f} pt (0 pt visible protrusion) with no numeric [lo, hi] label."
+                            ),
+                        })
+    return hits
+
+
 @register_visual_rule(
     "MARKER_APEX_OVERLAP",
     tier="TIER1_HARD_BLOCK_PROVEN",
     stage="scene_graph",
-    description="On discrete comparative panels (<= 40 markers/series, non-heatmap/dense clouds), flag pairs from distinct series with center_dist < (r1 + r2) - 0.1 pt.",
+    description="On discrete comparative/forest or small labeled scatter panels (<=16 pts), flag marker-vs-diamond overlaps (<0 pt), distinct-series marker near-welds (<0.15 pt), and overlapping labeled bubbles (<0 pt).",
 )
 def check_marker_apex_overlap(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
     hits: List[Dict[str, Any]] = []
     fname = str(scene.get("_file_name") or scene.get("output_file") or "<scene_graph>")
+    svg_path = str(scene.get("_svg_path") or "")
     for ax in scene.get("axes") or []:
         arch = str(ax.get("chart_archetype") or "").strip().lower()
         if arch in ("heatmap_or_bubble", "umap_or_embedding"):
             continue
         ax_idx = int(ax.get("axes_index") or 0)
+        ax_bb = ax.get("axes_bbox_pt") or []
         pts = [
             p for p in (ax.get("plotted_points") or [])
             if not p.get("from_curve") and isinstance(p.get("r_pt"), (int, float)) and float(p["r_pt"]) > 0.2
@@ -2235,22 +2445,41 @@ def check_marker_apex_overlap(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
             or _is_discrete_axis_values(xs)
             or _is_discrete_axis_values(ys)
         )
-        if not is_discrete_comp:
+        # Small labeled scatter panel detection (<= 16 points with per-point labels or >= 50% axes_text labels)
+        n_explicit_lbl = sum(1 for p in pts if str(p.get("label") or "").strip() and not str(p.get("label") or "").startswith("_"))
+        n_ax_lbl = sum(
+            1 for tn in (ax.get("text_nodes") or [])
+            if str(tn.get("role") or "") == "axes_text" and str(tn.get("text") or "").strip()
+        )
+        is_small_labeled_scatter = (
+            len(pts) <= 16
+            and (n_explicit_lbl >= max(2, int(math.ceil(0.5 * len(pts)))) or n_ax_lbl >= max(3, int(math.ceil(0.5 * len(pts)))))
+        )
+        if not (is_discrete_comp or is_small_labeled_scatter):
             continue
+
+        diamonds = list(ax.get("diamond_patches_pt") or [])
+        svg_lws: List[Tuple[float, float, float]] = []
+        if not diamonds or svg_path:
+            svg_diamonds, svg_lws = _load_svg_axes_diamonds_and_lws(svg_path, ax_idx, ax_bb)
+            if not diamonds:
+                diamonds = svg_diamonds
+
         emitted = 0
-        for i in range(len(pts)):
-            pi = pts[i]
-            ski = str(pi.get("style_key") or f"{pi.get('marker')}|{pi.get('facecolor_hex')}|{pi.get('edgecolor_hex')}")
-            xi, yi, ri = float(pi["x_pt"]), float(pi["y_pt"]), float(pi["r_pt"])
-            for j in range(i + 1, len(pts)):
-                pj = pts[j]
-                skj = str(pj.get("style_key") or f"{pj.get('marker')}|{pj.get('facecolor_hex')}|{pj.get('edgecolor_hex')}")
-                if ski == skj:
+        # (a) Marker vs REML / summary diamond patch overlaps (< 0.0 pt clearance)
+        for p in pts:
+            if emitted >= 8:
+                break
+            px, py, rp = float(p["x_pt"]), float(p["y_pt"]), float(p["r_pt"])
+            pt_lw = _lookup_marker_lw(px, py, p, svg_lws)
+            for dm in diamonds:
+                verts = dm.get("vertices_pt") or []
+                if len(verts) < 3:
                     continue
-                xj, yj, rj = float(pj["x_pt"]), float(pj["y_pt"]), float(pj["r_pt"])
-                dist = math.hypot(xi - xj, yi - yj)
-                clearance = dist - (ri + rj)
-                if clearance < -0.1:
+                d_lw = float(dm.get("linewidth_pt") or 0.0)
+                s_dist = _signed_point_to_poly_dist(px, py, verts)
+                clearance = s_dist - (rp + 0.5 * pt_lw + 0.5 * d_lw)
+                if clearance < 0.0:
                     hits.append({
                         "rule_code": "MARKER_APEX_OVERLAP",
                         "severity": "HIGH",
@@ -2258,26 +2487,96 @@ def check_marker_apex_overlap(scene: Mapping[str, Any]) -> List[Dict[str, Any]]:
                         "line": 1,
                         "file": fname,
                         "axes_index": ax_idx,
-                        "distance_pt": round(dist, 2),
-                        "clearance_pt": round(clearance, 2),
-                        "markers": [f"{pi.get('marker')}({pi.get('edgecolor_hex')})", f"{pj.get('marker')}({pj.get('edgecolor_hex')})"],
+                        "kind": "marker_diamond_overlap",
+                        "clearance_pt": round(clearance, 3),
+                        "marker": f"{p.get('marker')}({p.get('edgecolor_hex')})",
                         "detail": (
-                            f"Axes[{ax_idx}] distinct markers {pi.get('marker')} ({pi.get('edgecolor_hex')}) and "
-                            f"{pj.get('marker')} ({pj.get('edgecolor_hex')}) overlap with clearance {clearance:.2f} pt "
-                            f"(center_dist={dist:.2f} pt < r1+r2={ri + rj:.2f} pt)."
+                            f"Axes[{ax_idx}] marker {p.get('marker')} ({p.get('edgecolor_hex')}) overlaps "
+                            f"diamond patch with clearance {clearance:.3f} pt (< 0.0 pt)."
                         ),
                     })
                     emitted += 1
-                    if emitted >= 8:
-                        break
+                    break
+
+        # (b) Distinct-series marker near-welds (< 0.15 pt) on discrete comparative panels &
+        # (c) Overlapping labeled bubbles (< 0.0 pt) on small labeled scatter panels (<= 16 pts)
+        for i in range(len(pts)):
             if emitted >= 8:
                 break
+            pi = pts[i]
+            ski = str(pi.get("style_key") or f"{pi.get('marker')}|{pi.get('facecolor_hex')}|{pi.get('edgecolor_hex')}")
+            xi, yi, ri = float(pi["x_pt"]), float(pi["y_pt"]), float(pi["r_pt"])
+            mki = str(pi.get("marker") or "")
+            lwi = _lookup_marker_lw(xi, yi, pi, svg_lws) if is_discrete_comp else 0.0
+            for j in range(i + 1, len(pts)):
+                pj = pts[j]
+                skj = str(pj.get("style_key") or f"{pj.get('marker')}|{pj.get('facecolor_hex')}|{pj.get('edgecolor_hex')}")
+                xj, yj, rj = float(pj["x_pt"]), float(pj["y_pt"]), float(pj["r_pt"])
+                mkj = str(pj.get("marker") or "")
+                lwj = _lookup_marker_lw(xj, yj, pj, svg_lws) if is_discrete_comp else 0.0
+                # Distinct series if style_key differs OR distinct stroked vs unstroked series (e.g. PD-1 vs GSE202069)
+                is_distinct_series = (ski != skj) or (abs(lwi - lwj) > 0.15)
+                if not is_distinct_series and not is_small_labeled_scatter:
+                    continue
+                dist = math.hypot(xi - xj, yi - yj)
+                if is_discrete_comp and is_distinct_series:
+                    stroke_pad = 0.5 * (lwi + lwj)
+                    rad_clr = dist - (ri + rj)
+                    # Flat-top/apex triangle pairs stacked vertically collide across dx <= max(ri, rj)
+                    tri_clr = rad_clr
+                    if _is_flat_horiz_triangle(mki) and _is_flat_horiz_triangle(mkj) and abs(xi - xj) <= max(ri, rj):
+                        tri_clr = abs(yi - yj) - (ri + rj + stroke_pad)
+                    eff_clr = min(rad_clr, tri_clr)
+                    if eff_clr < 0.15:
+                        hits.append({
+                            "rule_code": "MARKER_APEX_OVERLAP",
+                            "severity": "HIGH",
+                            "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                            "line": 1,
+                            "file": fname,
+                            "axes_index": ax_idx,
+                            "kind": "marker_near_weld" if eff_clr >= -0.1 else "marker_overlap",
+                            "distance_pt": round(dist, 3),
+                            "clearance_pt": round(eff_clr, 3),
+                            "markers": [f"{mki}({pi.get('edgecolor_hex')})", f"{mkj}({pj.get('edgecolor_hex')})"],
+                            "detail": (
+                                f"Axes[{ax_idx}] distinct markers {mki} ({pi.get('edgecolor_hex')}) and "
+                                f"{mkj} ({pj.get('edgecolor_hex')}) collide/near-weld with clearance {eff_clr:.3f} pt "
+                                f"(< 0.15 pt; center_dist={dist:.2f} pt)."
+                            ),
+                        })
+                        emitted += 1
+                        if emitted >= 8:
+                            break
+                elif is_small_labeled_scatter:
+                    clearance = dist - (ri + rj)
+                    if clearance < 0.0:
+                        hits.append({
+                            "rule_code": "MARKER_APEX_OVERLAP",
+                            "severity": "HIGH",
+                            "evidence_tier": "TIER1_HARD_BLOCK_PROVEN",
+                            "line": 1,
+                            "file": fname,
+                            "axes_index": ax_idx,
+                            "kind": "labeled_bubble_overlap",
+                            "distance_pt": round(dist, 3),
+                            "clearance_pt": round(clearance, 3),
+                            "markers": [f"{mki}({pi.get('edgecolor_hex')})", f"{mkj}({pj.get('edgecolor_hex')})"],
+                            "detail": (
+                                f"Axes[{ax_idx}] labeled scatter bubbles overlap with clearance {clearance:.2f} pt "
+                                f"(center_dist={dist:.2f} pt < r1+r2={ri + rj:.2f} pt)."
+                            ),
+                        })
+                        emitted += 1
+                        if emitted >= 8:
+                            break
     return hits
 
 
 __all__ = [
     "check_bidirectional_legend_completeness",
     "check_broken_axis_undisclosed_scale_distortion",
+    "check_ci_whisker_buried_under_marker",
     "check_cross_axes_xtick_title_collision",
     "check_cross_panel_text_or_spine_intrusion",
     "check_data_marker_collision",

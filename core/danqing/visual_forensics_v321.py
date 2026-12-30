@@ -1644,29 +1644,86 @@ def audit_script_v342_r27_iron_laws(
                     }
                 )
 
-    # 4. v3.6.2: PREPLOT_CLIP_WITHOUT_COLORBAR_EXTEND — catch np.clip()/.clip() before scatter/imshow
-    #    paired with colorbar() lacking extend='max'/'min'/'both' (closes S01_Fig07 silent clipping bypass)
+    # 4. v3.6.2 / v5.6.0: PREPLOT_CLIP_WITHOUT_COLORBAR_EXTEND — catch np.clip()/.clip() before scatter/imshow
+    #    paired with colorbar() lacking extend='max'/'min'/'both' (closes S01_Fig07 + V4 P1-2 bypasses)
+    _BOUNDED_PROB_TARGET_RE = re.compile(
+        r"(?:prob|alpha|weight|frac|pct|prop|rgba?|cdf|ecdf|norm|p_val|pval|fdr|opacity|^q_)",
+        re.IGNORECASE,
+    )
+    _UNBOUNDED_BIO_TARGET_RE = re.compile(
+        r"(?:surv|hr|score|expr|lfc|log2?fc|beta|delta|cox|wald|odds|t_stat|^z$|^g$|^z_|^g_)",
+        re.IGNORECASE,
+    )
     if "# CLIPPING_DISCLOSED:" not in src and "# CLIPPING_OPT_OUT_VERIFIED:" not in src:
+        def _is_num_const(nd: ast.AST) -> float | None:
+            if isinstance(nd, ast.Constant) and isinstance(nd.value, (int, float)) and not isinstance(nd.value, bool):
+                return float(nd.value)
+            if (
+                isinstance(nd, ast.UnaryOp)
+                and isinstance(nd.op, (ast.USub, ast.UAdd))
+                and isinstance(nd.operand, ast.Constant)
+                and isinstance(nd.operand.value, (int, float))
+                and not isinstance(nd.operand.value, bool)
+            ):
+                v = float(nd.operand.value)
+                return -v if isinstance(nd.op, ast.USub) else v
+            return None
+
+        def _is_bounded_prob_target(target_node: ast.AST | None) -> bool:
+            if target_node is None:
+                return False
+            ids: list[str] = [n.id for n in ast.walk(target_node) if isinstance(n, ast.Name)]
+            attrs: list[str] = [n.attr for n in ast.walk(target_node) if isinstance(n, ast.Attribute)]
+            strs: list[str] = [
+                str(n.value) for n in ast.walk(target_node)
+                if isinstance(n, ast.Constant) and isinstance(n.value, str)
+            ]
+            toks = ids + attrs + strs
+            if not toks:
+                return False
+            if any(_UNBOUNDED_BIO_TARGET_RE.search(t) for t in toks):
+                return False
+            return any(_BOUNDED_PROB_TARGET_RE.search(t) for t in toks)
+
         def _is_clip_call(expr: ast.AST) -> bool:
             if not isinstance(expr, ast.Call):
                 return False
-            if isinstance(expr.func, ast.Attribute) and expr.func.attr == "clip":
-                pass
-            elif isinstance(expr.func, ast.Name) and expr.func.id == "clip":
-                pass
-            else:
+            is_method = isinstance(expr.func, ast.Attribute) and expr.func.attr == "clip"
+            is_func = isinstance(expr.func, ast.Name) and expr.func.id == "clip"
+            if not (is_method or is_func):
                 return False
-            # v3.7.0 (DANQING-006): Exempt natural probability/weight [0, 1] closed-interval clipping
-            num_bounds: list[float] = []
-            for a_idx in (1, 2) if len(expr.args) >= 3 else ((0, 1) if len(expr.args) == 2 else ()):
-                a_nd = expr.args[a_idx]
-                if isinstance(a_nd, ast.Constant) and isinstance(a_nd.value, (int, float)) and not isinstance(a_nd.value, bool):
-                    num_bounds.append(float(a_nd.value))
-            if not num_bounds:
-                for kw in expr.keywords:
-                    if kw.arg in {"a_min", "a_max", "lower", "upper"} and isinstance(kw.value, ast.Constant) and isinstance(kw.value.value, (int, float)):
-                        num_bounds.append(float(kw.value.value))
-            if len(num_bounds) == 2 and abs(num_bounds[0] - 0.0) <= 1e-12 and abs(num_bounds[1] - 1.0) <= 1e-12:
+            # Collect numeric bounds from BOTH positional AND keyword args (fixes mixed np.clip(x, 0, a_max=1))
+            lo_val: float | None = None
+            hi_val: float | None = None
+            target_node: ast.AST | None = None
+            if is_func or (isinstance(expr.func, ast.Attribute) and isinstance(expr.func.value, ast.Name) and expr.func.value.id in ("np", "numpy")):
+                target_node = expr.args[0] if expr.args else next((kw.value for kw in expr.keywords if kw.arg == "a"), None)
+                if len(expr.args) >= 2:
+                    lo_val = _is_num_const(expr.args[1])
+                if len(expr.args) >= 3:
+                    hi_val = _is_num_const(expr.args[2])
+            else:
+                target_node = expr.func.value if isinstance(expr.func, ast.Attribute) else None
+                if len(expr.args) >= 1:
+                    lo_val = _is_num_const(expr.args[0])
+                if len(expr.args) >= 2:
+                    hi_val = _is_num_const(expr.args[1])
+            for kw in expr.keywords:
+                if kw.arg in {"a_min", "lower"}:
+                    v = _is_num_const(kw.value)
+                    if v is not None:
+                        lo_val = v
+                elif kw.arg in {"a_max", "upper"}:
+                    v = _is_num_const(kw.value)
+                    if v is not None:
+                        hi_val = v
+            if (
+                lo_val is not None
+                and hi_val is not None
+                and abs(lo_val - 0.0) <= 1e-12
+                and abs(hi_val - 1.0) <= 1e-12
+                and _is_bounded_prob_target(target_node)
+            ):
                 return False
             return True
 

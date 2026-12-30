@@ -1301,10 +1301,53 @@ def audit_plotting_script(
                 }
             )
 
-        # v3.0: UNDISCLOSED_DATA_CLIPPING (np.clip / numpy.clip without visible disclosure)
+        # v3.0 / v5.6.0 (V4 P1-2): UNDISCLOSED_DATA_CLIPPING — require disclosure inside a plotting
+        # annotation/label/title/footer/legend call within the same enclosing function (or module top-level).
         if fn == "clip" and recv in ("np", "numpy", ""):
             if not _has_comment_tag(lines, ln, end_ln_call_top, "# CLIP_DISCLOSED:"):
-                has_disclosure = bool(re.search(r"[\"'][^\"']*(?:clip|capped|truncat|winsor)[^\"']*[\"']", src, re.IGNORECASE))
+                _disc_re = re.compile(r"(?:clip|capped|truncat|winsor)", re.IGNORECASE)
+                _disc_calls = frozenset({
+                    "title", "xlabel", "ylabel",
+                    "set_xlabel", "set_ylabel", "set_title", "suptitle",
+                    "text", "figtext", "annotate", "legend", "caveat", "footer",
+                })
+                _enclosing_scope: ast.AST = tree
+                for _cand_fn in ast.walk(tree):
+                    if isinstance(_cand_fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                        if any(_sub is node for _sub in ast.walk(_cand_fn)):
+                            _enclosing_scope = _cand_fn
+                if _enclosing_scope is tree:
+                    _scope_roots: list[ast.AST] = [
+                        _st for _st in tree.body
+                        if not isinstance(_st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+                    ]
+                else:
+                    _scope_roots = [_enclosing_scope]
+                has_disclosure = False
+                for _sr in _scope_roots:
+                    for _sn in ast.walk(_sr):
+                        if not isinstance(_sn, ast.Call):
+                            continue
+                        _sc_name = _call_name(_sn)
+                        if _sc_name in _disc_calls:
+                            for _arg_n in list(_sn.args) + [kw.value for kw in _sn.keywords if kw.value is not None]:
+                                for _cn in ast.walk(_arg_n):
+                                    if isinstance(_cn, ast.Constant) and isinstance(_cn.value, str) and _disc_re.search(_cn.value):
+                                        has_disclosure = True
+                                        break
+                                if has_disclosure:
+                                    break
+                        else:
+                            for _kw in _sn.keywords:
+                                if _kw.arg in {"label", "title", "footer", "caveat"} and _kw.value is not None:
+                                    for _cn in ast.walk(_kw.value):
+                                        if isinstance(_cn, ast.Constant) and isinstance(_cn.value, str) and _disc_re.search(_cn.value):
+                                            has_disclosure = True
+                                            break
+                        if has_disclosure:
+                            break
+                    if has_disclosure:
+                        break
                 if not has_disclosure:
                     findings.append(
                         {
@@ -1314,7 +1357,8 @@ def audit_plotting_script(
                             "file": p.name,
                             "detail": (
                                 "np.clip() truncates plotted data values without a disclosure label/caption "
-                                "('clipped'/'capped'/'winsorized') or # CLIP_DISCLOSED: tag"
+                                "('clipped'/'capped'/'winsorized') inside a plot label/title/footer/legend/text call "
+                                "in the same scope or # CLIP_DISCLOSED: tag"
                             ),
                         }
                     )

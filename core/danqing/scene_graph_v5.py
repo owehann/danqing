@@ -689,7 +689,7 @@ def _extract_legend_style(handle: Any) -> Dict[str, Any]:
                 szs = handle.get_sizes()
                 if szs is not None and len(szs) > 0 and float(szs[0]) > 0.0:
                     s0 = float(szs[0])
-                    radius_pt = round(math.sqrt(s0 / math.pi), 3)
+                    radius_pt = round(0.5 * math.sqrt(s0), 3)
                     markersize_pt = round(2.0 * radius_pt, 3)
             except (TypeError, ValueError, IndexError):
                 pass
@@ -1317,6 +1317,7 @@ def extract_scene_graph_v1(
         nontext_stroke_contrasts: List[Dict[str, Any]] = []
         curve_polylines_pt: List[Dict[str, Any]] = []
         whisker_segments_pt: List[Dict[str, Any]] = []
+        diamond_patches_pt: List[Dict[str, Any]] = []
         ref_lines_pt: List[Dict[str, Any]] = []
         leader_line_segments: List[Dict[str, Any]] = []
         elbow_segments_pt: List[Dict[str, Any]] = []
@@ -1444,6 +1445,33 @@ def extract_scene_graph_v1(
                                 "label": lbl,
                             }
                         )
+                    elif isinstance(p, Polygon):
+                        try:
+                            verts_raw = np.asarray(p.get_xy(), dtype=float)
+                            if len(verts_raw) >= 5 and np.allclose(verts_raw[0], verts_raw[-1]):
+                                verts_raw = verts_raw[:-1]
+                            if len(verts_raw) == 4:
+                                v_disp = p.get_transform().transform(verts_raw) * px_to_pt
+                                xs_d, ys_d = v_disp[:, 0], v_disp[:, 1]
+                                w_d, h_d = float(xs_d.max() - xs_d.min()), float(ys_d.max() - ys_d.min())
+                                if w_d > 0.8 and h_d > 0.8 and not (pw_frac >= 0.85 and ph_frac >= 0.85):
+                                    mx_d, my_d = 0.5 * (xs_d.max() + xs_d.min()), 0.5 * (ys_d.max() + ys_d.min())
+                                    nv_d = int(np.sum((np.abs(xs_d - mx_d) < 0.15 * w_d) & (np.abs(ys_d - my_d) > 0.35 * h_d)))
+                                    nh_d = int(np.sum((np.abs(ys_d - my_d) < 0.15 * h_d) & (np.abs(xs_d - mx_d) > 0.35 * w_d)))
+                                    if nv_d == 2 and nh_d == 2:
+                                        lw_d = float(getattr(p, "get_linewidth", lambda: 0.0)() or 0.0)
+                                        diamond_patches_pt.append(
+                                            {
+                                                "vertices_pt": [[round(float(vx), 3), round(float(vy), 3)] for vx, vy in v_disp],
+                                                "bbox_pt": [round(float(xs_d.min()), 3), round(float(ys_d.min()), 3), round(float(xs_d.max()), 3), round(float(ys_d.max()), 3)],
+                                                "linewidth_pt": round(lw_d, 3),
+                                                "facecolor_hex": fc_hex,
+                                                "edgecolor_hex": ec_hex,
+                                                "label": lbl,
+                                            }
+                                        )
+                        except (AttributeError, TypeError, ValueError, RuntimeError):
+                            pass
                 except (RuntimeError, ValueError):
                     pass
             if lbl and not lbl.startswith("_"):
@@ -1644,7 +1672,7 @@ def extract_scene_graph_v1(
                         xp, yp = ax.transData.transform((xf, yf))
                         s_val = float(sizes[row_i]) if len(sizes) > row_i else (float(sizes[0]) if len(sizes) else 0.0)
                         if s_val > 0.0:
-                            r_pt = max(math.sqrt(s_val / math.pi), 0.45 * math.sqrt(s_val))
+                            r_pt = 0.5 * math.sqrt(s_val)
                         elif len(col_paths) > 0:
                             try:
                                 p_obj = col_paths[row_i] if len(col_paths) > row_i else col_paths[0]
@@ -2429,6 +2457,7 @@ def extract_scene_graph_v1(
                 "nontext_stroke_contrasts": nontext_stroke_contrasts,
                 "curve_polylines_pt": curve_polylines_pt,
                 "whisker_segments_pt": whisker_segments_pt,
+                "diamond_patches_pt": diamond_patches_pt,
                 "ref_lines_pt": ref_lines_pt,
                 "leader_line_segments": leader_line_segments,
                 "elbow_segments_pt": elbow_segments_pt,

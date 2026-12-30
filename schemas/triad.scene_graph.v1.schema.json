@@ -216,6 +216,7 @@
           "nontext_stroke_contrasts": { "type": "array", "items": { "type": "object" } },
           "rug_ticks_pt": { "type": "array", "items": { "type": "object" } },
           "annotation_arrows_pt": { "type": "array", "items": { "type": "object" } },
+          "diamond_patches_pt": { "type": "array", "items": { "type": "object" } },
           "y_row_centers_pt": { "type": "array", "items": { "type": "number" } },
           "x_col_centers_pt": { "type": "array", "items": { "type": "number" } }
         }
